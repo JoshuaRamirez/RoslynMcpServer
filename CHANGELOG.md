@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-11-29
+
 ### Changed
 - NuGet publishing now uses Trusted Publishing (OIDC) via `NuGet/login@v1` instead of a stored API key. `publish.yml` requests `id-token: write`, logs in as `JoshuaRamirez`, and pushes with the short-lived `NUGET_API_KEY` from that step. `workflow_dispatch` accepts an optional `ref` (tag or branch) so a past release can be published from that source while the workflow file comes from the branch the run is dispatched on.
 
@@ -901,7 +903,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Cross-platform .NET global tool (`roslyn-mcp`)
 - MCP protocol support for Claude Code and Claude Desktop
 
-[Unreleased]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.16.0...v0.17.0
+[0.16.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.12.0...v0.13.0
