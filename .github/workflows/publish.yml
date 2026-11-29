@@ -4,15 +4,26 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: tag or ref to publish
+        required: false
+        type: string
+        default: ''
 
 jobs:
   publish:
     name: Build and Publish NuGet Packages
     runs-on: windows-latest
+    permissions:
+      id-token: write
+      contents: read
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.ref || github.ref }}
 
     - name: Setup .NET
       uses: actions/setup-dotnet@v5
@@ -44,10 +55,17 @@ jobs:
       run: ls -R ./packages
       shell: bash
 
+    - name: NuGet login (OIDC)
+      id: login
+      uses: NuGet/login@v1
+      with:
+        user: JoshuaRamirez
+      if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+
     - name: Push to NuGet.org
       run: |
         for pkg in ./packages/*.nupkg; do
-          dotnet nuget push "$pkg" --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+          dotnet nuget push "$pkg" --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
         done
       shell: bash
       if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
@@ -57,4 +75,3 @@ jobs:
       with:
         name: nuget-packages
         path: ./packages/*.*nupkg
-
