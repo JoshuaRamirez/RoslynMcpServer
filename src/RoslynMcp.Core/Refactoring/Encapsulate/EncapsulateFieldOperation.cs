@@ -252,7 +252,7 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
             {
                 throw new RefactoringException(
                     ErrorCodes.CompilationError,
-                    $"Cannot encapsulate field '{fieldName}': rewriting a use at {Path.GetFileName(site.FilePath)}:{site.Line} would turn field-by-field assignment of an unassigned struct local or out parameter into a property setter (CS0165 / CS0269).");
+                    $"Cannot encapsulate field '{fieldName}': rewriting a use at {Path.GetFileName(site.FilePath)}:{site.Line} would turn field-by-field assignment of an unassigned struct local or out parameter into a property setter (CS0165 / CS0269 / CS0170).");
             }
         }
 
@@ -664,16 +664,13 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
     }
 
     /// <summary>
-    /// The (reference, new name) pairs <see cref="ApplyEncapsulateToSolutionAsync"/>
-    /// will write: external uses follow the property (or the renamed field when
-    /// references are not redirected), same-type uses follow a renamed field.
-    /// </summary>
-    /// <summary>
     /// A rewritten external write or read of a struct field becomes a property
     /// access, which requires the receiver to already be definitely assigned.
     /// Field-by-field assignment of an unassigned struct local or <c>out</c>
-    /// parameter (<c>Pt p; p.x = 3;</c> / <c>void Make(out Pt p) { p.x = 1; }</c>)
-    /// would then fail with CS0165 / CS0269 (#3425).
+    /// parameter (<c>Pt p; p.x = 3;</c> / <c>void Make(out Pt p) { p.x = 1; }</c>),
+    /// including through a nested struct field (<c>w.p.x</c>, CS0170) or a
+    /// constructed generic struct, would then fail with CS0165 / CS0269 / CS0170
+    /// (#3425).
     /// </summary>
     private static async Task<(string FilePath, int Line)?> FindUnassignedStructReceiverAsync(
         IReadOnlyList<ReferenceLocation> references,
@@ -716,23 +713,12 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                 continue;
             }
 
-            var receiverSymbol = model.GetSymbolInfo(memberAccess.Expression, cancellationToken).Symbol;
-            if (receiverSymbol is not (ILocalSymbol or IParameterSymbol))
+            var receiverRoot = GetStructAssignmentRoot(
+                model, memberAccess.Expression, cancellationToken);
+            if (receiverRoot == null)
                 continue;
 
-            var receiverType = receiverSymbol switch
-            {
-                ILocalSymbol local => local.Type,
-                IParameterSymbol parameter => parameter.Type,
-                _ => null
-            };
-            if (receiverType == null ||
-                !SymbolEqualityComparer.Default.Equals(receiverType, structType))
-            {
-                continue;
-            }
-
-            if (IsDefinitelyAssignedBefore(model, receiverSymbol, identifier))
+            if (IsDefinitelyAssignedBefore(model, receiverRoot, identifier))
                 continue;
 
             var line = reference.Location.GetLineSpan().StartLinePosition.Line + 1;
@@ -743,11 +729,54 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
     }
 
     /// <summary>
+    /// The leftmost local or <c>out</c> parameter of a struct type in
+    /// <paramref name="receiver"/>, walking through nested field / property
+    /// access (<c>w.p</c> in <c>w.p.x</c>). Constructed generic structs are
+    /// included via <c>OriginalDefinition</c>.
+    /// </summary>
+    private static ISymbol? GetStructAssignmentRoot(
+        SemanticModel model,
+        ExpressionSyntax receiver,
+        CancellationToken cancellationToken)
+    {
+        var current = receiver;
+        while (true)
+        {
+            while (current is ParenthesizedExpressionSyntax parenthesized)
+                current = parenthesized.Expression;
+
+            var symbol = model.GetSymbolInfo(current, cancellationToken).Symbol;
+            if (symbol is ILocalSymbol or IParameterSymbol)
+            {
+                var type = symbol switch
+                {
+                    ILocalSymbol local => local.Type,
+                    IParameterSymbol parameter => parameter.Type,
+                    _ => null
+                };
+                return IsStructType(type) ? symbol : null;
+            }
+
+            if (current is MemberAccessExpressionSyntax member)
+            {
+                current = member.Expression;
+                continue;
+            }
+
+            return null;
+        }
+    }
+
+    private static bool IsStructType(ITypeSymbol? type) =>
+        type is { TypeKind: TypeKind.Struct } ||
+        type?.OriginalDefinition is { TypeKind: TypeKind.Struct };
+
+    /// <summary>
     /// True when <paramref name="variable"/> is definitely assigned on entry
-    /// to the statement that contains <paramref name="node"/>. Parameters
-    /// other than <c>out</c> are assigned at the start of the method.
+    /// to the statement or expression that contains <paramref name="node"/>.
+    /// Parameters other than <c>out</c> are assigned at the start of the method.
     /// When data flow cannot be analyzed, returns false so the encapsulate
-    /// is refused rather than emitting CS0165 / CS0269.
+    /// is refused rather than emitting CS0165 / CS0269 / CS0170.
     /// </summary>
     private static bool IsDefinitelyAssignedBefore(
         SemanticModel model,
@@ -757,40 +786,48 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         if (variable is IParameterSymbol { RefKind: not RefKind.Out })
             return true;
 
-        for (var current = (SyntaxNode?)node; current != null; current = current.Parent)
+        if (IsAssignedOnEntryAt(model, variable, node))
+            return true;
+
+        // A use inside a local function (and some lambdas) may not list an
+        // outer local on DefinitelyAssignedOnEntry of the inner statement.
+        // If the captured variable is definitely assigned on entry to the
+        // function itself, rewriting the use is still safe.
+        for (var current = node.Parent; current != null; current = current.Parent)
         {
-            if (current is StatementSyntax statement && current.Parent is BlockSyntax block)
+            if (current is AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax
+                && IsAssignedOnEntryAt(model, variable, current))
             {
-                var index = block.Statements.IndexOf(statement);
-                if (index <= 0)
-                    return false;
-
-                var dataFlow = model.AnalyzeDataFlow(block.Statements[0], block.Statements[index - 1]);
-                return dataFlow is { Succeeded: true, AlwaysAssigned: { } assigned } &&
-                       assigned.Any(symbol =>
-                           SymbolEqualityComparer.Default.Equals(symbol, variable));
-            }
-
-            if (current is GlobalStatementSyntax global &&
-                current.Parent is CompilationUnitSyntax unit)
-            {
-                var globals = unit.Members.OfType<GlobalStatementSyntax>().ToList();
-                var index = globals.IndexOf(global);
-                if (index <= 0)
-                    return false;
-
-                var dataFlow = model.AnalyzeDataFlow(
-                    globals[0].Statement,
-                    globals[index - 1].Statement);
-                return dataFlow is { Succeeded: true, AlwaysAssigned: { } assigned } &&
-                       assigned.Any(symbol =>
-                           SymbolEqualityComparer.Default.Equals(symbol, variable));
+                return true;
             }
         }
 
         return false;
     }
 
+    private static bool IsAssignedOnEntryAt(SemanticModel model, ISymbol variable, SyntaxNode node)
+    {
+        if (node.FirstAncestorOrSelf<StatementSyntax>() is { } statement)
+            return IsAssignedOnEntry(model.AnalyzeDataFlow(statement), variable);
+
+        if (node.FirstAncestorOrSelf<ArrowExpressionClauseSyntax>() is { } arrow)
+            return IsAssignedOnEntry(model.AnalyzeDataFlow(arrow.Expression), variable);
+
+        return false;
+    }
+
+    private static bool IsAssignedOnEntry(DataFlowAnalysis? dataFlow, ISymbol variable)
+    {
+        return dataFlow is { Succeeded: true, DefinitelyAssignedOnEntry: { } assigned } &&
+               assigned.Any(symbol =>
+                   SymbolEqualityComparer.Default.Equals(symbol, variable));
+    }
+
+    /// <summary>
+    /// The (reference, new name) pairs <see cref="ApplyEncapsulateToSolutionAsync"/>
+    /// will write: external uses follow the property (or the renamed field when
+    /// references are not redirected), same-type uses follow a renamed field.
+    /// </summary>
     private static IEnumerable<(ReferenceLocation Reference, string Replacement)> PlannedReferenceRewrites(
         IReadOnlyList<ReferenceLocation> externalReferences,
         IReadOnlyList<ReferenceLocation> internalReferences,

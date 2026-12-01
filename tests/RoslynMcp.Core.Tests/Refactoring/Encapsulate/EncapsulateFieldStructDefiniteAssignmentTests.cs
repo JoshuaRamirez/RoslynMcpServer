@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
@@ -54,6 +55,12 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
         }
         """;
 
+    // Success-path uses are on a different type so they go through the
+    // external-reference definite-assignment check (same-type uses are
+    // rewritten to the backing field and would not exercise it). The
+    // pre-existing #1268 `privateint` spacing bug still appears when a
+    // public field is made private; GetErrorDiagnosticsAsync ignores
+    // that typo so these cases can still assert no CS0165 / CS0269 / CS0170.
     private const string AssignedLocalSource = """
         using System;
 
@@ -75,61 +82,363 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
         }
         """;
 
+    private const string AssignedIfBlockSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run(bool c)
+            {
+                Pt p = default;
+                if (c) { p.x = 3; }
+            }
+        }
+        """;
+
+    private const string AssignedForSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                Pt p = default;
+                for (var i = 0; i < 1; i++) { p.x += i; }
+            }
+        }
+        """;
+
+    private const string AssignedWhileSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run(bool c)
+            {
+                Pt p = default;
+                while (c) { Console.WriteLine(p.x); }
+            }
+        }
+        """;
+
+    private const string AssignedNestedBlockSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                Pt p = default;
+                { p.x = 1; }
+            }
+        }
+        """;
+
+    private const string AssignedTryCatchSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                Pt p = default;
+                try { p.x = 1; } catch { }
+            }
+        }
+        """;
+
+    private const string AssignedForeachBlockSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static int Sum(Pt[] arr)
+            {
+                var sum = 0;
+                foreach (var q in arr) { sum += q.x; }
+                return sum;
+            }
+        }
+        """;
+
+    private const string AssignedForeachStatementSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static int Sum(Pt[] arr)
+            {
+                var sum = 0;
+                foreach (var q in arr) sum += q.x;
+                return sum;
+            }
+        }
+        """;
+
+    private const string AssignedPatternSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run(object o)
+            {
+                if (o is Pt q) Console.WriteLine(q.x);
+            }
+        }
+        """;
+
+    private const string AssignedLambdaCaptureSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                Pt p = default;
+                Action a = () => { Console.WriteLine(p.x); };
+                a();
+            }
+        }
+        """;
+
+    private const string AssignedLocalFunctionCaptureSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                Pt p = default;
+                void L() { Console.WriteLine(p.x); }
+                L();
+            }
+        }
+        """;
+
+    private const string AssignedOutBeforeTrySource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Make(out Pt p)
+            {
+                p = default;
+                try { p.x = 1; } finally { }
+            }
+        }
+        """;
+
+    private const string GenericUnassignedSource = """
+        public struct Pg<T>
+        {
+            public T x;
+            public T y;
+        }
+
+        public static class Geo
+        {
+            public static void Main()
+            {
+                Pg<int> p;
+                p.x = 1;
+                p.y = 2;
+            }
+        }
+        """;
+
+    private const string NestedFieldReceiverSource = """
+        public struct Pt
+        {
+            public int x;
+            public int y;
+        }
+
+        public struct Outer
+        {
+            public Pt p;
+            public int z;
+        }
+
+        public static class Geo
+        {
+            public static void Main()
+            {
+                Outer w;
+                w.p.x = 1;
+                w.p.y = 2;
+                w.z = 3;
+            }
+        }
+        """;
+
     [SkippableFact]
     public async Task EncapsulateField_UnassignedStructLocal_ThrowsCompilationError()
     {
-        await using var workspace = await TempWorkspace.CreateAsync(UnassignedLocalSource);
-        var before = await File.ReadAllTextAsync(workspace.SourcePath);
-
-        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
-            Encapsulate(workspace, "x"));
-
-        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
-        Assert.Contains("unassigned", ex.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+        await AssertRefused(UnassignedLocalSource, "x", "p.x = 3");
     }
 
     [SkippableFact]
     public async Task EncapsulateField_OutParameter_ThrowsCompilationError()
     {
-        await using var workspace = await TempWorkspace.CreateAsync(OutParameterSource);
-        var before = await File.ReadAllTextAsync(workspace.SourcePath);
-
-        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
-            Encapsulate(workspace, "x"));
-
-        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
-        Assert.Contains("unassigned", ex.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+        await AssertRefused(OutParameterSource, "x", "p.x = 1");
     }
 
     [SkippableFact]
     public async Task EncapsulateField_UnassignedStructLocal_Preview_ThrowsAndDoesNotWrite()
     {
-        await using var workspace = await TempWorkspace.CreateAsync(UnassignedLocalSource);
-        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        await AssertRefused(UnassignedLocalSource, "x", "p.x = 3", preview: true);
+    }
 
-        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
-            Encapsulate(workspace, "x", preview: true));
+    [SkippableFact]
+    public async Task EncapsulateField_GenericStructUnassigned_ThrowsCompilationError()
+    {
+        await AssertRefused(GenericUnassignedSource, "x", "p.x = 1");
+    }
 
-        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
-        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    [SkippableFact]
+    public async Task EncapsulateField_NestedFieldReceiver_ThrowsCompilationError()
+    {
+        await AssertRefused(NestedFieldReceiverSource, "x", "w.p.x = 1");
     }
 
     [SkippableFact]
     public async Task EncapsulateField_AssignedStructLocal_StillEncapsulates()
     {
-        await using var workspace = await TempWorkspace.CreateAsync(AssignedLocalSource);
-        var result = await Encapsulate(workspace, "x");
+        await AssertEncapsulates(AssignedLocalSource, "x", "p.X = 3", "p.x = 3");
+    }
+
+    [SkippableTheory]
+    [InlineData(nameof(AssignedIfBlockSource), AssignedIfBlockSource, "p.X = 3", "p.x = 3")]
+    [InlineData(nameof(AssignedForSource), AssignedForSource, "p.X += i", "p.x += i")]
+    [InlineData(nameof(AssignedWhileSource), AssignedWhileSource, "p.X)", "p.x)")]
+    [InlineData(nameof(AssignedNestedBlockSource), AssignedNestedBlockSource, "p.X = 1", "p.x = 1")]
+    [InlineData(nameof(AssignedTryCatchSource), AssignedTryCatchSource, "p.X = 1", "p.x = 1")]
+    [InlineData(nameof(AssignedForeachBlockSource), AssignedForeachBlockSource, "q.X", "q.x")]
+    [InlineData(nameof(AssignedForeachStatementSource), AssignedForeachStatementSource, "q.X", "q.x")]
+    [InlineData(nameof(AssignedPatternSource), AssignedPatternSource, "q.X)", "q.x)")]
+    [InlineData(nameof(AssignedLambdaCaptureSource), AssignedLambdaCaptureSource, "p.X)", "p.x)")]
+    [InlineData(nameof(AssignedLocalFunctionCaptureSource), AssignedLocalFunctionCaptureSource, "p.X)", "p.x)")]
+    [InlineData(nameof(AssignedOutBeforeTrySource), AssignedOutBeforeTrySource, "p.X = 1", "p.x = 1")]
+    public async Task EncapsulateField_AssignedInNestedOrCaptureContext_StillEncapsulates(
+        string name, string source, string afterSnippet, string beforeSnippet)
+    {
+        _ = name;
+        await AssertEncapsulates(source, "x", afterSnippet, beforeSnippet);
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_AssignedIfBlock_Preview_DoesNotWrite()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(AssignedIfBlockSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var result = await Encapsulate(workspace, "x", preview: true);
+
+        Assert.True(result.Success, result.Error?.Message);
+        Assert.True(result.Preview);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_AssignedIfBlock_AllFiles_StillEncapsulates()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(AssignedIfBlockSource);
+        var result = await new EncapsulateFieldOperation(workspace.Context).ExecuteAsync(new EncapsulateFieldParams
+        {
+            AllFiles = true,
+            SourceFile = workspace.SourcePath
+        });
 
         Assert.True(result.Success, result.Error?.Message);
         var after = await File.ReadAllTextAsync(workspace.SourcePath);
-        Assert.Contains("public int X", after, StringComparison.Ordinal);
         Assert.Contains("p.X = 3", after, StringComparison.Ordinal);
         Assert.DoesNotContain("p.x = 3", after, StringComparison.Ordinal);
-        // Do not require a clean compile of the rewritten file here: encapsulate_field
-        // still emits `privateint` for a `public int` field (#1268). The assigned-local
-        // case is the success path for #3425 (we rewrite p.x, we do not refuse).
+        Assert.Contains("public int X", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    private static async Task AssertRefused(
+        string source, string field, string useSnippet, bool preview = false)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var expected =
+            $"Cannot encapsulate field '{field}': rewriting a use at Program.cs:{FindLine(source, useSnippet)} would turn field-by-field assignment of an unassigned struct local or out parameter into a property setter (CS0165 / CS0269 / CS0170).";
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Encapsulate(workspace, field, preview));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Equal(expected, ex.Message);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    private static async Task AssertEncapsulates(
+        string source, string field, string afterSnippet, string beforeSnippet)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await Encapsulate(workspace, field);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains(afterSnippet, after, StringComparison.Ordinal);
+        Assert.DoesNotContain(beforeSnippet, after, StringComparison.Ordinal);
+        Assert.Contains("public int X", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
     private static Task<RefactoringResult> Encapsulate(
@@ -140,6 +449,20 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
             FieldName = field,
             Preview = preview
         });
+
+    private static int FindLine(string source, string snippet)
+    {
+        var index = source.IndexOf(snippet, StringComparison.Ordinal);
+        if (index < 0)
+            throw new InvalidOperationException($"Snippet not found: {snippet}");
+        var line = 1;
+        for (var i = 0; i < index; i++)
+        {
+            if (source[i] == '\n')
+                line++;
+        }
+        return line;
+    }
 
     private sealed class TempWorkspace : IAsyncDisposable
     {
@@ -186,6 +509,23 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
                 Skip.If(true, $"Workspace load failed: {ex.Message}");
                 throw;
             }
+        }
+
+        public async Task<IReadOnlyList<string>> GetErrorDiagnosticsAsync()
+        {
+            var document = Context.GetDocumentByPath(SourcePath);
+            Assert.NotNull(document);
+            var text = Microsoft.CodeAnalysis.Text.SourceText.From(await File.ReadAllTextAsync(SourcePath));
+            var compilation = await document.WithText(text).Project.GetCompilationAsync();
+            Assert.NotNull(compilation);
+            // #1268 leaves `privateint` when a non-private field is made
+            // private; that typo is pre-existing and is not fixed here.
+            return compilation.GetDiagnostics()
+                .Where(d => d.Severity == DiagnosticSeverity.Error)
+                .Where(d => d.Id != "CS0246" ||
+                            !d.GetMessage().Contains("privateint", StringComparison.Ordinal))
+                .Select(d => d.ToString())
+                .ToList();
         }
 
         public async ValueTask DisposeAsync()
