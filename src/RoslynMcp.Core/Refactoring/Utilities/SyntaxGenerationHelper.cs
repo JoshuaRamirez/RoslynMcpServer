@@ -438,9 +438,13 @@ public static class SyntaxGenerationHelper
         // so the existing implementation still matches (CS0535). #1178
         var parameters = method.Parameters.Select(CreateParameter);
 
-        var returnType = SyntaxFactory.ParseTypeName(method.ReturnType.ToDisplayString());
+        // Preserve ref / ref readonly returns so the implementation still
+        // matches the interface (CS8152). #1187
+        var returnType = CreateMemberType(method.ReturnType, method.ReturnsByRef, method.ReturnsByRefReadonly);
 
-        var methodDecl = SyntaxFactory.MethodDeclaration(returnType, method.Name)
+        // EscapedIdentifier so a member named `class` is emitted as `@class`
+        // (bare `int class();` is CS1519 / CS1001). #1297
+        var methodDecl = SyntaxFactory.MethodDeclaration(returnType, EscapedIdentifier(method.Name))
             .WithAttributeLists(UnscopedRefAttributeLists(method))
             .WithParameterList(SyntaxFactory.ParameterList(SyntaxFactory.SeparatedList(parameters)))
             .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
@@ -478,8 +482,8 @@ public static class SyntaxGenerationHelper
         }
 
         var propertyDecl = SyntaxFactory.PropertyDeclaration(
-                SyntaxFactory.ParseTypeName(property.Type.ToDisplayString()),
-                property.Name)
+                CreateMemberType(property.Type, property.ReturnsByRef, property.ReturnsByRefReadonly),
+                EscapedIdentifier(property.Name))
             .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors)));
         if (HasUnscopedRef(property))
             propertyDecl = propertyDecl.WithAttributeLists(UnscopedRefAttributeLists(property));
@@ -576,7 +580,7 @@ public static class SyntaxGenerationHelper
         // Interface events use field syntax
         return SyntaxFactory.EventDeclaration(
                 SyntaxFactory.ParseTypeName(eventSymbol.Type.ToDisplayString()),
-                eventSymbol.Name)
+                EscapedIdentifier(eventSymbol.Name))
             .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
     }
 
@@ -771,6 +775,12 @@ public static class SyntaxGenerationHelper
             modifiers = modifiers.Insert(0, SyntaxFactory.Token(SyntaxKind.ScopedKeyword));
         if (modifiers.Count > 0)
             syntax = syntax.WithModifiers(modifiers);
+
+        // Copy parameter-level [UnscopedRef] onto regenerated parameters
+        // (methods and indexers). Member-level copy is #3192. #3576
+        if (HasUnscopedRef(parameter))
+            syntax = syntax.WithAttributeLists(UnscopedRefAttributeLists(parameter));
+
         return NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
     }
 
