@@ -959,15 +959,43 @@ public static class SyntaxGenerationHelper
                 SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(sh)),
             ushort us => SyntaxFactory.LiteralExpression(
                 SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(us)),
-            float f => SyntaxFactory.LiteralExpression(
-                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(f)),
-            double d => SyntaxFactory.LiteralExpression(
-                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(d)),
+            float f => CreateFloatingConstant(f),
+            double d => CreateFloatingConstant(d),
             decimal m => SyntaxFactory.LiteralExpression(
                 SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(m)),
             _ => null
         };
     }
+
+    private static ExpressionSyntax CreateFloatingConstant(double value)
+    {
+        if (double.IsNaN(value))
+            return SpecialFloatingConstant("double", "NaN");
+        if (double.IsPositiveInfinity(value))
+            return SpecialFloatingConstant("double", "PositiveInfinity");
+        if (double.IsNegativeInfinity(value))
+            return SpecialFloatingConstant("double", "NegativeInfinity");
+        return SyntaxFactory.LiteralExpression(
+            SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(value));
+    }
+
+    private static ExpressionSyntax CreateFloatingConstant(float value)
+    {
+        if (float.IsNaN(value))
+            return SpecialFloatingConstant("float", "NaN");
+        if (float.IsPositiveInfinity(value))
+            return SpecialFloatingConstant("float", "PositiveInfinity");
+        if (float.IsNegativeInfinity(value))
+            return SpecialFloatingConstant("float", "NegativeInfinity");
+        return SyntaxFactory.LiteralExpression(
+            SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(value));
+    }
+
+    private static MemberAccessExpressionSyntax SpecialFloatingConstant(string typeName, string memberName) =>
+        SyntaxFactory.MemberAccessExpression(
+            SyntaxKind.SimpleMemberAccessExpression,
+            SyntaxFactory.IdentifierName(typeName),
+            SyntaxFactory.IdentifierName(memberName));
 
     private static ExpressionSyntax CreateEnumConstantExpression(object? value, INamedTypeSymbol enumType)
     {
@@ -982,10 +1010,13 @@ public static class SyntaxGenerationHelper
             if (field is { HasConstantValue: true, IsImplicitlyDeclared: false }
                 && Equals(field.ConstantValue, value))
             {
+                // EscapedIdentifier so Kind.@class is not emitted as Kind.class (CS1001).
+                // typeSyntax comes from FullyQualifiedFormat, which already
+                // EscapeKeywordIdentifiers, so enum @class is global::@class.
                 return SyntaxFactory.MemberAccessExpression(
                     SyntaxKind.SimpleMemberAccessExpression,
                     typeSyntax,
-                    SyntaxFactory.IdentifierName(field.Name));
+                    CreateEscapedIdentifierName(field.Name));
             }
         }
 

@@ -168,6 +168,80 @@ public class ExtractInterfaceParameterDefaultTests
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
+    private const string KeywordEnumMemberDefaultSource = """
+        public enum Kind { @class = 1 }
+
+        public class Worker
+        {
+            public void Paint(Kind k = Kind.@class) { }
+        }
+
+        public class Caller
+        {
+            public void Use(IWorker worker) => worker.Paint();
+        }
+        """;
+
+    [SkippableFact]
+    public async Task ExtractInterface_KeywordEnumMemberDefault_EmitsEscapedMemberName()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(KeywordEnumMemberDefaultSource);
+        var result = await new ExtractInterfaceOperation(workspace.Context).ExecuteAsync(new ExtractInterfaceParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Worker",
+            InterfaceName = "IWorker",
+            SeparateFile = false,
+            AddInterfaceToType = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        var iface = InterfaceText(after);
+        Assert.Equal("void Paint(Kind k = global::Kind.@class)", MethodSignature(iface, "Paint"));
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    private const string FloatingSpecialDefaultSource = """
+        public class Worker
+        {
+            public void Specials(
+                double nan = double.NaN,
+                double pos = double.PositiveInfinity,
+                double neg = double.NegativeInfinity,
+                float fnan = float.NaN,
+                float fpos = float.PositiveInfinity,
+                float fneg = float.NegativeInfinity) { }
+        }
+
+        public class Caller
+        {
+            public void Use(IWorker worker) => worker.Specials();
+        }
+        """;
+
+    [SkippableFact]
+    public async Task ExtractInterface_DoubleAndFloatNaNAndInfinityDefaults_EmitQualifiedMembers()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(FloatingSpecialDefaultSource);
+        var result = await new ExtractInterfaceOperation(workspace.Context).ExecuteAsync(new ExtractInterfaceParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Worker",
+            InterfaceName = "IWorker",
+            SeparateFile = false,
+            AddInterfaceToType = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        var iface = InterfaceText(after);
+        Assert.Equal(
+            "void Specials(double nan = double.NaN, double pos = double.PositiveInfinity, double neg = double.NegativeInfinity, float fnan = float.NaN, float fpos = float.PositiveInfinity, float fneg = float.NegativeInfinity)",
+            MethodSignature(iface, "Specials"));
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
     private static string InterfaceText(string after)
     {
         var start = after.IndexOf("interface IWorker", StringComparison.Ordinal);
