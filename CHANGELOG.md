@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Fixed
+- `introduce_field` and `extract_variable` refuse a static class type used as a field or local type, with 3116 InvalidTargetType (#2973). Selecting a type-name receiver such as `Console` in `Console.WriteLine("hi")` (or a user-defined `static class Util`) previously reported success and emitted `private System.Console _console = Console;` / `var console = Console;`, which failed to compile with CS0723. Apply and preview now refuse and write nothing. An instance expression such as `new StringBuilder()` still promotes or extracts cleanly.
 - `introduce_field` refuses to emit a field whose type is (or nests) a file-local type on a non-file-local containing type, with 3116 InvalidTargetType (#2974). Promoting `Secret s` (or `new Secret { V = 3 }`, or `List<Secret> items`) when `Secret` is `file class` and `C` is not previously reported success and produced `private Secret _s`, which failed to compile with CS9051. Apply and preview now refuse and write nothing. `allFiles` skips those locals and still promotes an eligible sibling. A non-`file` field type, a file-local containing type, and a nested type inside a file-local type (Roslyn reports `IsFileLocal` false on the nested type itself) still promote cleanly. A nested type inside a non-file-local type is still refused.
 
 ## [0.18.0] - 2026-11-29
