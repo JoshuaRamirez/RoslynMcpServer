@@ -809,7 +809,8 @@ public static class SyntaxGenerationHelper
 
     private static ParameterSyntax CreateParameter(IParameterSymbol parameter)
     {
-        var syntax = SyntaxFactory.Parameter(SyntaxFactory.Identifier(parameter.Name))
+        // EscapedIdentifier so a keyword param such as @string is emitted as @string, not string (#1177).
+        var syntax = SyntaxFactory.Parameter(EscapedIdentifier(parameter.Name))
             .WithType(SyntaxFactory.ParseTypeName(parameter.Type.ToDisplayString())
                 .WithTrailingTrivia(SyntaxFactory.Space));
 
