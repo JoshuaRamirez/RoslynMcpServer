@@ -1106,10 +1106,39 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
         }
 
-        // If line/column provided, find symbol at position
+        // Line without column: scan the whole line for SymbolName.
+        // Defaulting column to 1 (the previous behavior) landed on
+        // `private` / a type name and produced 2003 for fields or silently
+        // renamed the wrong symbol (`Color Color = Color.Green;`). #2358
+        if (@params.Line.HasValue && !@params.Column.HasValue)
+        {
+            var matches = FindDistinctSymbolsOnLine(
+                root, semanticModel, @params.Line.Value, @params.SymbolName, cancellationToken);
+            if (matches.Count == 0)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.SymbolNotFound,
+                    $"No symbol named '{@params.SymbolName}' found at line {@params.Line}.");
+            }
+
+            if (matches.Count > 1)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.SymbolAmbiguous,
+                    $"Multiple symbols named '{@params.SymbolName}' found at line {@params.Line}. Provide column to disambiguate.",
+                    new Dictionary<string, object>
+                    {
+                        ["candidateCount"] = matches.Count
+                    });
+            }
+
+            return (matches[0], document);
+        }
+
+        // Line + column: find the symbol at that position.
         if (@params.Line.HasValue)
         {
-            var position = SymbolResolver.GetPosition(root, @params.Line.Value, @params.Column ?? 1);
+            var position = SymbolResolver.GetPosition(root, @params.Line.Value, @params.Column!.Value);
             // Look inside structured trivia first so a caret on a doc-comment cref binds the cref target
             // rather than the member the comment documents (#3105); then fall back to the next real token.
             var triviaToken = root.FindToken(position, findInsideTrivia: true);
@@ -1173,6 +1202,50 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         }
 
         return (candidates[0], document);
+    }
+
+    private static List<ISymbol> FindDistinctSymbolsOnLine(
+        SyntaxNode root,
+        SemanticModel semanticModel,
+        int line,
+        string symbolName,
+        CancellationToken cancellationToken)
+    {
+        var matches = new List<ISymbol>();
+        var text = root.GetText() ?? root.SyntaxTree.GetText();
+        if (text == null || line < 1 || line > text.Lines.Count)
+            return matches;
+
+        var span = text.Lines[line - 1].Span;
+        foreach (var token in root.DescendantTokens(span, descendIntoTrivia: true))
+        {
+            if (!token.FullSpan.OverlapsWith(span))
+                continue;
+
+            var node = token.Parent;
+            while (node != null)
+            {
+                // Keep walking only while the node still touches this line,
+                // so a containing type/method named the same way is not
+                // collected from a field line.
+                if (!node.FullSpan.OverlapsWith(span))
+                    break;
+
+                ISymbol? symbol = semanticModel.GetDeclaredSymbol(node, cancellationToken);
+                if (symbol == null)
+                    symbol = semanticModel.GetSymbolInfo(node, cancellationToken).Symbol;
+
+                if (symbol != null && SymbolNameMatches(symbol, symbolName) &&
+                    matches.All(existing => !SymbolEqualityComparer.Default.Equals(existing, symbol)))
+                {
+                    matches.Add(symbol);
+                }
+
+                node = node.Parent;
+            }
+        }
+
+        return matches;
     }
 
     private static void ValidateRename(ISymbol symbol, RenameSymbolParams @params)
