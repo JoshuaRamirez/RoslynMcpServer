@@ -4091,8 +4091,10 @@ public class GenerateOverridesOperationTests
         // out is implicitly scoped: no redundant keyword.
         Assert.Contains("Split(System.ReadOnlySpan<char> text, out System.ReadOnlySpan<char> rest)", text, StringComparison.Ordinal);
         Assert.DoesNotContain("scoped out", text, StringComparison.Ordinal);
-        // params spans are implicitly scoped; the stub drops params, so scoped is spelled out.
-        Assert.Contains("Fill(scoped System.Span<int> values)", text, StringComparison.Ordinal);
+        // params spans are implicitly scoped; emitting params is enough
+        // (`scoped params` is CS1001).
+        Assert.Contains("Fill(params System.Span<int> values)", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("scoped params", text, StringComparison.Ordinal);
     }
 
     [SkippableFact]

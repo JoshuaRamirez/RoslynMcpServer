@@ -1,3 +1,4 @@
+using System.Linq;
 using Microsoft.CodeAnalysis;
 
 namespace RoslynMcp.Core.Refactoring.Utilities;
@@ -50,7 +51,8 @@ internal static class MemberDisplayHelpers
     /// </summary>
     internal static bool MatchesRequestedMember(ISymbol member, HashSet<string> requested)
     {
-        if (requested.Contains(member.Name))
+        // Normalize so members: ["@class"] matches ISymbol.Name "class" (#3604).
+        if (requested.Any(n => SyntaxIdentifierValidation.NormalizeIdentifier(n) == member.Name))
             return true;
 
         if (member is not IPropertySymbol { IsIndexer: true } indexer)

@@ -561,6 +561,15 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
             : $"Rename {changedCount} symbols '{symbolName}' to '{newName}'";
 
     /// <summary>
+    /// True when <paramref name="symbol"/>'s simple name equals
+    /// <paramref name="symbolName"/> after
+    /// <see cref="SyntaxIdentifierValidation.NormalizeIdentifier"/>, so
+    /// SymbolName "@x" matches a declaration named <c>x</c> / <c>@x</c> (#3606).
+    /// </summary>
+    internal static bool SymbolNameMatches(ISymbol symbol, string symbolName) =>
+        symbol.Name == SyntaxIdentifierValidation.NormalizeIdentifier(symbolName);
+
+    /// <summary>
     /// Declarations in <paramref name="root"/> whose declared symbol simple
     /// name equals <paramref name="symbolName"/>, in deterministic
     /// <c>SpanStart</c> then span-length order.
@@ -575,7 +584,7 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         foreach (var node in root.DescendantNodes())
         {
             var symbol = semanticModel.GetDeclaredSymbol(node, cancellationToken);
-            if (symbol != null && symbol.Name == symbolName)
+            if (symbol != null && SymbolNameMatches(symbol, symbolName))
                 results.Add((node, node.SpanStart, node.Span.Length));
         }
 
@@ -597,7 +606,7 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         CancellationToken cancellationToken)
     {
         var symbol = semanticModel.GetDeclaredSymbol(declaration, cancellationToken);
-        if (symbol == null || symbol.Name != @params.SymbolName)
+        if (symbol == null || !SymbolNameMatches(symbol, @params.SymbolName))
             return (null, null);
 
         if (renamedSymbols.Contains(symbol))
@@ -1112,14 +1121,14 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                 while (node != null)
                 {
                     var symbol = semanticModel.GetDeclaredSymbol(node, cancellationToken);
-                    if (symbol != null && symbol.Name == @params.SymbolName)
+                    if (symbol != null && SymbolNameMatches(symbol, @params.SymbolName))
                     {
                         return (symbol, document);
                     }
 
                     // Check for symbol info (reference)
                     var symbolInfo = semanticModel.GetSymbolInfo(node, cancellationToken);
-                    if (symbolInfo.Symbol != null && symbolInfo.Symbol.Name == @params.SymbolName)
+                    if (symbolInfo.Symbol != null && SymbolNameMatches(symbolInfo.Symbol, @params.SymbolName))
                     {
                         return (symbolInfo.Symbol, document);
                     }
@@ -1139,7 +1148,7 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         foreach (var node in root.DescendantNodes())
         {
             var symbol = semanticModel.GetDeclaredSymbol(node, cancellationToken);
-            if (symbol != null && symbol.Name == @params.SymbolName)
+            if (symbol != null && SymbolNameMatches(symbol, @params.SymbolName))
             {
                 candidates.Add(symbol);
             }
