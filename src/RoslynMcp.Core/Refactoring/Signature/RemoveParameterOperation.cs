@@ -104,6 +104,14 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken) as IMethodSymbol
             ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve method symbol.");
 
+        var targetParameterList = GetRewrittenParameterList(methodDecl);
+        if (targetParameterList != null && ContainsPreprocessorDirectives(targetParameterList))
+        {
+            throw new RefactoringException(
+                ErrorCodes.CompilationError,
+                $"Method '{methodName}' parameter list contains preprocessor directives and cannot be safely rewritten by remove_parameter.");
+        }
+
         var parameter = FindParameter(methodSymbol, @params.ParameterName);
         var removeIndex = parameter.Ordinal;
 
@@ -128,6 +136,13 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         var callSites = await CollectCallSitesAsync(relatedMethods, solution, cancellationToken);
         foreach (var callSite in callSites)
             DocumentEditableHelpers.ValidateDocumentIsEditable(callSite.Document, Context.Workspace);
+
+        if (await RewrittenListsContainPreprocessorDirectivesAsync(declarationTargets, callSites, cancellationToken))
+        {
+            throw new RefactoringException(
+                ErrorCodes.CompilationError,
+                $"Method '{methodName}' cannot be safely rewritten by remove_parameter because a parameter list or call-site argument list contains preprocessor directives.");
+        }
 
         var bodyUsages = await CollectBodyUsagesAsync(relatedMethods, removeIndex, solution, cancellationToken);
         if (bodyUsages.Count > 0 && !@params.Force)
@@ -438,6 +453,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
         var removeIndex = parameter.Ordinal;
 
+        if (ParameterListContainsPreprocessorDirectives(methodDecl.ParameterList))
+            return null;
+
         if (WouldCollideWithSibling(methodSymbol, removeIndex))
             return null;
 
@@ -482,6 +500,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             if (AllFilesDocumentHelpers.DocumentPathHasLinkedMultiView(callSite.Document, linkedPathCounts))
                 return null;
         }
+
+        if (await RewrittenListsContainPreprocessorDirectivesAsync(declarationTargets, callSites, cancellationToken))
+            return null;
 
         var bodyUsages = await CollectBodyUsagesAsync(relatedMethods, removeIndex, solution, cancellationToken);
         if (bodyUsages.Count > 0 && !@params.Force)
@@ -555,6 +576,81 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
         return newSolution;
     }
+
+    /// <summary>
+    /// True when <paramref name="list"/> (a parameter list or argument list)
+    /// carries any preprocessor directive in its trivia, including
+    /// <c>#if</c>, <c>#region</c>, <c>#pragma</c>, and <c>#nullable</c>.
+    /// Removing a parameter would leave the directive mid-line (CS1040 /
+    /// CS1028). Accepts <see cref="BaseParameterListSyntax"/> and
+    /// <see cref="BaseArgumentListSyntax"/> so the same gate can cover
+    /// constructor / local-function hosts and their call sites.
+    /// </summary>
+    internal static bool ContainsPreprocessorDirectives(SyntaxNode list)
+    {
+        if (list.ContainsDirectives)
+            return true;
+
+        foreach (var trivia in list.DescendantTrivia(descendIntoTrivia: true))
+        {
+            if (trivia.IsDirective)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <inheritdoc cref="ContainsPreprocessorDirectives(SyntaxNode)"/>
+    internal static bool ParameterListContainsPreprocessorDirectives(ParameterListSyntax parameterList) =>
+        ContainsPreprocessorDirectives(parameterList);
+
+    private static async Task<bool> RewrittenListsContainPreprocessorDirectivesAsync(
+        IReadOnlyList<DeclarationTarget> declarations,
+        IReadOnlyList<CallSite> callSites,
+        CancellationToken cancellationToken)
+    {
+        foreach (var target in declarations)
+        {
+            var root = await target.Document.GetSyntaxRootAsync(cancellationToken);
+            if (root == null)
+                continue;
+
+            var declaration = root.DescendantNodes().FirstOrDefault(node => node.Span == target.Span);
+            var list = GetRewrittenParameterList(declaration);
+            if (list != null && ContainsPreprocessorDirectives(list))
+                return true;
+        }
+
+        foreach (var callSite in callSites)
+        {
+            var root = await callSite.Document.GetSyntaxRootAsync(cancellationToken);
+            if (root == null)
+                continue;
+
+            var invocation = root.DescendantNodes()
+                .FirstOrDefault(node => node.Span == callSite.Span);
+            var list = GetRewrittenArgumentList(invocation);
+            if (list != null && ContainsPreprocessorDirectives(list))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static SyntaxNode? GetRewrittenParameterList(SyntaxNode? declaration) => declaration switch
+    {
+        BaseMethodDeclarationSyntax method => method.ParameterList,
+        LocalFunctionStatementSyntax local => local.ParameterList,
+        _ => null
+    };
+
+    private static SyntaxNode? GetRewrittenArgumentList(SyntaxNode? call) => call switch
+    {
+        InvocationExpressionSyntax invocation => invocation.ArgumentList,
+        BaseObjectCreationExpressionSyntax creation => creation.ArgumentList,
+        ConstructorInitializerSyntax initializer => initializer.ArgumentList,
+        _ => null
+    };
 
     /// <summary>
     /// Finds a method, constructor, or local function by
