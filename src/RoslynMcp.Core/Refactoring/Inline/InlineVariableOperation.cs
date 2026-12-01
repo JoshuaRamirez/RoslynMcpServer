@@ -182,14 +182,11 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
                 "Cannot inline a ref local.");
         }
 
-        // Find all usages
-        var containingMethod = declarator.Ancestors().OfType<BaseMethodDeclarationSyntax>().FirstOrDefault();
-        if (containingMethod == null)
-        {
-            throw new RefactoringException(ErrorCodes.RoslynError, "Variable must be inside a method.");
-        }
+        // Find all usages in the local's actual scope — not only methods
+        // (accessors, top-level statements, field-initializer lambdas). #2982
+        var usageScope = GetUsageScope(declarator);
 
-        var usages = containingMethod.DescendantNodes()
+        var usages = usageScope.DescendantNodes()
             .OfType<IdentifierNameSyntax>()
             .Where(id =>
             {
@@ -226,7 +223,7 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
             }
         }
 
-        if (IsReassigned(containingMethod, variableName, variableSymbol, initializerExpression, semanticModel, cancellationToken))
+        if (IsReassigned(usageScope, variableName, variableSymbol, initializerExpression, semanticModel, cancellationToken))
         {
             throw new RefactoringException(
                 ErrorCodes.MultipleAssignments,
@@ -259,7 +256,12 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
                     .FirstOrDefault();
                 if (statementToRemove != null)
                 {
-                    newRoot = newRoot.RemoveNode(statementToRemove, SyntaxRemoveOptions.KeepLeadingTrivia);
+                    // Top-level locals live in a GlobalStatement; removing only the
+                    // inner statement leaves Statement=null and later throws (#2982).
+                    var nodeToRemove = statementToRemove.Parent is GlobalStatementSyntax global
+                        ? (SyntaxNode)global
+                        : statementToRemove;
+                    newRoot = newRoot.RemoveNode(nodeToRemove, SyntaxRemoveOptions.KeepLeadingTrivia);
                 }
             }
             else
@@ -297,14 +299,15 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
     /// document filter as <c>InlineConstantOperation.ExecuteAllFilesAsync</c>
     /// / <c>GenerateMethodStubOperation.ExecuteAllFilesAsync</c>) and inlines
     /// every eligible local <see cref="VariableDeclaratorSyntax"/> in a
-    /// <see cref="LocalDeclarationStatementSyntax"/> inside a method.
+    /// <see cref="LocalDeclarationStatementSyntax"/> (methods, accessors,
+    /// top-level statements, and initializer lambdas).
     /// Optional <c>sourceFile</c> limits via
     /// <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>.
     /// Linked documents that share a physical path are rewritten once and the
     /// same text is applied to every sibling <see cref="DocumentId"/>
     /// (<see cref="PathResolver.GetPathComparisonKey"/>). Ineligible locals
     /// (no initializer, side effects, reassignment including ++/--, ref/out/in
-    /// or <c>ref</c> expression, nameof, not in a method, uneditable /
+    /// or <c>ref</c> expression, nameof, uneditable /
     /// source-generated docs) are skipped rather than failing the
     /// walk. Deterministic <c>SpanStart</c> order within a file. When every
     /// file is a no-op, succeeds with empty changes.
@@ -518,14 +521,12 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
         if (UsingDeclarationHelpers.IsUsingDeclaration(declarator) || IsRefLocal(variableSymbol, initializerExpression))
             return null;
 
-        var containingMethod = declarator.Ancestors().OfType<BaseMethodDeclarationSyntax>().FirstOrDefault();
-        if (containingMethod == null)
-            return null;
+        var usageScope = GetUsageScope(declarator);
 
         var variableName = declarator.Identifier.Text;
         var targetSpanStart = declarator.SpanStart;
 
-        var usages = containingMethod.DescendantNodes()
+        var usages = usageScope.DescendantNodes()
             .OfType<IdentifierNameSyntax>()
             .Where(id =>
             {
@@ -545,7 +546,7 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
             }
         }
 
-        if (IsReassigned(containingMethod, variableName, variableSymbol, initializerExpression, semanticModel, cancellationToken))
+        if (IsReassigned(usageScope, variableName, variableSymbol, initializerExpression, semanticModel, cancellationToken))
             return null;
 
         if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
@@ -570,7 +571,12 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
                     .OfType<LocalDeclarationStatementSyntax>()
                     .FirstOrDefault();
                 if (statementToRemove != null)
-                    newRoot = newRoot.RemoveNode(statementToRemove, SyntaxRemoveOptions.KeepLeadingTrivia) ?? newRoot;
+                {
+                    var nodeToRemove = statementToRemove.Parent is GlobalStatementSyntax global
+                        ? (SyntaxNode)global
+                        : statementToRemove;
+                    newRoot = newRoot.RemoveNode(nodeToRemove, SyntaxRemoveOptions.KeepLeadingTrivia) ?? newRoot;
+                }
             }
             else
             {
@@ -663,8 +669,33 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
     /// refused (#2462), and so must a write that would land on a re-created object (#3090 review).
     /// A local read inside an index or argument (<c>values[index] = 10</c>) is not a write (#3090).
     /// </summary>
+    /// <summary>
+    /// Innermost callable, accessor, lambda, or compilation unit that can
+    /// contain uses of <paramref name="declarator"/>. Locals in property /
+    /// indexer / event accessors, top-level statements, and field-initializer
+    /// lambdas have no <see cref="BaseMethodDeclarationSyntax"/> ancestor
+    /// (#2982).
+    /// </summary>
+    private static SyntaxNode GetUsageScope(VariableDeclaratorSyntax declarator)
+    {
+        foreach (var ancestor in declarator.Ancestors())
+        {
+            switch (ancestor)
+            {
+                case AccessorDeclarationSyntax:
+                case LocalFunctionStatementSyntax:
+                case AnonymousFunctionExpressionSyntax:
+                case BaseMethodDeclarationSyntax:
+                case CompilationUnitSyntax:
+                    return ancestor;
+            }
+        }
+
+        return declarator.SyntaxTree.GetRoot();
+    }
+
     private static bool IsReassigned(
-        BaseMethodDeclarationSyntax containingMethod,
+        SyntaxNode usageScope,
         string variableName,
         ILocalSymbol variableSymbol,
         ExpressionSyntax initializer,
@@ -672,7 +703,7 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
         CancellationToken cancellationToken)
     {
         bool? shared = null;
-        foreach (var id in containingMethod.DescendantNodes().OfType<IdentifierNameSyntax>())
+        foreach (var id in usageScope.DescendantNodes().OfType<IdentifierNameSyntax>())
         {
             if (id.Identifier.Text != variableName)
                 continue;

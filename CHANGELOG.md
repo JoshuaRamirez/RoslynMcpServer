@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `inline_variable` now inlines locals declared in a property, indexer or event accessor, in top-level statements, and in a field-initializer lambda (#2982). Usage search used only a `BaseMethodDeclarationSyntax` ancestor, so `int doubled = _w * 2;` in a getter (and the same shape in a setter, event accessor, indexer, `int doubled = w * 2;` at top level, or `int half = Seed / 2;` in `public static Func<int> Make = () => …`) was refused with 4003 RoslynError "Variable must be inside a method.", and `allFiles` skipped those locals silently. Uses are now searched in the enclosing accessor, lambda, method, or compilation unit, giving `return (_w * 2) + 1;` and the equivalent rewrites. Locals in ordinary methods and constructors still inline as before.
+
 ## [0.18.0] - 2026-11-29
 
 ### Changed
