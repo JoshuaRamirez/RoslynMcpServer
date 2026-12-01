@@ -104,6 +104,13 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken)
             ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve method symbol.");
 
+        if (ParameterListContainsPreprocessorDirectives(methodDecl.ParameterList))
+        {
+            throw new RefactoringException(
+                ErrorCodes.CompilationError,
+                $"Method '{methodName}' parameter list contains preprocessor directives and cannot be safely rewritten by remove_parameter.");
+        }
+
         var parameter = FindParameter(methodSymbol, @params.ParameterName);
         var removeIndex = parameter.Ordinal;
 
@@ -438,6 +445,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
         var removeIndex = parameter.Ordinal;
 
+        if (ParameterListContainsPreprocessorDirectives(methodDecl.ParameterList))
+            return null;
+
         if (WouldCollideWithSibling(methodSymbol, removeIndex))
             return null;
 
@@ -555,6 +565,30 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
         return newSolution;
     }
+
+
+    /// <summary>
+    /// True when <paramref name="parameterList"/> carries a conditional
+    /// preprocessor directive in its trivia (parameters, separators, or
+    /// parentheses). Removing a parameter would leave the directive mid-line
+    /// (CS1040 / CS1028) or otherwise not at the start of a line (#3577).
+    /// </summary>
+    internal static bool ParameterListContainsPreprocessorDirectives(ParameterListSyntax parameterList)
+    {
+        foreach (var trivia in parameterList.DescendantTrivia(descendIntoTrivia: true))
+        {
+            if (IsConditionalDirectiveTrivia(trivia))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsConditionalDirectiveTrivia(SyntaxTrivia trivia) =>
+        trivia.IsKind(SyntaxKind.IfDirectiveTrivia)
+        || trivia.IsKind(SyntaxKind.ElifDirectiveTrivia)
+        || trivia.IsKind(SyntaxKind.ElseDirectiveTrivia)
+        || trivia.IsKind(SyntaxKind.EndIfDirectiveTrivia);
 
     internal static IParameterSymbol FindParameter(IMethodSymbol method, string name)
     {
