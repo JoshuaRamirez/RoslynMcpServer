@@ -88,6 +88,72 @@ public class IntroduceFieldFileLocalTypeTests
         }
         """;
 
+    private const string NestedInsideFileLocalSource = """
+        using System;
+
+        file class Secret
+        {
+            public int V;
+        }
+
+        file class C
+        {
+            public class Inner
+            {
+                public void Run()
+                {
+                    Secret s = new Secret { V = 3 };
+                    Console.WriteLine(s.V);
+                }
+            }
+        }
+        """;
+
+    private const string DeepNestedInsideFileLocalSource = """
+        using System;
+
+        file class Secret
+        {
+            public int V;
+        }
+
+        file class C
+        {
+            class Mid
+            {
+                class Inner
+                {
+                    public void Run()
+                    {
+                        Secret s = new Secret { V = 3 };
+                        Console.WriteLine(s.V);
+                    }
+                }
+            }
+        }
+        """;
+
+    private const string NestedInsideNonFileLocalSource = """
+        using System;
+
+        file class Secret
+        {
+            public int V;
+        }
+
+        public class C
+        {
+            class Inner
+            {
+                public void Run()
+                {
+                    Secret s = new Secret { V = 3 };
+                    Console.WriteLine(s.V);
+                }
+            }
+        }
+        """;
+
     private const string AllFilesSiblingSource = """
         using System;
 
@@ -190,6 +256,51 @@ public class IntroduceFieldFileLocalTypeTests
         var text = await File.ReadAllTextAsync(workspace.SourcePath);
         Assert.Contains("Secret _s", text, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task IntroduceField_NestedTypeInsideFileLocalContainer_StillSucceeds()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedInsideFileLocalSource);
+        var span = FindLocalDeclarator(NestedInsideFileLocalSource, "Secret s =");
+
+        var result = await Introduce(workspace, span, "_s");
+
+        Assert.True(result.Success, result.Error?.Message);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("Secret _s", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Secret s =", text, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task IntroduceField_DeepNestedTypeInsideFileLocalContainer_StillSucceeds()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(DeepNestedInsideFileLocalSource);
+        var span = FindLocalDeclarator(DeepNestedInsideFileLocalSource, "Secret s =");
+
+        var result = await Introduce(workspace, span, "_s");
+
+        Assert.True(result.Success, result.Error?.Message);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("Secret _s", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Secret s =", text, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task IntroduceField_NestedTypeInsideNonFileLocalContainer_ThrowsInvalidTargetType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedInsideNonFileLocalSource);
+        var span = FindLocalDeclarator(NestedInsideNonFileLocalSource, "Secret s =");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Introduce(workspace, span, "_s"));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("file-local type", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Inner", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(NestedInsideNonFileLocalSource, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
     [SkippableFact]

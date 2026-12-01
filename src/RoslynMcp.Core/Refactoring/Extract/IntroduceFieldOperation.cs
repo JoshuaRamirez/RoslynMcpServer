@@ -971,7 +971,25 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             return false;
 
         var containingSymbol = semanticModel.GetDeclaredSymbol(containingType, cancellationToken) as INamedTypeSymbol;
-        return containingSymbol is not { IsFileLocal: true };
+        // Roslyn reports IsFileLocal false on a nested type that does not
+        // itself carry `file`, even when an enclosing type is file-local.
+        // Those nested types are still file-local and may legally use a
+        // file-local field type (CS9051). Walk ContainingType. #2974 review
+        return !IsInFileLocalContainer(containingSymbol);
+    }
+
+    /// <summary>
+    /// True when <paramref name="type"/> or any enclosing type is file-local.
+    /// </summary>
+    private static bool IsInFileLocalContainer(INamedTypeSymbol? type)
+    {
+        for (var current = type; current != null; current = current.ContainingType)
+        {
+            if (current.IsFileLocal)
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>
