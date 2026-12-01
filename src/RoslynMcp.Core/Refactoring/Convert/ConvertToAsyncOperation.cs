@@ -1101,7 +1101,7 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
 
     internal static SimpleNameSyntax WithMethodName(SimpleNameSyntax name, string newName)
     {
-        return name.WithIdentifier(SyntaxFactory.Identifier(newName).WithTriviaFrom(name.Identifier));
+        return name.WithIdentifier(SyntaxGenerationHelper.EscapedIdentifier(newName).WithTriviaFrom(name.Identifier));
     }
 
     internal static ExpressionSyntax WrapWithAwait(ExpressionSyntax expression)
