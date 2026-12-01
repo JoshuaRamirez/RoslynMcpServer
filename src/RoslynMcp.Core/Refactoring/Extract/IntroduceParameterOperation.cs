@@ -912,7 +912,7 @@ public sealed class IntroduceParameterOperation : RefactoringOperationBase<Intro
         if (!UsesFileLocalTypeInNonFileLocalContainer(parameterType, containingType))
             return;
 
-        var fileLocalName = FindFileLocalTypeName(parameterType!) ?? parameterType!.ToDisplayString();
+        var fileLocalName = FileLocalTypeHelpers.FindFileLocalTypeName(parameterType!) ?? parameterType!.ToDisplayString();
         var containerName = containingType?.Name ?? "unknown";
         throw new RefactoringException(
             ErrorCodes.InvalidTargetType,
@@ -930,69 +930,10 @@ public sealed class IntroduceParameterOperation : RefactoringOperationBase<Intro
         ITypeSymbol? parameterType,
         INamedTypeSymbol? containingType)
     {
-        if (parameterType == null || !ContainsFileLocalType(parameterType))
+        if (parameterType == null || !FileLocalTypeHelpers.ContainsFileLocalType(parameterType))
             return false;
 
-        return !IsInFileLocalContainer(containingType);
+        return !FileLocalTypeHelpers.IsInFileLocalContainer(containingType);
     }
-
-    private static bool IsInFileLocalContainer(INamedTypeSymbol? type)
-    {
-        for (var current = type; current != null; current = current.ContainingType)
-        {
-            if (current.IsFileLocal)
-                return true;
-        }
-
-        return false;
-    }
-
-    private static bool ContainsFileLocalType(ITypeSymbol type)
-    {
-        if (type is INamedTypeSymbol { IsFileLocal: true })
-            return true;
-
-        if (type is IArrayTypeSymbol array)
-            return ContainsFileLocalType(array.ElementType);
-
-        if (type is IPointerTypeSymbol pointer)
-            return ContainsFileLocalType(pointer.PointedAtType);
-
-        if (type is INamedTypeSymbol named)
-        {
-            foreach (var argument in named.TypeArguments)
-            {
-                if (ContainsFileLocalType(argument))
-                    return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string? FindFileLocalTypeName(ITypeSymbol type)
-    {
-        if (type is INamedTypeSymbol { IsFileLocal: true } namedFileLocal)
-            return namedFileLocal.Name;
-
-        if (type is IArrayTypeSymbol array)
-            return FindFileLocalTypeName(array.ElementType);
-
-        if (type is IPointerTypeSymbol pointer)
-            return FindFileLocalTypeName(pointer.PointedAtType);
-
-        if (type is INamedTypeSymbol named)
-        {
-            foreach (var argument in named.TypeArguments)
-            {
-                var found = FindFileLocalTypeName(argument);
-                if (found != null)
-                    return found;
-            }
-        }
-
-        return null;
-    }
-
 
 }

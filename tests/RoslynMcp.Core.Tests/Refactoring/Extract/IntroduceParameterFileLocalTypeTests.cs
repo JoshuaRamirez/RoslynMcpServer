@@ -130,6 +130,78 @@ public class IntroduceParameterFileLocalTypeTests
         }
         """;
 
+    private const string NestedTypeInsideFileTypeSource = """
+        using System;
+
+        file class Secret
+        {
+            public class Inner
+            {
+                public int V;
+            }
+        }
+
+        public class C
+        {
+            public void Run()
+            {
+                Secret.Inner s = new Secret.Inner();
+                Console.WriteLine(s.V);
+            }
+        }
+        """;
+
+    private const string NestedTypeInsideFileTypeInFileContainerSource = """
+        using System;
+
+        file class Secret
+        {
+            public class Inner
+            {
+                public int V;
+            }
+        }
+
+        file class C
+        {
+            public void Run()
+            {
+                Secret.Inner s = new Secret.Inner();
+                Console.WriteLine(s.V);
+            }
+        }
+        """;
+
+    private const string FunctionPointerParamSource = """
+        file class Secret
+        {
+        }
+
+        public class C
+        {
+            public unsafe void Run()
+            {
+                delegate*<Secret, void> d = null;
+                _ = d;
+            }
+        }
+        """;
+
+    private const string FunctionPointerReturnSource = """
+        file class Secret
+        {
+        }
+
+        public class C
+        {
+            public unsafe void Run()
+            {
+                delegate*<Secret> d = null;
+                _ = d;
+            }
+        }
+        """;
+
     private const string AllFilesSiblingSource = """
         using System;
 
@@ -252,8 +324,73 @@ public class IntroduceParameterFileLocalTypeTests
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
+
+    [SkippableFact]
+    public async Task SingleSite_NestedTypeInsideFileType_ThrowsInvalidTargetType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedTypeInsideFileTypeSource);
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Promote(workspace, "s", NestedTypeInsideFileTypeSource, "Secret.Inner s ="));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("file-local type", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(
+            ex.Message.Contains("Secret", StringComparison.Ordinal) || ex.Message.Contains("Inner", StringComparison.Ordinal),
+            ex.Message);
+        Assert.Equal(NestedTypeInsideFileTypeSource, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task SingleSite_NestedTypeInsideFileType_Preview_ThrowsAndDoesNotWrite()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedTypeInsideFileTypeSource);
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Promote(workspace, "s", NestedTypeInsideFileTypeSource, "Secret.Inner s =", preview: true));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Equal(NestedTypeInsideFileTypeSource, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task SingleSite_NestedTypeInsideFileTypeInFileContainer_StillSucceeds()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedTypeInsideFileTypeInFileContainerSource);
+        var result = await Promote(workspace, "s", NestedTypeInsideFileTypeInFileContainerSource, "Secret.Inner s =");
+
+        Assert.True(result.Success, result.Error?.Message);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Matches(@"void Run\(\s*Secret\.Inner s\s*\)", text);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task SingleSite_FunctionPointerParameterType_ThrowsInvalidTargetType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(FunctionPointerParamSource, allowUnsafe: true);
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Promote(workspace, "d", FunctionPointerParamSource, "delegate*<Secret, void> d ="));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("file-local type", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Secret", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(FunctionPointerParamSource, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task SingleSite_FunctionPointerReturnType_ThrowsInvalidTargetType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(FunctionPointerReturnSource, allowUnsafe: true);
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Promote(workspace, "d", FunctionPointerReturnSource, "delegate*<Secret> d ="));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("file-local type", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Secret", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(FunctionPointerReturnSource, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     private static Task<RefactoringResult> Promote(
-        TempWorkspace workspace, string variableName, string source, string snippet, bool preview = false)
+    TempWorkspace workspace, string variableName, string source, string snippet, bool preview = false)
     {
         var line = source.Split('\n').Select((l, i) => (l, i))
             .First(p => p.l.Contains(snippet, StringComparison.Ordinal)).i + 1;
@@ -272,7 +409,7 @@ public class IntroduceParameterFileLocalTypeTests
         public required string SourcePath { get; init; }
         public required WorkspaceContext Context { get; init; }
 
-        public static async Task<TempWorkspace> CreateAsync(string source)
+        public static async Task<TempWorkspace> CreateAsync(string source, bool allowUnsafe = false)
         {
             Skip.IfNot(ModuleInitializer.MsBuildAvailable, ModuleInitializer.MsBuildError ?? "MSBuild not available");
 
@@ -280,13 +417,18 @@ public class IntroduceParameterFileLocalTypeTests
             Directory.CreateDirectory(directory);
             var projectPath = Path.Combine(directory, "TestApp.csproj");
             var sourcePath = Path.Combine(directory, "Program.cs");
+            var unsafeProperty = allowUnsafe
+                ? "                    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n"
+                : "";
             await File.WriteAllTextAsync(projectPath, """
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
                     <TargetFramework>net9.0</TargetFramework>
                     <Nullable>enable</Nullable>
+                    <LangVersion>latest</LangVersion>
                     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
                     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+                """ + unsafeProperty + """
                   </PropertyGroup>
                 </Project>
                 """);
