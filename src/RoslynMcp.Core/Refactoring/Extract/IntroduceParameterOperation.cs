@@ -117,10 +117,23 @@ public sealed class IntroduceParameterOperation : RefactoringOperationBase<Intro
                 $"Local variable '{variableName}' not found at {location}.");
         }
 
-        // Get the containing method
-        var containingMethod = localDecl.Ancestors().OfType<MethodDeclarationSyntax>().FirstOrDefault();
-        if (containingMethod == null)
+        // Prefer the nearest method; do not climb past a local function or
+        // anonymous function onto the outer method (allFiles already skips
+        // this shape: promoting onto the outer method would be incorrect). #2972
+        var nearestExecutable = localDecl.Ancestors()
+            .FirstOrDefault(n =>
+                n is MethodDeclarationSyntax
+                    or LocalFunctionStatementSyntax
+                    or AnonymousFunctionExpressionSyntax);
+        if (nearestExecutable is not MethodDeclarationSyntax containingMethod)
         {
+            if (nearestExecutable is LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.CannotConvert,
+                    "Cannot promote a local declared inside a local function or lambda onto the outer method.");
+            }
+
             throw new RefactoringException(ErrorCodes.CannotConvert,
                 "Local variable must be inside a method to be promoted to a parameter.");
         }
