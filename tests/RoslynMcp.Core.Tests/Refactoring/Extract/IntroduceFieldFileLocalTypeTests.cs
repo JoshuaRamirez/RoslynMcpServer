@@ -154,6 +154,78 @@ public class IntroduceFieldFileLocalTypeTests
         }
         """;
 
+    private const string NestedTypeInsideFileTypeSource = """
+        using System;
+
+        file class Secret
+        {
+            public class Inner
+            {
+                public int V;
+            }
+        }
+
+        public class C
+        {
+            public void Run()
+            {
+                Secret.Inner s = new Secret.Inner();
+                Console.WriteLine(s.V);
+            }
+        }
+        """;
+
+    private const string NestedTypeInsideFileTypeInFileContainerSource = """
+        using System;
+
+        file class Secret
+        {
+            public class Inner
+            {
+                public int V;
+            }
+        }
+
+        file class C
+        {
+            public void Run()
+            {
+                Secret.Inner s = new Secret.Inner();
+                Console.WriteLine(s.V);
+            }
+        }
+        """;
+
+    private const string FunctionPointerParamSource = """
+        file class Secret
+        {
+        }
+
+        public class C
+        {
+            public unsafe void Run()
+            {
+                delegate*<Secret, void> d = null;
+                _ = d;
+            }
+        }
+        """;
+
+    private const string FunctionPointerReturnSource = """
+        file class Secret
+        {
+        }
+
+        public class C
+        {
+            public unsafe void Run()
+            {
+                delegate*<Secret> d = null;
+                _ = d;
+            }
+        }
+        """;
+
     private const string AllFilesSiblingSource = """
         using System;
 
@@ -322,21 +394,83 @@ public class IntroduceFieldFileLocalTypeTests
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
+
+    [SkippableFact]
+    public async Task IntroduceField_NestedTypeInsideFileType_ThrowsInvalidTargetType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedTypeInsideFileTypeSource);
+        var span = FindLocalDeclarator(NestedTypeInsideFileTypeSource, "Secret.Inner s =");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Introduce(workspace, span, "_s"));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("file-local type", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(
+            ex.Message.Contains("Secret", StringComparison.Ordinal) || ex.Message.Contains("Inner", StringComparison.Ordinal),
+            ex.Message);
+        Assert.Equal(NestedTypeInsideFileTypeSource, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task IntroduceField_NestedTypeInsideFileTypeInFileContainer_StillSucceeds()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedTypeInsideFileTypeInFileContainerSource);
+        var span = FindLocalDeclarator(NestedTypeInsideFileTypeInFileContainerSource, "Secret.Inner s =");
+
+        var result = await Introduce(workspace, span, "_s");
+
+        Assert.True(result.Success, result.Error?.Message);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("Secret.Inner _s", text, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task IntroduceField_FunctionPointerParameterType_ThrowsInvalidTargetType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(FunctionPointerParamSource, allowUnsafe: true);
+        var span = FindLocalDeclarator(FunctionPointerParamSource, "delegate*<Secret, void> d =");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Introduce(workspace, span, "_d"));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("file-local type", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Secret", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(FunctionPointerParamSource, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task IntroduceField_FunctionPointerReturnType_ThrowsInvalidTargetType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(FunctionPointerReturnSource, allowUnsafe: true);
+        var span = FindLocalDeclarator(FunctionPointerReturnSource, "delegate*<Secret> d =");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Introduce(workspace, span, "_d"));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("file-local type", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Secret", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(FunctionPointerReturnSource, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     private static Task<RefactoringResult> Introduce(
-        TempWorkspace workspace,
-        (int StartLine, int StartColumn, int EndLine, int EndColumn) span,
-        string fieldName,
-        bool preview = false) =>
-        new IntroduceFieldOperation(workspace.Context).ExecuteAsync(new IntroduceFieldParams
-        {
-            SourceFile = workspace.SourcePath,
-            StartLine = span.StartLine,
-            StartColumn = span.StartColumn,
-            EndLine = span.EndLine,
-            EndColumn = span.EndColumn,
-            FieldName = fieldName,
-            Preview = preview
-        });
+    TempWorkspace workspace,
+    (int StartLine, int StartColumn, int EndLine, int EndColumn) span,
+    string fieldName,
+    bool preview = false) =>
+    new IntroduceFieldOperation(workspace.Context).ExecuteAsync(new IntroduceFieldParams
+    {
+        SourceFile = workspace.SourcePath,
+        StartLine = span.StartLine,
+        StartColumn = span.StartColumn,
+        EndLine = span.EndLine,
+        EndColumn = span.EndColumn,
+        FieldName = fieldName,
+        Preview = preview
+    });
 
     /// <summary>
     /// Span covering the declarator identifier in a local declaration whose text
@@ -410,7 +544,7 @@ public class IntroduceFieldFileLocalTypeTests
         public required string SourcePath { get; init; }
         public required WorkspaceContext Context { get; init; }
 
-        public static async Task<TempWorkspace> CreateAsync(string source)
+        public static async Task<TempWorkspace> CreateAsync(string source, bool allowUnsafe = false)
         {
             Skip.IfNot(ModuleInitializer.MsBuildAvailable, ModuleInitializer.MsBuildError ?? "MSBuild not available");
 
@@ -419,6 +553,9 @@ public class IntroduceFieldFileLocalTypeTests
 
             var projectPath = Path.Combine(directory, "TestApp.csproj");
             var sourcePath = Path.Combine(directory, "Program.cs");
+            var unsafeProperty = allowUnsafe
+                ? "                    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n"
+                : "";
 
             await File.WriteAllTextAsync(projectPath, """
                 <Project Sdk="Microsoft.NET.Sdk">
@@ -428,6 +565,7 @@ public class IntroduceFieldFileLocalTypeTests
                     <LangVersion>latest</LangVersion>
                     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
                     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+                """ + unsafeProperty + """
                   </PropertyGroup>
                 </Project>
                 """);
