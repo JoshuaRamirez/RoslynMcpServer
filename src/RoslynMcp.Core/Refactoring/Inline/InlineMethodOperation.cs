@@ -75,7 +75,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         if (!File.Exists(sourceFile))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
 
-        if (!IdentifierPattern.IsMatch(methodName))
+        if (!IdentifierPattern.IsMatch(SyntaxIdentifierValidation.NormalizeIdentifier(methodName)))
             throw new RefactoringException(ErrorCodes.InvalidSymbolName, $"'{methodName}' is not a valid method name.");
 
         if (@params.Line.HasValue && @params.Line < 1)
@@ -446,6 +446,14 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             cancellationToken);
     }
 
+    /// <summary>
+    /// Matches <paramref name="methodName"/> to a declaration identifier by
+    /// <c>ValueText</c> after <see cref="SyntaxIdentifierValidation.NormalizeIdentifier"/>,
+    /// so <c>methodName</c> "class" finds <c>void @class()</c> (#3603).
+    /// </summary>
+    private static bool MethodNameMatches(SyntaxToken identifier, string methodName) =>
+        identifier.ValueText == SyntaxIdentifierValidation.NormalizeIdentifier(methodName);
+
     internal static MethodDeclarationSyntax FindMethodDeclaration(SyntaxNode root, InlineMethodParams @params)
     {
         var methodName = @params.MethodName
@@ -453,7 +461,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         var methods = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (methods.Count == 0)
@@ -549,7 +557,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     {
         var methods = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (column.HasValue)
@@ -1180,7 +1188,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     string methodName)
     {
         var methodDecl = node.AncestorsAndSelf().OfType<MethodDeclarationSyntax>().FirstOrDefault();
-        if (methodDecl == null || methodDecl.Identifier.Text != methodName)
+        if (methodDecl == null || !MethodNameMatches(methodDecl.Identifier, methodName))
             return false;
 
         return methodDecl.Identifier.Span.Contains(location.SourceSpan) ||
@@ -1469,7 +1477,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         var sameName = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (sameName.Count != 1)

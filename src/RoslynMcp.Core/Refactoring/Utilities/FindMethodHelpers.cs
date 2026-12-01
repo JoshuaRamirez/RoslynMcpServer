@@ -17,6 +17,18 @@ namespace RoslynMcp.Core.Refactoring.Utilities;
 internal static class FindMethodHelpers
 {
     /// <summary>
+    /// True when <paramref name="identifier"/> is the method named
+    /// <paramref name="methodName"/>, comparing <c>ValueText</c> after
+    /// <see cref="SyntaxIdentifierValidation.NormalizeIdentifier"/> so
+    /// <c>methodName</c> "class" matches <c>void @class()</c> (#3602).
+    /// </summary>
+    internal static bool MethodNameMatches(SyntaxToken identifier, string methodName)
+    {
+        var requested = SyntaxIdentifierValidation.NormalizeIdentifier(methodName);
+        return identifier.ValueText == requested;
+    }
+
+    /// <summary>
     /// Finds a method. Omitted <paramref name="column"/> keeps today's
     /// MethodName + optional Line start-line pick (a single name match
     /// with no line is used as-is; line uses start-line equality; several
@@ -34,7 +46,7 @@ internal static class FindMethodHelpers
     {
         var methods = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (column.HasValue)
@@ -81,7 +93,7 @@ internal static class FindMethodHelpers
     {
         var methods = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (column.HasValue)
@@ -129,7 +141,7 @@ internal static class FindMethodHelpers
     {
         var methods = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (methods.Count == 0)
