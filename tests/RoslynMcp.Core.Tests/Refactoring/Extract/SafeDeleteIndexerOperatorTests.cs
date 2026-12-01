@@ -87,6 +87,177 @@ public class SafeDeleteIndexerOperatorTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    private const string ImplicitConversionUseReturnSource = """
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+        }
+
+        public static class Use
+        {
+            public static long Get(Cell c) => c;
+        }
+        """;
+
+    private const string ImplicitConversionUseLocalSource = """
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+        }
+
+        public static class Use
+        {
+            public static long FromLocal(Cell c)
+            {
+                long x = c;
+                return x;
+            }
+        }
+        """;
+
+    private const string ImplicitConversionUseArgumentSource = """
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+        }
+
+        public static class Use
+        {
+            public static void Consume(long value) { }
+            public static void Call(Cell c) => Consume(c);
+        }
+        """;
+
+    private const string ImplicitConversionUseGenericSource = """
+        public interface IToInt<T> where T : IToInt<T>
+        {
+            static abstract implicit operator int(T t);
+        }
+
+        public static class Use
+        {
+            public static int Get<T>(T t) where T : IToInt<T> => t;
+        }
+        """;
+
+    private const string NamedConversionTypeSource = """
+        public class @class { }
+
+        public sealed class Cell
+        {
+            public static implicit operator @class(Cell c) => new @class();
+        }
+        """;
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_Return_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(ImplicitConversionUseReturnSource, "operator long", "RoslynMcpSafeDeleteImplRet_");
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_Local_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(ImplicitConversionUseLocalSource, "operator long", "RoslynMcpSafeDeleteImplLoc_");
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_Argument_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(ImplicitConversionUseArgumentSource, "operator long", "RoslynMcpSafeDeleteImplArg_");
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_GenericStaticAbstract_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(ImplicitConversionUseGenericSource, "operator int", "RoslynMcpSafeDeleteImplGen_");
+    }
+
+    private const string UnusedLongConversionSource = """
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+            public int Value { get; set; }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task SafeDelete_Conversion_NarrowSelection_Long_DeletesUnused()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(UnusedLongConversionSource, "RoslynMcpSafeDeleteConvLong_");
+        var span = FindSpan(UnusedLongConversionSource, "long");
+        var result = await Delete(workspace, span);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.DoesNotContain("implicit operator long", after, StringComparison.Ordinal);
+        Assert.Contains("public int Value", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_Conversion_NarrowSelection_OperatorKeyword_DeletesUnused()
+    {
+        // "operator +" is a different operator; select the conversion's own operator keyword
+        // by starting at "operator int".
+        await AssertUnusedConversionDeletesAt(OperatorSource, "operator int", "RoslynMcpSafeDeleteConvOpKw_", token: "operator");
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_Conversion_NarrowSelection_ImplicitKeyword_DeletesUnused()
+    {
+        await AssertUnusedConversionDeletesAt(OperatorSource, "implicit", "RoslynMcpSafeDeleteConvImpl_");
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_Conversion_NamedType_DeletesUnused()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NamedConversionTypeSource, "RoslynMcpSafeDeleteConvClass_");
+        // Select the conversion target `@class`, not the type declaration.
+        var typeSpan = FindSpan(NamedConversionTypeSource, "@class(Cell");
+        var result = await Delete(workspace, typeSpan);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.DoesNotContain("implicit operator @class", after, StringComparison.Ordinal);
+        Assert.Contains("public class @class", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    private static async Task AssertUsedConversionRefused(string source, string snippet, string prefix)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source, prefix);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var span = FindSpan(source, snippet);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => Delete(workspace, span));
+
+        Assert.Equal(ErrorCodes.MemberHasUsages, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    private static async Task AssertUnusedConversionDeletesAt(
+        string source, string snippet, string prefix, string? token = null)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source, prefix);
+        var span = FindSpan(source, snippet);
+        if (token != null)
+        {
+            // Narrow the already-located span to just the leading token text.
+            var index = source.IndexOf(snippet, StringComparison.Ordinal);
+            span = (GetLineColumn(source, index).Line, GetLineColumn(source, index).Column,
+                GetLineColumn(source, index + token.Length).Line, GetLineColumn(source, index + token.Length).Column);
+        }
+
+        var result = await Delete(workspace, span);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.DoesNotContain("implicit operator int", after, StringComparison.Ordinal);
+        Assert.Contains("operator +", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
     private static Task<RefactoringResult> Delete(
         TempWorkspace workspace, (int StartLine, int StartColumn, int EndLine, int EndColumn) span, bool preview = false) =>
         new SafeDeleteOperation(workspace.Context).ExecuteAsync(new SafeDeleteParams

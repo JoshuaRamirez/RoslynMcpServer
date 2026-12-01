@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Operations;
 using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
@@ -598,6 +599,16 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
                 if (declaredOnToken != null && IdentifierOverlaps(tokenNode, span))
                     return SymbolSelectionHelpers.ConfirmSymbolName(declaredOnToken, @params.SymbolName);
 
+                // Prefer a conversion / operator / indexer declaration when
+                // the token is implicit/explicit/operator/this or the
+                // conversion's target type, including a named type such as
+                // @class. GetSymbolInfo on that identifier would otherwise
+                // resolve the type, not the conversion. #945
+                var operatorLike = TryResolveOperatorLikeDeclaration(
+                    token, span, semanticModel, @params, cancellationToken);
+                if (operatorLike != null)
+                    return operatorLike;
+
                 if (token.IsKind(SyntaxKind.IdentifierToken))
                 {
                     var tokenSymbol = semanticModel.GetSymbolInfo(tokenNode, cancellationToken).Symbol;
@@ -647,6 +658,69 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
         IndexerDeclarationSyntax indexer => indexer.ThisKeyword,
         _ => null
     };
+
+    private static ISymbol? TryResolveOperatorLikeDeclaration(
+        SyntaxToken token,
+        TextSpan span,
+        SemanticModel semanticModel,
+        SafeDeleteParams @params,
+        CancellationToken cancellationToken)
+    {
+        for (var current = token.Parent; current != null; current = current.Parent)
+        {
+            switch (current)
+            {
+                case ConversionOperatorDeclarationSyntax conversion
+                    when IsConversionSelectorToken(token, conversion, span):
+                    {
+                        var declared = semanticModel.GetDeclaredSymbol(conversion, cancellationToken);
+                        return declared == null
+                            ? null
+                            : SymbolSelectionHelpers.ConfirmSymbolName(declared, @params.SymbolName);
+                    }
+                case OperatorDeclarationSyntax operatorDecl
+                    when IsOperatorSelectorToken(token, operatorDecl):
+                    {
+                        var declared = semanticModel.GetDeclaredSymbol(operatorDecl, cancellationToken);
+                        return declared == null
+                            ? null
+                            : SymbolSelectionHelpers.ConfirmSymbolName(declared, @params.SymbolName);
+                    }
+                case IndexerDeclarationSyntax indexer
+                    when token.IsKind(SyntaxKind.ThisKeyword) || token == indexer.ThisKeyword:
+                    {
+                        var declared = semanticModel.GetDeclaredSymbol(indexer, cancellationToken);
+                        return declared == null
+                            ? null
+                            : SymbolSelectionHelpers.ConfirmSymbolName(declared, @params.SymbolName);
+                    }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsConversionSelectorToken(
+        SyntaxToken token,
+        ConversionOperatorDeclarationSyntax conversion,
+        TextSpan span)
+    {
+        return token.IsKind(SyntaxKind.ImplicitKeyword)
+            || token.IsKind(SyntaxKind.ExplicitKeyword)
+            || token.IsKind(SyntaxKind.OperatorKeyword)
+            || conversion.Type.Span.Contains(token.Span)
+            || conversion.Type.Span.OverlapsWith(span)
+            || span.OverlapsWith(conversion.Type.Span);
+    }
+
+    private static bool IsOperatorSelectorToken(
+        SyntaxToken token,
+        OperatorDeclarationSyntax operatorDecl)
+    {
+        return token.IsKind(SyntaxKind.OperatorKeyword)
+            || token == operatorDecl.OperatorToken
+            || operatorDecl.OperatorToken.Span.OverlapsWith(token.Span);
+    }
 
     private static ISymbol NormalizeDeletableSymbol(ISymbol symbol)
     {
@@ -756,9 +830,104 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
             }
         }
 
+        usages.AddRange(await FindImplicitConversionUsagesAsync(symbol, solution, usages, cancellationToken));
         usages.AddRange(FindContractObligations(symbol));
         usages.AddRange(await FindInterfaceImplementationsAsync(symbol, solution, cancellationToken));
         return usages;
+    }
+
+    /// <summary>
+    /// Implicit user-defined conversions are not reported by
+    /// <c>SymbolFinder.FindReferencesAsync</c>. Walk expressions for
+    /// <c>IConversionOperation</c> / <c>SemanticModel.GetConversion</c>
+    /// whose operator is the target (OriginalDefinition) so a used
+    /// <c>implicit operator</c> is refused as in-use (3119), like an
+    /// explicit cast. #945
+    /// </summary>
+    private static async Task<IReadOnlyList<UsageLocation>> FindImplicitConversionUsagesAsync(
+        ISymbol symbol,
+        Solution solution,
+        IReadOnlyList<UsageLocation> existing,
+        CancellationToken cancellationToken)
+    {
+        if (symbol is not IMethodSymbol { MethodKind: MethodKind.Conversion } conversion)
+            return [];
+
+        var target = conversion.OriginalDefinition;
+        var declarationSpans = conversion.DeclaringSyntaxReferences
+            .Select(reference => reference.GetSyntax().FullSpan)
+            .ToList();
+        var seen = existing
+            .Select(usage => (usage.File, usage.Line, usage.Column))
+            .ToHashSet();
+        var usages = new List<UsageLocation>();
+
+        foreach (var document in solution.Projects.SelectMany(project => project.Documents))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+            var model = await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+            if (root == null || model == null)
+                continue;
+
+            foreach (var expression in root.DescendantNodes().OfType<ExpressionSyntax>())
+            {
+                if (declarationSpans.Any(span => span.Contains(expression.Span)))
+                    continue;
+
+                if (!ConversionOperatorMatches(model, expression, target, cancellationToken))
+                    continue;
+
+                var location = expression.GetLocation();
+                if (!location.IsInSource)
+                    continue;
+
+                var lineSpan = location.GetLineSpan();
+                var key = (
+                    document.FilePath ?? lineSpan.Path,
+                    lineSpan.StartLinePosition.Line + 1,
+                    lineSpan.StartLinePosition.Character + 1);
+                if (!seen.Add(key))
+                    continue;
+
+                usages.Add(new UsageLocation(
+                    key.Item1,
+                    key.Item2,
+                    key.Item3,
+                    GetSnippet(location)));
+            }
+        }
+
+        return usages;
+    }
+
+    private static bool ConversionOperatorMatches(
+        SemanticModel model,
+        ExpressionSyntax expression,
+        ISymbol target,
+        CancellationToken cancellationToken)
+    {
+        if (IsTargetConversionMethod(model.GetConversion(expression, cancellationToken).MethodSymbol, target))
+            return true;
+
+        for (var operation = model.GetOperation(expression, cancellationToken);
+             operation != null;
+             operation = operation.Parent)
+        {
+            if (operation is IConversionOperation conversion &&
+                IsTargetConversionMethod(conversion.OperatorMethod, target))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsTargetConversionMethod(IMethodSymbol? method, ISymbol target)
+    {
+        return method != null &&
+               SymbolEqualityComparer.Default.Equals(method.OriginalDefinition, target);
     }
 
     /// <summary>
