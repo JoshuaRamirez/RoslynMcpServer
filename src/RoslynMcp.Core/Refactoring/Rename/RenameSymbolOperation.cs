@@ -788,11 +788,11 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
 
     /// <summary>
     /// True when <paramref name="newName"/> collides with a parameter, method
-    /// type parameter, local, or local function in the enclosing method.
-    /// Conservative: any same-name local in the method body counts as a
-    /// conflict (sibling-block renames may be skipped; skip-not-throw).
-    /// Local functions also walk every enclosing method, local function, and
-    /// lambda so a nested function cannot silently shadow an outer one (#2962).
+    /// type parameter, local, or local function whose declaration scope overlaps
+    /// the renamed symbol (same block or one enclosing the other; CS0136).
+    /// Sibling blocks do not conflict (#3478). Local functions also walk every
+    /// enclosing method, local function, and lambda so a nested function cannot
+    /// silently shadow an outer one (#2962).
     /// </summary>
     internal static bool HasMethodScopeNameConflict(ISymbol symbol, string newName)
     {
@@ -818,7 +818,8 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         foreach (var parameter in method.Parameters)
         {
             if (parameter.Name == newName
-                && !SymbolEqualityComparer.Default.Equals(parameter, symbol))
+                && !SymbolEqualityComparer.Default.Equals(parameter, symbol)
+                && ConflictsInLocalScope(symbol, parameter))
             {
                 return true;
             }
@@ -827,7 +828,8 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         foreach (var typeParameter in method.TypeParameters)
         {
             if (typeParameter.Name == newName
-                && !SymbolEqualityComparer.Default.Equals(typeParameter, symbol))
+                && !SymbolEqualityComparer.Default.Equals(typeParameter, symbol)
+                && ConflictsInLocalScope(symbol, typeParameter))
             {
                 return true;
             }
@@ -846,7 +848,8 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                     continue;
                 if (IsDeclaredBySymbol(symbol, declarator.Span))
                     continue;
-                return true;
+                if (ConflictsInLocalScope(symbol, declarator))
+                    return true;
             }
 
             foreach (var designation in body.DescendantNodes().OfType<SingleVariableDesignationSyntax>())
@@ -855,7 +858,8 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                     continue;
                 if (IsDeclaredBySymbol(symbol, designation.Span))
                     continue;
-                return true;
+                if (ConflictsInLocalScope(symbol, designation))
+                    return true;
             }
 
             // Simple foreach / catch identifiers are not VariableDeclaratorSyntax;
@@ -881,7 +885,8 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                     continue;
                 if (IsDeclaredBySymbol(symbol, identifier.Span))
                     continue;
-                return true;
+                if (ConflictsInLocalScope(symbol, node))
+                    return true;
             }
 
             foreach (var localFunction in body.DescendantNodes().OfType<LocalFunctionStatementSyntax>())
@@ -890,7 +895,8 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                     continue;
                 if (IsDeclaredBySymbol(symbol, localFunction.Identifier.Span))
                     continue;
-                return true;
+                if (ConflictsInLocalScope(symbol, localFunction))
+                    return true;
             }
         }
 
@@ -920,6 +926,71 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="symbol"/> and <paramref name="existing"/> share a
+    /// declaration space or one scope encloses the other (CS0136). Sibling blocks
+    /// do not conflict.
+    /// </summary>
+    internal static bool ConflictsInLocalScope(ISymbol symbol, SyntaxNode existing)
+    {
+        var existingScope = GetLocalDeclarationScope(existing);
+        var refs = symbol.DeclaringSyntaxReferences;
+        if (refs.Length == 0)
+            return true;
+
+        foreach (var syntaxRef in refs)
+        {
+            if (LocalScopesConflict(GetLocalDeclarationScope(syntaxRef.GetSyntax()), existingScope))
+                return true;
+        }
+
+        return false;
+    }
+
+    internal static bool ConflictsInLocalScope(ISymbol symbol, ISymbol existing)
+    {
+        var refs = existing.DeclaringSyntaxReferences;
+        if (refs.Length == 0)
+            return true;
+
+        return refs.Any(syntaxRef => ConflictsInLocalScope(symbol, syntaxRef.GetSyntax()));
+    }
+
+    /// <summary>
+    /// Declaration space that owns <paramref name="declaration"/>. A local
+    /// function's name lives in the enclosing block; parameters and locals live
+    /// in the nearest block, function, or method.
+    /// </summary>
+    internal static SyntaxNode? GetLocalDeclarationScope(SyntaxNode declaration)
+    {
+        // The local function's name is introduced in the enclosing block, not
+        // inside the function body (two local functions in the same block conflict).
+        if (declaration is LocalFunctionStatementSyntax localFunction)
+            return localFunction.Ancestors().FirstOrDefault(IsLocalDeclarationScope);
+
+        return declaration.AncestorsAndSelf().FirstOrDefault(IsLocalDeclarationScope);
+    }
+
+    private static bool IsLocalDeclarationScope(SyntaxNode node) =>
+        node is BlockSyntax
+            or AnonymousFunctionExpressionSyntax
+            or LocalFunctionStatementSyntax
+            or MethodDeclarationSyntax
+            or AccessorDeclarationSyntax
+            or ConstructorDeclarationSyntax
+            or DestructorDeclarationSyntax
+            or OperatorDeclarationSyntax
+            or ConversionOperatorDeclarationSyntax;
+
+    private static bool LocalScopesConflict(SyntaxNode? scopeA, SyntaxNode? scopeB)
+    {
+        if (scopeA == null || scopeB == null)
+            return true;
+        if (scopeA == scopeB)
+            return true;
+        return scopeA.Span.Contains(scopeB.Span) || scopeB.Span.Contains(scopeA.Span);
     }
 
     private void ValidateAllFilesChangedDocumentsAreEditable(Solution oldSolution, Solution newSolution)
