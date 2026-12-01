@@ -1,5 +1,6 @@
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
+using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Workspace;
 using Xunit;
 
@@ -22,6 +23,44 @@ public class MoveTypeToFileKeywordTypeNameTests
             public int Size { get; set; }
         }
         """;
+
+    private const string NamespacedSource = """
+        namespace Ns
+        {
+            public class @class
+            {
+                public int Value { get; set; }
+            }
+
+            public class Widget
+            {
+                public int Size { get; set; }
+            }
+        }
+        """;
+
+    private const string NestedBillingSource = """
+        namespace Company.Billing
+        {
+            public class @class
+            {
+                public int Value { get; set; }
+            }
+        }
+        """;
+
+    [Theory]
+    [InlineData("Ns.@class", "Ns.class")]
+    [InlineData("global::Ns.@class", "global::Ns.class")]
+    [InlineData("Billing.@class", "Billing.class")]
+    [InlineData("Company.Billing.@class", "Company.Billing.class")]
+    [InlineData("Ns.class", "Ns.class")]
+    [InlineData("@class", "class")]
+    [InlineData("Box`1", "Box`1")]
+    public void NormalizeQualifiedTypeName_StripsAtPerSegment(string input, string expected)
+    {
+        Assert.Equal(expected, SyntaxIdentifierValidation.NormalizeQualifiedTypeName(input));
+    }
 
     [SkippableFact]
     public async Task MoveTypeToFile_SymbolNameClass_FindsAtClass()
@@ -85,17 +124,125 @@ public class MoveTypeToFileKeywordTypeNameTests
         Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
     }
 
+    [SkippableTheory]
+    [InlineData("Ns.@class")]
+    [InlineData("global::Ns.@class")]
+    public async Task MoveTypeToFile_QualifiedAtClass_FindsType(string symbolName)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NamespacedSource, "RoslynMcpMoveTypeQualAtClass_");
+        var target = Path.Combine(workspace.DirectoryPath, "MovedClass.cs");
+        var result = await new MoveTypeToFileOperation(workspace.Context).ExecuteAsync(new MoveTypeToFileParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = symbolName,
+            TargetFile = target,
+            CreateTargetFile = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var moved = Normalize(await File.ReadAllTextAsync(target));
+        Assert.Equal("namespace Ns;", FirstLine(moved, "namespace "));
+        Assert.Equal("public class @class", FirstLine(moved, "public class @class"));
+        var remaining = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.DoesNotContain("class @class", remaining, StringComparison.Ordinal);
+        Assert.Contains("class Widget", remaining, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task MoveTypeToFile_NestedNamespaceBillingAtClass_FindsType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedBillingSource, "RoslynMcpMoveTypeBillingAtClass_");
+        var target = Path.Combine(workspace.DirectoryPath, "MovedClass.cs");
+        var result = await new MoveTypeToFileOperation(workspace.Context).ExecuteAsync(new MoveTypeToFileParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Billing.@class",
+            TargetFile = target,
+            CreateTargetFile = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var moved = Normalize(await File.ReadAllTextAsync(target));
+        Assert.Equal("namespace Company.Billing;", FirstLine(moved, "namespace "));
+        Assert.Equal("public class @class", FirstLine(moved, "public class @class"));
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
+    [SkippableTheory]
+    [InlineData("Ns.@class")]
+    [InlineData("global::Ns.@class")]
+    public async Task MoveTypeToNamespace_QualifiedAtClass_FindsType(string symbolName)
+    {
+        const string source = """
+            namespace Ns
+            {
+                public class @class
+                {
+                    public int Value { get; set; }
+                }
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source, "RoslynMcpMoveNsQualAtClass_");
+        var result = await new MoveTypeToNamespaceOperation(workspace.Context).ExecuteAsync(new MoveTypeToNamespaceParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = symbolName,
+            TargetNamespace = "New.Ns"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await FindFileContainingAsync(workspace.DirectoryPath, "class @class"));
+        Assert.Equal("namespace New.Ns", NamespaceName(after));
+        Assert.Equal("public class @class", FirstLine(after, "public class @class"));
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task MoveTypeToNamespace_NestedNamespaceBillingAtClass_FindsType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedBillingSource, "RoslynMcpMoveNsBillingAtClass_");
+        var result = await new MoveTypeToNamespaceOperation(workspace.Context).ExecuteAsync(new MoveTypeToNamespaceParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Billing.@class",
+            TargetNamespace = "New.Ns"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await FindFileContainingAsync(workspace.DirectoryPath, "class @class"));
+        Assert.Equal("namespace New.Ns", NamespaceName(after));
+        Assert.Equal("public class @class", FirstLine(after, "public class @class"));
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
     private static string Normalize(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);
 
-    private static int LineOf(string source, string fragment)
+    private static string FirstLine(string text, string prefix)
     {
-        var lines = source.Replace("\r\n", "\n").Split('\n');
-        for (var i = 0; i < lines.Length; i++)
+        var line = text.Split('\n')
+            .Select(l => l.Trim())
+            .FirstOrDefault(l => l.StartsWith(prefix, StringComparison.Ordinal));
+        Assert.False(string.IsNullOrEmpty(line), text);
+        return line!;
+    }
+
+    private static string NamespaceName(string text)
+    {
+        var line = FirstLine(text, "namespace ");
+        return line.TrimEnd('{', ';').TrimEnd();
+    }
+
+    private static async Task<string> FindFileContainingAsync(string directory, string fragment)
+    {
+        foreach (var path in Directory.GetFiles(directory, "*.cs", SearchOption.AllDirectories))
         {
-            if (lines[i].Contains(fragment, StringComparison.Ordinal))
-                return i + 1;
+            var text = await File.ReadAllTextAsync(path);
+            if (text.Contains(fragment, StringComparison.Ordinal))
+                return text;
         }
-        throw new InvalidOperationException($"Fragment '{fragment}' not found.");
+
+        throw new InvalidOperationException($"No .cs file in {directory} contains '{fragment}'.");
     }
 
     private sealed class TempWorkspace : IAsyncDisposable
@@ -146,7 +293,8 @@ public class MoveTypeToFileKeywordTypeNameTests
 
         public async Task<IReadOnlyList<string>> GetProjectErrorDiagnosticsAsync()
         {
-            var document = Context.GetDocumentByPath(SourcePath);
+            var document = Context.GetDocumentByPath(SourcePath)
+                ?? Context.Solution.Projects.SelectMany(p => p.Documents).FirstOrDefault();
             Assert.NotNull(document);
             var project = document.Project;
             foreach (var path in Directory.GetFiles(DirectoryPath, "*.cs"))

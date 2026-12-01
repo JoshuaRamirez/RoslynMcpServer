@@ -264,14 +264,15 @@ public sealed class TypeSymbolResolver
             .OfType<BaseNamespaceDeclarationSyntax>()
             .Reverse()
             .Select(ns => ns.Name.ToString())
-            .Append(SyntaxIdentifierValidation.NormalizeIdentifier(type.Identifier.ValueText));
-        var fullName = string.Join(".", segments);
-        if (string.Equals(fullName, qualifiedName, StringComparison.Ordinal))
+            .Append(type.Identifier.ValueText);
+        var fullName = SyntaxIdentifierValidation.NormalizeQualifiedTypeName(string.Join(".", segments));
+        var requested = SyntaxIdentifierValidation.NormalizeQualifiedTypeName(qualifiedName);
+        if (string.Equals(fullName, requested, StringComparison.Ordinal))
         {
             return true;
         }
 
-        return !exact && fullName.EndsWith("." + qualifiedName, StringComparison.Ordinal);
+        return !exact && fullName.EndsWith("." + requested, StringComparison.Ordinal);
     }
 
     /// <summary>
