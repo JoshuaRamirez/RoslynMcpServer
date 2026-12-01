@@ -451,8 +451,9 @@ public static class SyntaxGenerationHelper
 
         if (method.TypeParameters.Length > 0)
         {
+            // EscapedIdentifier so M<@class> is emitted as M<@class>, not M<class> (#1310).
             var typeParams = method.TypeParameters.Select(tp =>
-                SyntaxFactory.TypeParameter(tp.Name));
+                SyntaxFactory.TypeParameter(EscapedIdentifier(tp.Name)));
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(SyntaxFactory.SeparatedList(typeParams)));
         }
