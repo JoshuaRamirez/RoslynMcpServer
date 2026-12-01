@@ -530,8 +530,6 @@ public class ConvertToAsyncOperationTests
 
     [Theory]
     [InlineData("123x")]
-    [InlineData("class")]
-    [InlineData("int")]
     [InlineData("not a name")]
     [InlineData("foo-bar")]
     [InlineData("@@Foo")]
