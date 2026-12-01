@@ -29,6 +29,26 @@ public class GenerateConstructorPreviewPlacementTests
         }
         """;
 
+    private static readonly string TabSource =
+        "public class Logger\n{\n\tprivate readonly string _name;\n}\n";
+
+    private const string TwoSpaceSource = """
+        public class Logger
+        {
+          private readonly string _name;
+        }
+        """;
+
+    private const string NestedSource = """
+        public class Outer
+        {
+            public class Logger
+            {
+                private readonly string _name;
+            }
+        }
+        """;
+
     [SkippableFact]
     public async Task Preview_LastFieldUnderIf_ShowsConstructorAfterEndifAndWritesNothing()
     {
@@ -41,11 +61,10 @@ public class GenerateConstructorPreviewPlacementTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
 
         var snippet = Normalize(result.PendingChanges!.ElementAt(0).AfterSnippet ?? "");
-        var endif = snippet.LastIndexOf("#endif", StringComparison.Ordinal);
-        var ctor = snippet.IndexOf("public Logger(string name)", StringComparison.Ordinal);
-        Assert.True(endif >= 0 && ctor > endif, snippet);
+        Assert.Equal(
+            "\n#endif\n" + FourSpaceConstructorSnippet,
+            snippet);
         Assert.DoesNotContain("_debugTag = ", snippet, StringComparison.Ordinal);
-        AssertIndentedConstructor(snippet, "public Logger(string name)");
     }
 
     [SkippableFact]
@@ -60,22 +79,74 @@ public class GenerateConstructorPreviewPlacementTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
 
         var snippet = Normalize(result.PendingChanges!.ElementAt(0).AfterSnippet ?? "");
-        Assert.Contains("public Logger(string name)", snippet, StringComparison.Ordinal);
-        Assert.Contains("_name = name", snippet, StringComparison.Ordinal);
-        AssertIndentedConstructor(snippet, "public Logger(string name)");
+        Assert.Equal(FourSpaceConstructorSnippet, snippet);
     }
 
-    private static void AssertIndentedConstructor(string snippet, string signature)
+    [SkippableFact]
+    public async Task Preview_TwoSpaceIndent_PreservesBodyIndent()
     {
-        var lines = snippet.Split('\n');
-        var ctorLine = lines.FirstOrDefault(l => l.Contains(signature, StringComparison.Ordinal));
-        Assert.False(string.IsNullOrEmpty(ctorLine), snippet);
-        Assert.StartsWith("    public Logger", ctorLine, StringComparison.Ordinal);
-        var brace = lines.SkipWhile(l => !l.Contains(signature, StringComparison.Ordinal))
-            .FirstOrDefault(l => l.Trim() == "{");
-        Assert.False(string.IsNullOrEmpty(brace), snippet);
-        Assert.StartsWith("    {", brace, StringComparison.Ordinal);
+        await using var workspace = await TempWorkspace.CreateAsync(TwoSpaceSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var result = await GeneratePreview(workspace);
+
+        Assert.True(result.Success, result.Error?.Message);
+        Assert.True(result.Preview);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+
+        var snippet = Normalize(result.PendingChanges!.ElementAt(0).AfterSnippet ?? "");
+        Assert.Equal(
+            "  public Logger(string name)\n" +
+            "  {\n" +
+            "      _name = name;\n" +
+            "  }",
+            snippet);
     }
+
+    [SkippableFact]
+    public async Task Preview_TabIndent_PreservesBodyIndent()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(TabSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var result = await GeneratePreview(workspace);
+
+        Assert.True(result.Success, result.Error?.Message);
+        Assert.True(result.Preview);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+
+        var snippet = Normalize(result.PendingChanges!.ElementAt(0).AfterSnippet ?? "");
+        Assert.Equal(
+            "\tpublic Logger(string name)\n" +
+            "\t{\n" +
+            "\t    _name = name;\n" +
+            "\t}",
+            snippet);
+    }
+
+    [SkippableFact]
+    public async Task Preview_NestedType_UsesNestedMemberIndent()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var result = await GeneratePreview(workspace);
+
+        Assert.True(result.Success, result.Error?.Message);
+        Assert.True(result.Preview);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+
+        var snippet = Normalize(result.PendingChanges!.ElementAt(0).AfterSnippet ?? "");
+        Assert.Equal(
+            "        public Logger(string name)\n" +
+            "        {\n" +
+            "            _name = name;\n" +
+            "        }",
+            snippet);
+    }
+
+    private const string FourSpaceConstructorSnippet =
+        "    public Logger(string name)\n" +
+        "    {\n" +
+        "        _name = name;\n" +
+        "    }";
 
     private static async Task<RoslynMcp.Contracts.Models.RefactoringResult> GeneratePreview(TempWorkspace workspace)
     {

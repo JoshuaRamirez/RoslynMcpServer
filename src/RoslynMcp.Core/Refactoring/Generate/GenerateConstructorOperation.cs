@@ -2298,22 +2298,52 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
     private static string IndentPreviewLines(string text, string indent)
     {
         var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var minIndent = int.MaxValue;
+        foreach (var line in lines)
+        {
+            var leading = LeadingWhitespaceLength(line);
+            if (leading == line.Length)
+                continue;
+
+            if (line[leading] == '#')
+                continue;
+
+            if (leading < minIndent)
+                minIndent = leading;
+        }
+
+        if (minIndent == int.MaxValue)
+            minIndent = 0;
+
         for (var i = 0; i < lines.Length; i++)
         {
             var line = lines[i];
-            if (line.Length == 0)
-                continue;
-            var trimmed = line.TrimStart();
-            if (trimmed.StartsWith('#'))
+            var leading = LeadingWhitespaceLength(line);
+            if (leading == line.Length)
             {
-                lines[i] = trimmed;
+                lines[i] = "";
                 continue;
             }
 
-            lines[i] = indent + trimmed;
+            var content = line[leading..];
+            if (content.StartsWith('#'))
+            {
+                lines[i] = content;
+                continue;
+            }
+
+            lines[i] = indent + line[minIndent..];
         }
 
         return string.Join("\n", lines);
+    }
+
+    private static int LeadingWhitespaceLength(string line)
+    {
+        var i = 0;
+        while (i < line.Length && line[i] is ' ' or '\t')
+            i++;
+        return i;
     }
 
     private static string FormatCallBaseArguments(CallBaseResolution callBase)
