@@ -1817,6 +1817,12 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         public override SyntaxNode? VisitIdentifierName(IdentifierNameSyntax node)
         {
+            // NameColon labels (Other(x: x)) are argument names, not
+            // values. Substituting them produces an illegal name node
+            // and surfaces as 4003 RoslynError. #3650
+            if (node.Parent is NameColonSyntax)
+                return node;
+
             if (!_parameterMap.TryGetValue(
                     SyntaxIdentifierValidation.NormalizeIdentifier(node.Identifier.ValueText),
                     out var replacement))
