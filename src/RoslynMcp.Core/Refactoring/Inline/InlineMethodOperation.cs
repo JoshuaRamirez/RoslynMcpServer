@@ -1330,7 +1330,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             foreach (var candidate in arguments)
             {
                 if (candidate.NameColon != null &&
-                    candidate.NameColon.Name.Identifier.Text == parameter.Name)
+                    ParameterIdentifierMatches(candidate.NameColon.Name.Identifier, parameter.Name))
                 {
                     argument = candidate;
                     break;
@@ -1347,7 +1347,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             }
 
             var defaultSyntax = methodSyntax.ParameterList.Parameters
-                .FirstOrDefault(p => p.Identifier.Text == parameter.Name)?
+                .FirstOrDefault(p => ParameterIdentifierMatches(p.Identifier, parameter.Name))?
                 .Default?.Value;
 
             if (defaultSyntax != null)
@@ -1356,6 +1356,16 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         return map;
     }
+
+
+    /// <summary>
+    /// True when a parameter identifier's <c>ValueText</c> matches
+    /// <paramref name="parameterName"/> (<see cref="ISymbol.Name"/>)
+    /// after <see cref="SyntaxIdentifierValidation.NormalizeIdentifier"/>.
+    /// <c>@int</c> has Text <c>@int</c> and ValueText <c>int</c>. #3619
+    /// </summary>
+    private static bool ParameterIdentifierMatches(SyntaxToken identifier, string parameterName) =>
+        SyntaxIdentifierValidation.NormalizeIdentifier(identifier.ValueText) == parameterName;
 
     private static Dictionary<string, int> CountParameterUsages(
         MethodDeclarationSyntax methodSyntax,
@@ -1368,8 +1378,9 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         foreach (var identifier in body.DescendantNodes().OfType<IdentifierNameSyntax>())
         {
-            if (counts.ContainsKey(identifier.Identifier.Text))
-                counts[identifier.Identifier.Text]++;
+            var key = SyntaxIdentifierValidation.NormalizeIdentifier(identifier.Identifier.ValueText);
+            if (counts.ContainsKey(key))
+                counts[key]++;
         }
 
         return counts;
@@ -1761,7 +1772,9 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         public override SyntaxNode? VisitIdentifierName(IdentifierNameSyntax node)
         {
-            if (!_parameterMap.TryGetValue(node.Identifier.Text, out var replacement))
+            if (!_parameterMap.TryGetValue(
+                    SyntaxIdentifierValidation.NormalizeIdentifier(node.Identifier.ValueText),
+                    out var replacement))
                 return base.VisitIdentifierName(node);
 
             var needsParens = node.Parent is BinaryExpressionSyntax or MemberAccessExpressionSyntax
