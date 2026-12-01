@@ -830,7 +830,203 @@ public static class SyntaxGenerationHelper
         if (HasUnscopedRef(parameter))
             syntax = syntax.WithAttributeLists(UnscopedRefAttributeLists(parameter));
 
-        return NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
+        syntax = NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
+
+        // Copy explicit defaults so interface-typed callers can still omit
+        // the argument (CS7036). #1195
+        if (TryGetParameterDefault(parameter, out var defaultClause))
+            syntax = syntax.WithDefault(defaultClause);
+
+        return syntax;
+    }
+
+    /// <summary>
+    /// The <c>= ...</c> clause for a parameter with an explicit default.
+    /// A plain literal, <c>default</c>, numeric suffix, unary sign, or
+    /// cast of those is copied from the declaring syntax. Any other
+    /// expression (an unqualified const such as <c>int n = K</c>) is
+    /// rebuilt from <see cref="IParameterSymbol.ExplicitDefaultValue"/>
+    /// so the interface does not depend on identifiers that are out of
+    /// scope (CS0103). #1195
+    /// </summary>
+    private static bool TryGetParameterDefault(
+        IParameterSymbol parameter,
+        out EqualsValueClauseSyntax defaultClause)
+    {
+        defaultClause = null!;
+        if (!parameter.HasExplicitDefaultValue)
+            return false;
+
+        foreach (var syntaxRef in parameter.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax() is not ParameterSyntax { Default: { } clause })
+                continue;
+
+            if (IsCopyableDefaultExpression(clause.Value))
+            {
+                defaultClause = clause.WithoutTrivia();
+                return true;
+            }
+
+            return TryCreateDefaultFromExplicitValue(parameter, out defaultClause);
+        }
+
+        return TryCreateDefaultFromExplicitValue(parameter, out defaultClause);
+    }
+
+    /// <summary>
+    /// Defaults that stay in scope on a generated interface: literals
+    /// (including <c>null</c>, <c>default</c>, and suffixed numbers),
+    /// unary <c>+</c>/<c>-</c>, parentheses, and casts of those.
+    /// Identifier references such as a class const are not copyable.
+    /// </summary>
+    private static bool IsCopyableDefaultExpression(ExpressionSyntax expression) =>
+        expression switch
+        {
+            LiteralExpressionSyntax => true,
+            DefaultExpressionSyntax => true,
+            PrefixUnaryExpressionSyntax
+            {
+                RawKind: (int)SyntaxKind.UnaryMinusExpression or (int)SyntaxKind.UnaryPlusExpression
+            } unary => IsCopyableDefaultExpression(unary.Operand),
+            ParenthesizedExpressionSyntax parenthesized =>
+                IsCopyableDefaultExpression(parenthesized.Expression),
+            CastExpressionSyntax cast => IsCopyableDefaultExpression(cast.Expression),
+            CheckedExpressionSyntax checkedExpression =>
+                IsCopyableDefaultExpression(checkedExpression.Expression),
+            _ => false
+        };
+
+    private static bool TryCreateDefaultFromExplicitValue(
+        IParameterSymbol parameter,
+        out EqualsValueClauseSyntax defaultClause)
+    {
+        defaultClause = null!;
+        object? value;
+        try
+        {
+            value = parameter.ExplicitDefaultValue;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+
+        var type = parameter.Type;
+        if (type.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
+            && type is INamedTypeSymbol { TypeArguments.Length: 1 } nullable)
+        {
+            type = nullable.TypeArguments[0];
+        }
+
+        var expression = CreateConstantExpression(value, type);
+        if (expression is null)
+            return false;
+
+        defaultClause = SyntaxFactory.EqualsValueClause(expression);
+        return true;
+    }
+
+    private static ExpressionSyntax? CreateConstantExpression(object? value, ITypeSymbol type)
+    {
+        if (type.TypeKind == TypeKind.Enum && type is INamedTypeSymbol enumType)
+            return CreateEnumConstantExpression(value, enumType);
+
+        if (value is null)
+            return SyntaxFactory.LiteralExpression(SyntaxKind.NullLiteralExpression);
+
+        return value switch
+        {
+            string s => SyntaxFactory.LiteralExpression(
+                SyntaxKind.StringLiteralExpression, SyntaxFactory.Literal(s)),
+            char c => SyntaxFactory.LiteralExpression(
+                SyntaxKind.CharacterLiteralExpression, SyntaxFactory.Literal(c)),
+            bool b => SyntaxFactory.LiteralExpression(
+                b ? SyntaxKind.TrueLiteralExpression : SyntaxKind.FalseLiteralExpression),
+            int i => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(i)),
+            uint u => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(u)),
+            long l => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(l)),
+            ulong ul => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(ul)),
+            byte by => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(by)),
+            sbyte sb => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(sb)),
+            short sh => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(sh)),
+            ushort us => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(us)),
+            float f => CreateFloatingConstant(f),
+            double d => CreateFloatingConstant(d),
+            decimal m => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(m)),
+            _ => null
+        };
+    }
+
+    private static ExpressionSyntax CreateFloatingConstant(double value)
+    {
+        if (double.IsNaN(value))
+            return SpecialFloatingConstant("double", "NaN");
+        if (double.IsPositiveInfinity(value))
+            return SpecialFloatingConstant("double", "PositiveInfinity");
+        if (double.IsNegativeInfinity(value))
+            return SpecialFloatingConstant("double", "NegativeInfinity");
+        return SyntaxFactory.LiteralExpression(
+            SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(value));
+    }
+
+    private static ExpressionSyntax CreateFloatingConstant(float value)
+    {
+        if (float.IsNaN(value))
+            return SpecialFloatingConstant("float", "NaN");
+        if (float.IsPositiveInfinity(value))
+            return SpecialFloatingConstant("float", "PositiveInfinity");
+        if (float.IsNegativeInfinity(value))
+            return SpecialFloatingConstant("float", "NegativeInfinity");
+        return SyntaxFactory.LiteralExpression(
+            SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(value));
+    }
+
+    private static MemberAccessExpressionSyntax SpecialFloatingConstant(string typeName, string memberName) =>
+        SyntaxFactory.MemberAccessExpression(
+            SyntaxKind.SimpleMemberAccessExpression,
+            SyntaxFactory.IdentifierName(typeName),
+            SyntaxFactory.IdentifierName(memberName));
+
+    private static ExpressionSyntax CreateEnumConstantExpression(object? value, INamedTypeSymbol enumType)
+    {
+        var typeSyntax = SyntaxFactory.ParseTypeName(
+            enumType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
+
+        if (value is null)
+            return SyntaxFactory.DefaultExpression(typeSyntax);
+
+        foreach (var field in enumType.GetMembers().OfType<IFieldSymbol>())
+        {
+            if (field is { HasConstantValue: true, IsImplicitlyDeclared: false }
+                && Equals(field.ConstantValue, value))
+            {
+                // EscapedIdentifier so Kind.@class is not emitted as Kind.class (CS1001).
+                // typeSyntax comes from FullyQualifiedFormat, which already
+                // EscapeKeywordIdentifiers, so enum @class is global::@class.
+                return SyntaxFactory.MemberAccessExpression(
+                    SyntaxKind.SimpleMemberAccessExpression,
+                    typeSyntax,
+                    CreateEscapedIdentifierName(field.Name));
+            }
+        }
+
+        var underlying = enumType.EnumUnderlyingType is { } underlyingType
+            ? CreateConstantExpression(value, underlyingType)
+            : null;
+        return SyntaxFactory.CastExpression(
+            typeSyntax,
+            underlying ?? SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(0)));
     }
 
     /// <summary>
