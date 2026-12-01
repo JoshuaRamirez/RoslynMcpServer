@@ -773,6 +773,9 @@ public static class SyntaxGenerationHelper
         var modifiers = RefKindParameterModifiers(parameter.RefKind);
         if (EmitsScopedModifier(parameter))
             modifiers = modifiers.Insert(0, SyntaxFactory.Token(SyntaxKind.ScopedKeyword));
+        // Preserve params so the implementing method still matches (CS1501). #1194
+        if (parameter.IsParams)
+            modifiers = modifiers.Add(SyntaxFactory.Token(SyntaxKind.ParamsKeyword));
         if (modifiers.Count > 0)
             syntax = syntax.WithModifiers(modifiers);
 
