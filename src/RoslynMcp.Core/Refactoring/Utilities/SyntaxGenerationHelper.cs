@@ -439,7 +439,9 @@ public static class SyntaxGenerationHelper
                 .WithType(SyntaxFactory.ParseTypeName(p.Type.ToDisplayString())
                     .WithTrailingTrivia(SyntaxFactory.Space)));
 
-        var returnType = SyntaxFactory.ParseTypeName(method.ReturnType.ToDisplayString());
+        // Preserve ref / ref readonly returns so the implementation still
+        // matches the interface (CS8152). #1187
+        var returnType = CreateMemberType(method.ReturnType, method.ReturnsByRef, method.ReturnsByRefReadonly);
 
         var methodDecl = SyntaxFactory.MethodDeclaration(returnType, method.Name)
             .WithAttributeLists(UnscopedRefAttributeLists(method))
@@ -479,7 +481,7 @@ public static class SyntaxGenerationHelper
         }
 
         var propertyDecl = SyntaxFactory.PropertyDeclaration(
-                SyntaxFactory.ParseTypeName(property.Type.ToDisplayString()),
+                CreateMemberType(property.Type, property.ReturnsByRef, property.ReturnsByRefReadonly),
                 property.Name)
             .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors)));
         if (HasUnscopedRef(property))
