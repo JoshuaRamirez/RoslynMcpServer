@@ -111,7 +111,7 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
 
         if (direction == ConversionDirection.ToFullProperty)
         {
-            (newRoot, beforeSnippet, afterSnippet) = ConvertToFullProperty(root, property);
+            (newRoot, beforeSnippet, afterSnippet) = ConvertToFullProperty(root, property, semanticModel);
         }
         else
         {
@@ -196,9 +196,7 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             if (root == null)
                 continue;
 
-            var allFilesModel = direction == ConversionDirection.ToAutoProperty
-                ? await currentDocument.GetSemanticModelAsync(cancellationToken)
-                : null;
+            var allFilesModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
             var newRoot = ConvertAllProperties(root, direction, out var convertedCount, allFilesModel);
             if (convertedCount == 0)
                 continue;
@@ -251,6 +249,7 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
     }
 
     private static readonly SyntaxAnnotation InitializedBackingFieldAnnotation = new("ConvertProperty.InitializedBackingField");
+    private static readonly SyntaxAnnotation CollidingBackingFieldAnnotation = new("ConvertProperty.CollidingBackingField");
 
     internal static string BuildAllFilesDescription(ConversionDirection direction, int convertedCount) =>
         convertedCount == 1
@@ -296,6 +295,18 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             if (blocked.Count > 0)
                 root = root.ReplaceNodes(blocked, (_, rewritten) => rewritten.WithAdditionalAnnotations(InitializedBackingFieldAnnotation));
         }
+        else if (direction == ConversionDirection.ToFullProperty)
+        {
+            // Mark a colliding generated backing-field name (any partial part, any file)
+            // up front, while the nodes are still in the semantic model's tree; the
+            // rewriter then skips them via TryBuildFullProperty (#1125).
+            var blocked = root.DescendantNodes()
+                .OfType<PropertyDeclarationSyntax>()
+                .Where(p => HasBackingFieldNameCollision(p, semanticModel, out _))
+                .ToList();
+            if (blocked.Count > 0)
+                root = root.ReplaceNodes(blocked, (_, rewritten) => rewritten.WithAdditionalAnnotations(CollidingBackingFieldAnnotation));
+        }
 
         var rewriter = new ConvertPropertyRewriter(direction);
         var rewritten = rewriter.Visit(root);
@@ -328,8 +339,17 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
         property.AccessorList!.Accessors.All(a => a.Body == null && a.ExpressionBody == null);
 
     private static (SyntaxNode newRoot, string before, string after) ConvertToFullProperty(
-        SyntaxNode root, PropertyDeclarationSyntax property)
+        SyntaxNode root, PropertyDeclarationSyntax property, SemanticModel? semanticModel)
     {
+        // Collision must be reported as itself, not as "already a full property" (#1125).
+        // Uses the semantic type so a _age in another partial part is seen too.
+        if (HasBackingFieldNameCollision(property, semanticModel, out var colliding))
+        {
+            throw new RefactoringException(
+                ErrorCodes.CannotConvert,
+                $"Cannot convert to a full property: a member named '{colliding}' already exists.");
+        }
+
         if (!TryBuildFullProperty(property, out var backingField, out var newProperty, out var before, out var after))
         {
             if (property.AccessorList == null)
@@ -610,10 +630,92 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
     }
 
     /// <summary>
+    /// The backing-field identifier ToFullProperty would emit for
+    /// <paramref name="property"/> (<c>_</c> + camelCase of the logical name).
+    /// </summary>
+    internal static string GeneratedBackingFieldName(PropertyDeclarationSyntax property)
+    {
+        var logicalName = property.Identifier.ValueText;
+        return "_" + char.ToLowerInvariant(logicalName[0]) + logicalName.Substring(1);
+    }
+
+    /// <summary>
+    /// True when the owning type already declares the generated backing-field
+    /// name, including in another partial part or file. Uses
+    /// <see cref="INamespaceOrTypeSymbol.GetMembers(string)"/> when a semantic model
+    /// is available (this type only, not a base). Falls back to the property's
+    /// own declaration. #1125
+    /// </summary>
+    internal static bool HasBackingFieldNameCollision(
+        PropertyDeclarationSyntax property,
+        SemanticModel? semanticModel,
+        out string fieldName)
+    {
+        fieldName = GeneratedBackingFieldName(property);
+        if (semanticModel != null && property.SyntaxTree == semanticModel.SyntaxTree)
+        {
+            var containing = semanticModel.GetDeclaredSymbol(property)?.ContainingType;
+            if (containing != null)
+                return containing.GetMembers(fieldName).Length > 0;
+        }
+
+        return property.Parent is TypeDeclarationSyntax type &&
+               TypeDeclaresMemberName(type, fieldName);
+    }
+
+    /// <summary>
+    /// True when a sibling member of this syntax declaration already declares
+    /// <paramref name="name"/> (fields, events, properties, methods, nested
+    /// types). Syntactic fallback for <see cref="HasBackingFieldNameCollision"/>;
+    /// it does not see other partial parts. #1125
+    /// </summary>
+    internal static bool TypeDeclaresMemberName(TypeDeclarationSyntax type, string name)
+    {
+        foreach (var member in type.Members)
+        {
+            switch (member)
+            {
+                case FieldDeclarationSyntax field:
+                    if (field.Declaration.Variables.Any(v => v.Identifier.ValueText == name))
+                        return true;
+                    break;
+                case EventFieldDeclarationSyntax eventField:
+                    if (eventField.Declaration.Variables.Any(v => v.Identifier.ValueText == name))
+                        return true;
+                    break;
+                case PropertyDeclarationSyntax prop:
+                    if (prop.Identifier.ValueText == name)
+                        return true;
+                    break;
+                case EventDeclarationSyntax ev:
+                    if (ev.Identifier.ValueText == name)
+                        return true;
+                    break;
+                case MethodDeclarationSyntax method:
+                    if (method.Identifier.ValueText == name)
+                        return true;
+                    break;
+                case DelegateDeclarationSyntax del:
+                    if (del.Identifier.ValueText == name)
+                        return true;
+                    break;
+                case BaseTypeDeclarationSyntax nested:
+                    if (nested.Identifier.ValueText == name)
+                        return true;
+                    break;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Builds a full-property rewrite without throwing. Used by allFiles so
-    /// missing-accessors and already-full properties stay no-ops.
+    /// missing-accessors, already-full, and colliding-backing-field properties
+    /// stay no-ops.
     /// </summary>
     internal static bool TryBuildFullProperty(
+
         PropertyDeclarationSyntax property,
         out FieldDeclarationSyntax backingField,
         out PropertyDeclarationSyntax newProperty,
@@ -631,8 +733,13 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
         // Generate backing field name (culture-invariant, like every other backing-field name generator:
         // under tr-TR / az, char.ToLower turns "Index" into "_\u0131ndex" with a dotless i, #3068).
         // Use ValueText so a verbatim property `@class` becomes `_class`, not `_@class` (#1295).
-        var logicalName = property.Identifier.ValueText;
-        var fieldName = "_" + char.ToLowerInvariant(logicalName[0]) + logicalName.Substring(1);
+        // allFiles skips a colliding name (including another partial part) rather than emit CS0102 (#1125).
+        var fieldName = GeneratedBackingFieldName(property);
+        if (property.HasAnnotation(CollidingBackingFieldAnnotation) ||
+            HasBackingFieldNameCollision(property, semanticModel: null, out _))
+        {
+            return false;
+        }
 
         var declarator = SyntaxFactory.VariableDeclarator(fieldName);
         if (property.Initializer != null)
