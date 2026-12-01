@@ -731,8 +731,11 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
     /// <summary>
     /// The leftmost local or <c>out</c> parameter of a struct type in
     /// <paramref name="receiver"/>, walking through nested field / property
-    /// access (<c>w.p</c> in <c>w.p.x</c>). Constructed generic structs are
-    /// included via <c>OriginalDefinition</c>.
+    /// access (<c>w.p</c> in <c>w.p.x</c>). A bare instance field in that
+    /// field's struct constructor (<c>p.x</c> for <c>this.p.x</c>) is
+    /// rooted at implicit <c>this</c>, gated on language version like an
+    /// explicit <c>this</c>. Constructed generic structs are included via
+    /// <c>OriginalDefinition</c>.
     /// </summary>
     private static ISymbol? GetStructAssignmentRoot(
         SemanticModel model,
@@ -777,7 +780,9 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                 continue;
             }
 
-            return null;
+            // Bare `p.x` in `Other(int a) { p.x = a; }` binds `p` to a
+            // field, not a member access, so implicit this is the root.
+            return TryGetImplicitThisRoot(model, current, symbol, cancellationToken);
         }
     }
 
@@ -800,17 +805,12 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         ISymbol variable,
         SyntaxNode node)
     {
-        if (variable is IParameterSymbol { IsThis: true })
-        {
-            // Ordinary (non-this) parameters are assigned at method entry.
-            // The implicit <c>this</c> of a struct constructor is an <c>out</c>
-            // parameter and is handled below (gated on language version at
-            // the root). Fall through.
-        }
-        else if (variable is IParameterSymbol { RefKind: not RefKind.Out })
-        {
+        // Ordinary (non-this) parameters are assigned at method entry.
+        // The implicit <c>this</c> of a struct constructor is an <c>out</c>
+        // parameter and is handled below (gated on language version at
+        // the root).
+        if (variable is IParameterSymbol { IsThis: false, RefKind: not RefKind.Out })
             return true;
-        }
 
         if (IsAssignedOnEntryAt(model, variable, node))
             return true;
@@ -958,6 +958,62 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
     private static bool RequiresStructThisDefiniteAssignment(SyntaxTree tree) =>
         tree.Options is not CSharpParseOptions parseOptions
         || parseOptions.LanguageVersion.MapSpecifiedToEffectiveVersion() < LanguageVersion.CSharp11;
+
+    /// <summary>
+    /// When <paramref name="receiver"/> is a bare instance field of a struct,
+    /// used inside that struct's instance constructor, the assignment root
+    /// is implicit <c>this</c> — the same C# &lt; 11 CS9015 gate as
+    /// <c>this.p.x</c>. From C# 11, returns null so the encapsulate is
+    /// allowed. After <c>: this()</c>, data flow treats <c>this</c> as
+    /// assigned and the rewrite still succeeds at C# 10.
+    /// </summary>
+    private static IParameterSymbol? TryGetImplicitThisRoot(
+        SemanticModel model,
+        ExpressionSyntax receiver,
+        ISymbol? symbol,
+        CancellationToken cancellationToken)
+    {
+        if (symbol is not IFieldSymbol { IsStatic: false } field)
+            return null;
+        if (!IsStructType(field.ContainingType))
+            return null;
+        if (!RequiresStructThisDefiniteAssignment(receiver.SyntaxTree))
+            return null;
+        if (!IsInsideInstanceConstructorOf(
+                model, receiver, field.ContainingType, cancellationToken))
+        {
+            return null;
+        }
+
+        return TryGetImplicitThisParameter(model, receiver);
+    }
+
+    private static bool IsInsideInstanceConstructorOf(
+        SemanticModel model,
+        SyntaxNode node,
+        INamedTypeSymbol structType,
+        CancellationToken cancellationToken)
+    {
+        var constructor = node.FirstAncestorOrSelf<ConstructorDeclarationSyntax>();
+        if (constructor is null || constructor.Modifiers.Any(SyntaxKind.StaticKeyword))
+            return false;
+
+        var symbol = model.GetDeclaredSymbol(constructor, cancellationToken);
+        return symbol is { MethodKind: MethodKind.Constructor, IsStatic: false }
+            && SymbolEqualityComparer.Default.Equals(symbol.ContainingType, structType);
+    }
+
+    private static IParameterSymbol? TryGetImplicitThisParameter(
+        SemanticModel model, SyntaxNode node)
+    {
+        var info = model.GetSpeculativeSymbolInfo(
+            node.SpanStart,
+            SyntaxFactory.ThisExpression(),
+            SpeculativeBindingOption.BindAsExpression);
+        return info.Symbol is IParameterSymbol { IsThis: true } thisParameter
+            ? thisParameter
+            : null;
+    }
 
     private static bool IsAssignedOnEntry(DataFlowAnalysis? dataFlow, ISymbol variable)
     {

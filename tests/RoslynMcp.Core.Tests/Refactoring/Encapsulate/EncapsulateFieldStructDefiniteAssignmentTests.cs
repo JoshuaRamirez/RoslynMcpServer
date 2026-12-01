@@ -383,6 +383,44 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
         }
         """;
 
+    private const string StructCtorImplicitThisSource = """
+        public struct Pt
+        {
+            public int x;
+            public int y;
+        }
+
+        public struct Other
+        {
+            public Pt p;
+
+            public Other(int a)
+            {
+                p.x = a;
+                p.y = a;
+            }
+        }
+        """;
+
+    private const string StructCtorImplicitThisWithThisInitializerSource = """
+        public struct Pt
+        {
+            public int x;
+            public int y;
+        }
+
+        public struct Other
+        {
+            public Pt p;
+
+            public Other(int a) : this()
+            {
+                p.x = a;
+                p.y = a;
+            }
+        }
+        """;
+
     private const string ClassTypedHopSource = """
         public struct Pt
         {
@@ -586,6 +624,25 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
     public async Task EncapsulateField_ThisInStructCtor_CSharp10_ThrowsCompilationError()
     {
         await AssertRefused(StructCtorThisSource, "x", "this.p.x = a", langVersion: "10");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_ImplicitThisInStructCtor_CSharp11_StillEncapsulates()
+    {
+        await AssertEncapsulates(StructCtorImplicitThisSource, "x", "p.X = a", "p.x = a");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_ImplicitThisInStructCtor_CSharp10_ThrowsCompilationError()
+    {
+        await AssertRefused(StructCtorImplicitThisSource, "x", "p.x = a", langVersion: "10");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_ImplicitThisInStructCtor_ThisInitializer_CSharp10_StillEncapsulates()
+    {
+        await AssertEncapsulates(
+            StructCtorImplicitThisWithThisInitializerSource, "x", "p.X = a", "p.x = a", langVersion: "10");
     }
 
     [SkippableFact]
