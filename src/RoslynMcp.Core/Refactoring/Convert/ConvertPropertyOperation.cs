@@ -290,7 +290,8 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             // still in the semantic model's tree; the rewriter then skips them (#3281).
             var blocked = root.DescendantNodes()
                 .OfType<PropertyDeclarationSyntax>()
-                .Where(p => TryGetInitializedBackingField(p, semanticModel, out _))
+                .Where(p => TryGetInitializedBackingField(p, semanticModel, out _)
+                    || TryGetIncompatibleAutoPropertyBackingField(p, semanticModel, out _))
                 .ToList();
             if (blocked.Count > 0)
                 root = root.ReplaceNodes(blocked, (_, rewritten) => rewritten.WithAdditionalAnnotations(InitializedBackingFieldAnnotation));
@@ -378,7 +379,83 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
                 $"Backing field '{fieldName}' has an initializer; the auto-property would start at its default value instead.");
         }
 
+        if (TryGetIncompatibleAutoPropertyBackingField(property, semanticModel, out var incompatibleMessage))
+        {
+            throw new RefactoringException(ErrorCodes.CannotConvert, incompatibleMessage);
+        }
+
         return (root.ReplaceNode(property, newProperty), before, after);
+    }
+
+    /// <summary>
+    /// True when ToAutoProperty would change storage or memory semantics of the
+    /// field the getter returns: a static/instance mismatch (#3199) or a
+    /// <c>volatile</c> field. Requires a semantic model bound to the property's tree.
+    /// </summary>
+    internal static bool TryGetIncompatibleAutoPropertyBackingField(
+        PropertyDeclarationSyntax property,
+        SemanticModel? semanticModel,
+        out string message)
+    {
+        message = string.Empty;
+        if (semanticModel == null || !TryGetReturnedBackingField(property, semanticModel, out var field))
+            return false;
+        if (semanticModel.GetDeclaredSymbol(property) is not IPropertySymbol propertySymbol)
+            return false;
+
+        if (field.IsStatic != propertySymbol.IsStatic)
+        {
+            message = field.IsStatic
+                ? $"Backing field '{field.Name}' is static but property '{propertySymbol.Name}' is instance; converting to an auto-property would change shared storage to per-instance storage."
+                : $"Backing field '{field.Name}' is instance but property '{propertySymbol.Name}' is static; converting to an auto-property would change per-instance storage to shared storage.";
+            return true;
+        }
+
+        if (field.IsVolatile)
+        {
+            message = $"Backing field '{field.Name}' is volatile; converting to an auto-property would drop volatile memory semantics.";
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves the field returned by a trivial getter (<c>return _f;</c>,
+    /// <c>=> this._f</c>, parentheses and <c>!</c> allowed).
+    /// </summary>
+    internal static bool TryGetReturnedBackingField(
+        PropertyDeclarationSyntax property,
+        SemanticModel semanticModel,
+        out IFieldSymbol field)
+    {
+        field = null!;
+        var returned = GetTrivialGetterExpression(property);
+        if (returned == null || property.SyntaxTree != semanticModel.SyntaxTree)
+            return false;
+        if (semanticModel.GetSymbolInfo(returned).Symbol is not IFieldSymbol resolved)
+            return false;
+        field = resolved;
+        return true;
+    }
+
+    private static ExpressionSyntax? GetTrivialGetterExpression(PropertyDeclarationSyntax property)
+    {
+        if (property.AccessorList == null)
+            return null;
+
+        var getter = property.AccessorList.Accessors.FirstOrDefault(a => a.IsKind(SyntaxKind.GetAccessorDeclaration));
+        var returned = getter?.ExpressionBody?.Expression
+            ?? (getter?.Body?.Statements is [ReturnStatementSyntax { Expression: { } expression }] ? expression : null);
+        // Look past parentheses and the null-forgiving operator: (_p), _n!, (S._s)!.
+        while (returned is ParenthesizedExpressionSyntax or PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression })
+        {
+            returned = returned is ParenthesizedExpressionSyntax parenthesized
+                ? parenthesized.Expression
+                : ((PostfixUnaryExpressionSyntax)returned).Operand;
+        }
+
+        return returned;
     }
 
     /// <summary>
