@@ -287,7 +287,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                         break;
 
                     Solution? updated = null;
-                    foreach (var methodDecl in FindMethodHelpers.CollectMethods(root))
+                    foreach (var host in CollectAllFilesParameterHosts(root))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
 
@@ -296,7 +296,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                             updated = await TryRemoveOneAsync(
                                 currentDocument,
                                 semanticModel,
-                                methodDecl,
+                                host,
                                 @params,
                                 linkedPathCounts,
                                 cancellationToken);
@@ -428,22 +428,69 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
     internal static bool WouldCollideWithSibling(IMethodSymbol method, int removeIndex) =>
         SiblingOverloadCollisionHelpers.WouldCollideWithSiblingAfterRemove(method, removeIndex);
 
+    /// <summary>
+    /// Methods, ordinary constructors, and local functions in
+    /// deterministic <c>SpanStart</c> then <c>Span.Length</c> order.
+    /// Primary constructors are not included; those are #3607 / a
+    /// follow-up to this allFiles walk (#3608).
+    /// </summary>
+    internal static IReadOnlyList<SyntaxNode> CollectAllFilesParameterHosts(SyntaxNode root) =>
+        root.DescendantNodes()
+            .Where(node => node is MethodDeclarationSyntax
+                or ConstructorDeclarationSyntax
+                or LocalFunctionStatementSyntax)
+            .OrderBy(node => node.SpanStart)
+            .ThenBy(node => node.Span.Length)
+            .ToList();
+
+    /// <summary>
+    /// allFiles eligibility for a method, constructor, or local function.
+    /// Methods keep the shared <see cref="AllFilesMethodEligibilityHelpers"/>
+    /// gates. Constructors and local functions use the symbol-level
+    /// subset (partial / extern / override / interface). #3608
+    /// </summary>
+    internal static bool IsEligibleAllFilesHost(IMethodSymbol method, SyntaxNode host)
+    {
+        if (host is MethodDeclarationSyntax methodDecl)
+            return AllFilesMethodEligibilityHelpers.IsEligibleForAllFiles(method, methodDecl);
+
+        if (host is not (ConstructorDeclarationSyntax or LocalFunctionStatementSyntax))
+            return false;
+
+        if (method.IsExtern || method.IsOverride)
+            return false;
+
+        if (method.PartialDefinitionPart != null || method.PartialImplementationPart != null)
+            return false;
+
+        if (method.ContainingType?.TypeKind == TypeKind.Interface)
+            return false;
+
+        if (!method.ExplicitInterfaceImplementations.IsDefaultOrEmpty &&
+            method.ExplicitInterfaceImplementations.Length > 0)
+        {
+            return false;
+        }
+
+        return !AllFilesMethodEligibilityHelpers.ImplementsAnyInterfaceMember(method);
+    }
+
     private async Task<Solution?> TryRemoveOneAsync(
         Document document,
         SemanticModel semanticModel,
-        MethodDeclarationSyntax methodDecl,
+        SyntaxNode host,
         RemoveParameterParams @params,
         IReadOnlyDictionary<string, int> linkedPathCounts,
         CancellationToken cancellationToken)
     {
-        var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken);
+        var methodSymbol = semanticModel.GetDeclaredSymbol(host, cancellationToken) as IMethodSymbol;
         if (methodSymbol == null)
             return null;
 
         if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
             return null;
 
-        if (!AllFilesMethodEligibilityHelpers.IsEligibleForAllFiles(methodSymbol, methodDecl))
+        if (!IsEligibleAllFilesHost(methodSymbol, host))
             return null;
 
         var normalizedName = SyntaxIdentifierValidation.NormalizeIdentifier(@params.ParameterName);
@@ -453,8 +500,11 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
         var removeIndex = parameter.Ordinal;
 
-        if (ParameterListContainsPreprocessorDirectives(methodDecl.ParameterList))
+        if (GetRewrittenParameterList(host) is not ParameterListSyntax parameterList ||
+            ParameterListContainsPreprocessorDirectives(parameterList))
+        {
             return null;
+        }
 
         if (WouldCollideWithSibling(methodSymbol, removeIndex))
             return null;
