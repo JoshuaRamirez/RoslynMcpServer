@@ -98,7 +98,7 @@ public class ExtractInterfaceConstraintSpaceTests
         Assert.True(result.Success, result.Error?.Message);
         var after = await File.ReadAllTextAsync(workspace.SourcePath);
         Assert.DoesNotContain("BoxBasewhere", after, StringComparison.Ordinal);
-        Assert.Contains(": BoxBase where", after, StringComparison.Ordinal);
+        Assert.Contains(": BoxBase<T> where", after, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
