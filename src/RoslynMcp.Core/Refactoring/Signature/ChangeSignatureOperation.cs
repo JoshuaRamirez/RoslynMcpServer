@@ -137,7 +137,7 @@ public sealed class ChangeSignatureOperation : RefactoringOperationBase<ChangeSi
         // Find method declaration
         var methodDeclarations = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => FindMethodHelpers.MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (methodDeclarations.Count == 0)
