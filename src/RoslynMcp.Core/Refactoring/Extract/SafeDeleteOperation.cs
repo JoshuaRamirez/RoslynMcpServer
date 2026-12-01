@@ -754,7 +754,31 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
         }
 
         usages.AddRange(FindContractObligations(symbol));
+        usages.AddRange(await FindInterfaceImplementationsAsync(symbol, solution, cancellationToken));
         return usages;
+    }
+
+    /// <summary>
+    /// Downward obligations when the selected symbol is an interface member:
+    /// explicit (and implicit) implementations that <c>FindReferencesAsync</c>
+    /// does not report, so deleting the member would leave CS0539 (#2965).
+    /// </summary>
+    private static async Task<IReadOnlyList<UsageLocation>> FindInterfaceImplementationsAsync(
+        ISymbol symbol,
+        Solution solution,
+        CancellationToken cancellationToken)
+    {
+        if (symbol.ContainingType?.TypeKind != TypeKind.Interface)
+            return [];
+
+        if (symbol is not (IMethodSymbol or IPropertySymbol or IEventSymbol))
+            return [];
+
+        var implementations = await SymbolFinder.FindImplementationsAsync(
+            symbol, solution, cancellationToken: cancellationToken);
+        return implementations
+            .Select(implementation => ToContractUsage(implementation, "implements"))
+            .ToList();
     }
 
     private static IReadOnlyList<UsageLocation> FindContractObligations(ISymbol symbol)
