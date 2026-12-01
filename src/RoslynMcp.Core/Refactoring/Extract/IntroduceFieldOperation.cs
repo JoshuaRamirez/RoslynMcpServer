@@ -424,6 +424,14 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             ReferencesMethodTypeParameter(initExpr, semanticModel, cancellationToken))
             return null;
 
+        // File-local types cannot appear in member signatures of a non-file-local
+        // containing type (CS9051). Skip rather than emit an uncompilable field
+        // under allFiles (#2974). A file-local containing type is legal.
+        var allFilesContainingType = declarator.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault();
+        if (allFilesContainingType != null &&
+            FieldTypeUsesFileLocalTypeInNonFileLocalContainer(local.Type, allFilesContainingType, semanticModel, cancellationToken))
+            return null;
+
         // Readonly fields cannot be mutated outside a constructor; skip locals
         // written after initialization (assignment, ++/--, ref/out) when the
         // bulk walk propagates isReadonly (Codex P1 on PR #1308).
@@ -625,6 +633,7 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         var planAnchor = local?.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() ?? expression!;
         var containingType = GetContainingTypeOrThrow(planAnchor);
         ValidateContainingType(containingType, @params.IsStatic, semanticModel, cancellationToken);
+        ValidateFileLocalFieldType(fieldType, containingType, semanticModel, cancellationToken);
         ValidateNameAvailable(containingType, semanticModel, @params.FieldName!, cancellationToken);
         ValidateStaticUsage(planAnchor, @params.IsStatic);
 
@@ -947,6 +956,107 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                 ErrorCodes.InvalidTargetType,
                 $"Cannot introduce a field of static type '{fieldType.ToDisplayString()}'.");
         }
+    }
+
+    /// <summary>
+    /// Refuse a field type that is or nests a file-local type when the
+    /// containing type is not file-local (CS9051). #2974
+    /// </summary>
+    private static void ValidateFileLocalFieldType(
+        ITypeSymbol fieldType,
+        TypeDeclarationSyntax containingType,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        if (!FieldTypeUsesFileLocalTypeInNonFileLocalContainer(fieldType, containingType, semanticModel, cancellationToken))
+            return;
+
+        var fileLocalName = FindFileLocalTypeName(fieldType) ?? fieldType.ToDisplayString();
+        throw new RefactoringException(
+            ErrorCodes.InvalidTargetType,
+            $"Cannot introduce a field of file-local type '{fileLocalName}' into non-file-local type '{containingType.Identifier.Text}'.");
+    }
+
+    private static bool FieldTypeUsesFileLocalTypeInNonFileLocalContainer(
+        ITypeSymbol fieldType,
+        TypeDeclarationSyntax containingType,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        if (!ContainsFileLocalType(fieldType))
+            return false;
+
+        var containingSymbol = semanticModel.GetDeclaredSymbol(containingType, cancellationToken) as INamedTypeSymbol;
+        // Roslyn reports IsFileLocal false on a nested type that does not
+        // itself carry `file`, even when an enclosing type is file-local.
+        // Those nested types are still file-local and may legally use a
+        // file-local field type (CS9051). Walk ContainingType. #2974 review
+        return !IsInFileLocalContainer(containingSymbol);
+    }
+
+    /// <summary>
+    /// True when <paramref name="type"/> or any enclosing type is file-local.
+    /// </summary>
+    private static bool IsInFileLocalContainer(INamedTypeSymbol? type)
+    {
+        for (var current = type; current != null; current = current.ContainingType)
+        {
+            if (current.IsFileLocal)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="type"/> is or nests a file-local type
+    /// (arrays, pointers, and constructed type arguments).
+    /// </summary>
+    private static bool ContainsFileLocalType(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol { IsFileLocal: true })
+            return true;
+
+        if (type is IArrayTypeSymbol array)
+            return ContainsFileLocalType(array.ElementType);
+
+        if (type is IPointerTypeSymbol pointer)
+            return ContainsFileLocalType(pointer.PointedAtType);
+
+        if (type is INamedTypeSymbol named)
+        {
+            foreach (var argument in named.TypeArguments)
+            {
+                if (ContainsFileLocalType(argument))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? FindFileLocalTypeName(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol { IsFileLocal: true } namedFileLocal)
+            return namedFileLocal.Name;
+
+        if (type is IArrayTypeSymbol array)
+            return FindFileLocalTypeName(array.ElementType);
+
+        if (type is IPointerTypeSymbol pointer)
+            return FindFileLocalTypeName(pointer.PointedAtType);
+
+        if (type is INamedTypeSymbol named)
+        {
+            foreach (var argument in named.TypeArguments)
+            {
+                var found = FindFileLocalTypeName(argument);
+                if (found != null)
+                    return found;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
