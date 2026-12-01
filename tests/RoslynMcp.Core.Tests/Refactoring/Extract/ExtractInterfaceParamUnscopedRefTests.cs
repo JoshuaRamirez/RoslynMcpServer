@@ -33,9 +33,24 @@ public class ExtractInterfaceParamUnscopedRefTests
         var iface = InterfaceBody(after, "ICell", "public ref struct Cell");
         Assert.Contains("UnscopedRef", iface, StringComparison.Ordinal);
         Assert.Contains("Use(", iface, StringComparison.Ordinal);
+        Assert.Matches(@"void Use\(\s*\[(?:System\.Diagnostics\.CodeAnalysis\.)?UnscopedRef\]\s+ref int x\s*\)", iface);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
         // Plain must not pick up the attribute.
         var plain = iface[iface.IndexOf("Plain", StringComparison.Ordinal)..];
         Assert.DoesNotContain("UnscopedRef", plain, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task ExtractInterface_ParameterUnscopedRefWithRefModifier_Compiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(Source, "RoslynMcpExtractIfaceParamUnscoped_");
+        var result = await Extract(workspace);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        var iface = InterfaceBody(after, "ICell", "public ref struct Cell");
+        Assert.Matches(@"void Use\(\s*\[(?:System\.Diagnostics\.CodeAnalysis\.)?UnscopedRef\]\s+ref int x\s*\)", iface);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
     [SkippableFact]

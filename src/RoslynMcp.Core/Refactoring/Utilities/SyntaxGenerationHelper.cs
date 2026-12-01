@@ -771,6 +771,12 @@ public static class SyntaxGenerationHelper
             modifiers = modifiers.Insert(0, SyntaxFactory.Token(SyntaxKind.ScopedKeyword));
         if (modifiers.Count > 0)
             syntax = syntax.WithModifiers(modifiers);
+
+        // Copy parameter-level [UnscopedRef] onto regenerated parameters
+        // (methods and indexers). Member-level copy is #3192. #3576
+        if (HasUnscopedRef(parameter))
+            syntax = syntax.WithAttributeLists(UnscopedRefAttributeLists(parameter));
+
         return NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
     }
 
