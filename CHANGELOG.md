@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `introduce_field` refuses to emit a field whose type is (or nests) a file-local type on a non-file-local containing type, with 3116 InvalidTargetType (#2974). Promoting `Secret s` (or `new Secret { V = 3 }`, or `List<Secret> items`) when `Secret` is `file class` and `C` is not previously reported success and produced `private Secret _s`, which failed to compile with CS9051. Apply and preview now refuse and write nothing. `allFiles` skips those locals and still promotes an eligible sibling. A non-`file` field type, and a file-local containing type, still promote cleanly.
+
 ## [0.18.0] - 2026-11-29
 
 ### Changed
