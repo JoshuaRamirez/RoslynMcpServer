@@ -1129,9 +1129,8 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                     new Dictionary<string, object>
                     {
                         ["candidateCount"] = matches.Count,
-                        ["candidates"] = matches
-                            .Select(s => s.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat))
-                            .ToList()
+                        ["candidates"] = FormatAmbiguousCandidatesOnLine(
+                            root, semanticModel, @params.Line.Value, @params.SymbolName, matches, cancellationToken)
                     });
             }
 
@@ -1200,11 +1199,98 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                 $"Multiple symbols named '{@params.SymbolName}' found. Provide line number to disambiguate.",
                 new Dictionary<string, object>
                 {
-                    ["candidateCount"] = candidates.Count
+                    ["candidateCount"] = candidates.Count,
+                    ["candidates"] = candidates.Select(FormatAmbiguousCandidate).ToList()
                 });
         }
 
         return (candidates[0], document);
+    }
+
+    /// <summary>
+    /// 2004 candidate label with kind and 1-based line:column, e.g.
+    /// <c>Enum Color @ 1:13</c> or <c>Local Color @ 7:15</c> (#3654).
+    /// </summary>
+    internal static string FormatAmbiguousCandidate(ISymbol symbol) =>
+        FormatAmbiguousCandidate(symbol, symbol.Locations.FirstOrDefault(candidate => candidate.IsInSource));
+
+    /// <summary>
+    /// 2004 candidate labels for symbols found on <paramref name="line"/>,
+    /// using each symbol's identifier column on that line (not the
+    /// declaration site of a referenced type). #3654
+    /// </summary>
+    internal static List<string> FormatAmbiguousCandidatesOnLine(
+        SyntaxNode root,
+        SemanticModel semanticModel,
+        int line,
+        string symbolName,
+        IReadOnlyList<ISymbol> matches,
+        CancellationToken cancellationToken)
+    {
+        var labels = new List<string>();
+        var seen = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        var text = root.GetText() ?? root.SyntaxTree.GetText();
+        if (text == null || line < 1 || line > text.Lines.Count)
+            return matches.Select(FormatAmbiguousCandidate).ToList();
+
+        var span = text.Lines[line - 1].Span;
+        var expectedName = SyntaxIdentifierValidation.NormalizeIdentifier(symbolName);
+        foreach (var token in root.DescendantTokens(span, descendIntoTrivia: true))
+        {
+            if (!token.IsKind(SyntaxKind.IdentifierToken) || !token.Span.OverlapsWith(span))
+                continue;
+            if (SyntaxIdentifierValidation.NormalizeIdentifier(token.ValueText) != expectedName)
+                continue;
+
+            ISymbol? symbol = null;
+            if (TryGetDeclaredSymbolForIdentifier(token, semanticModel, cancellationToken) is { } declared &&
+                SymbolNameMatches(declared, symbolName))
+            {
+                symbol = declared;
+            }
+            else if (TryGetReferencedSymbolForIdentifier(token, semanticModel, symbolName, cancellationToken) is { } referenced)
+            {
+                symbol = referenced;
+            }
+
+            if (symbol == null ||
+                matches.All(match => !SymbolEqualityComparer.Default.Equals(match, symbol)) ||
+                !seen.Add(symbol))
+            {
+                continue;
+            }
+
+            labels.Add(FormatAmbiguousCandidate(symbol, token.GetLocation()));
+        }
+
+        foreach (var match in matches)
+        {
+            if (seen.Add(match))
+                labels.Add(FormatAmbiguousCandidate(match));
+        }
+
+        return labels;
+    }
+
+    internal static string FormatAmbiguousCandidate(ISymbol symbol, Location? occurrence)
+    {
+        var kind = symbol switch
+        {
+            INamedTypeSymbol named => named.TypeKind.ToString(),
+            ILocalSymbol => "Local",
+            IParameterSymbol => "Parameter",
+            IFieldSymbol => "Field",
+            IPropertySymbol => "Property",
+            IMethodSymbol => "Method",
+            _ => symbol.Kind.ToString()
+        };
+
+        var name = GetRestoreName(symbol);
+        if (occurrence is null)
+            return $"{kind} {name}";
+
+        var position = occurrence.GetLineSpan().StartLinePosition;
+        return $"{kind} {name} @ {position.Line + 1}:{position.Character + 1}";
     }
 
     private static List<ISymbol> FindDistinctSymbolsOnLine(
