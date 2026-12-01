@@ -121,6 +121,65 @@ public class RenameSymbolLineWithoutColumnTests
     }
 
     [SkippableFact]
+    public async Task RenameSymbol_LineWithoutColumn_DoesNotTreatContainingTypeAsMatch()
+    {
+        const string source = """
+            public class count
+            {
+                private int count = 3;
+                public int Read() => count;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "count",
+            NewName = "total",
+            Line = LineOf(source, "private int count")
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public class count", after, StringComparison.Ordinal);
+        Assert.Contains("private int total = 3;", after, StringComparison.Ordinal);
+        Assert.Contains("public int Read() => total;", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task RenameSymbol_LineWithoutColumn_DoesNotTreatContainingMethodAsMatch()
+    {
+        const string source = """
+            public class C
+            {
+                public int count()
+                {
+                    int count = 3;
+                    return count;
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "count",
+            NewName = "total",
+            Line = LineOf(source, "int count = 3;")
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public int count()", after, StringComparison.Ordinal);
+        Assert.Contains("int total = 3;", after, StringComparison.Ordinal);
+        Assert.Contains("return total;", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
     public async Task RenameSymbol_LineWithoutColumn_NoMatch_IsNotFoundAndWritesNothing()
     {
         await using var workspace = await TempWorkspace.CreateAsync(FieldSource);

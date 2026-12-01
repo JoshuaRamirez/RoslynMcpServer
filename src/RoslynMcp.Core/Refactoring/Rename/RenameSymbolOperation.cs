@@ -1128,7 +1128,10 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                     $"Multiple symbols named '{@params.SymbolName}' found at line {@params.Line}. Provide column to disambiguate.",
                     new Dictionary<string, object>
                     {
-                        ["candidateCount"] = matches.Count
+                        ["candidateCount"] = matches.Count,
+                        ["candidates"] = matches
+                            .Select(s => s.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat))
+                            .ToList()
                     });
             }
 
@@ -1211,41 +1214,139 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         string symbolName,
         CancellationToken cancellationToken)
     {
-        var matches = new List<ISymbol>();
+        var declarations = new List<ISymbol>();
+        var references = new List<ISymbol>();
         var text = root.GetText() ?? root.SyntaxTree.GetText();
         if (text == null || line < 1 || line > text.Lines.Count)
-            return matches;
+            return declarations;
 
         var span = text.Lines[line - 1].Span;
+        var expectedName = SyntaxIdentifierValidation.NormalizeIdentifier(symbolName);
         foreach (var token in root.DescendantTokens(span, descendIntoTrivia: true))
         {
-            if (!token.FullSpan.OverlapsWith(span))
+            // Only the identifier token itself, not a containing type or
+            // method whose FullSpan overlaps this line. #2358
+            if (!token.IsKind(SyntaxKind.IdentifierToken) || !token.Span.OverlapsWith(span))
+                continue;
+            if (SyntaxIdentifierValidation.NormalizeIdentifier(token.ValueText) != expectedName)
                 continue;
 
-            var node = token.Parent;
-            while (node != null)
+            if (TryGetDeclaredSymbolForIdentifier(token, semanticModel, cancellationToken) is { } declared &&
+                SymbolNameMatches(declared, symbolName))
             {
-                // Keep walking only while the node still touches this line,
-                // so a containing type/method named the same way is not
-                // collected from a field line.
-                if (!node.FullSpan.OverlapsWith(span))
-                    break;
-
-                ISymbol? symbol = semanticModel.GetDeclaredSymbol(node, cancellationToken);
-                if (symbol == null)
-                    symbol = semanticModel.GetSymbolInfo(node, cancellationToken).Symbol;
-
-                if (symbol != null && SymbolNameMatches(symbol, symbolName) &&
-                    matches.All(existing => !SymbolEqualityComparer.Default.Equals(existing, symbol)))
-                {
-                    matches.Add(symbol);
-                }
-
-                node = node.Parent;
+                AddUniqueSymbol(declarations, declared);
+                continue;
             }
+
+            if (TryGetReferencedSymbolForIdentifier(token, semanticModel, symbolName, cancellationToken) is { } referenced)
+                AddUniqueSymbol(references, referenced);
         }
 
+        return ResolveSymbolsOnLine(declarations, references);
+    }
+
+    /// <summary>
+    /// When exactly one type or member is declared on the line, resolve to
+    /// it (so <c>public static Widget Widget()</c> renames the method, and
+    /// <c>public class Widget { … int Widget … }</c> renames the class).
+    /// References to that same symbol are not ambiguity. A local or
+    /// parameter declaration beside a distinct referenced type, such as
+    /// <c>Color Color = Color.Green;</c>, stays ambiguous. #2358
+    /// </summary>
+    private static List<ISymbol> ResolveSymbolsOnLine(
+        List<ISymbol> declarations,
+        List<ISymbol> references)
+    {
+        var primary = new List<ISymbol>();
+        foreach (var symbol in declarations)
+        {
+            if (IsTypeOrMemberDeclaration(symbol))
+                AddUniqueSymbol(primary, symbol);
+        }
+
+        if (primary.Count == 1)
+            return primary;
+
+        var matches = new List<ISymbol>();
+        foreach (var symbol in declarations)
+            AddUniqueSymbol(matches, symbol);
+        foreach (var symbol in references)
+            AddUniqueSymbol(matches, symbol);
         return matches;
+    }
+
+    private static bool IsTypeOrMemberDeclaration(ISymbol symbol) =>
+        symbol is INamedTypeSymbol
+            or INamespaceSymbol
+            or IMethodSymbol
+            or IFieldSymbol
+            or IPropertySymbol
+            or IEventSymbol
+            or ITypeParameterSymbol;
+
+    private static ISymbol? TryGetDeclaredSymbolForIdentifier(
+        SyntaxToken token,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        var node = token.Parent;
+        if (node == null)
+            return null;
+
+        var declared = semanticModel.GetDeclaredSymbol(node, cancellationToken);
+        if (declared == null)
+            return null;
+
+        // Constructor identifiers use the type name, but the declared
+        // symbol is .ctor. Map to the type so the name can match.
+        if (declared is IMethodSymbol { MethodKind: MethodKind.Constructor } constructor)
+            return constructor.ContainingType;
+
+        return declared;
+    }
+
+    private static ISymbol? TryGetReferencedSymbolForIdentifier(
+        SyntaxToken token,
+        SemanticModel semanticModel,
+        string symbolName,
+        CancellationToken cancellationToken)
+    {
+        for (var node = token.Parent; node != null; node = node.Parent)
+        {
+            var symbol = semanticModel.GetSymbolInfo(node, cancellationToken).Symbol;
+            symbol = NormalizeReferencedSymbol(symbol, symbolName);
+            if (symbol != null)
+                return symbol;
+
+            // Stay on the name / type syntax; do not walk into the
+            // containing statement or declaration.
+            if (node.Parent is not NameSyntax and not TypeSyntax)
+                break;
+        }
+
+        return null;
+    }
+
+    private static ISymbol? NormalizeReferencedSymbol(ISymbol? symbol, string symbolName)
+    {
+        if (symbol == null)
+            return null;
+        if (SymbolNameMatches(symbol, symbolName))
+            return symbol;
+        if (symbol is IMethodSymbol { MethodKind: MethodKind.Constructor } constructor &&
+            constructor.ContainingType != null &&
+            SymbolNameMatches(constructor.ContainingType, symbolName))
+        {
+            return constructor.ContainingType;
+        }
+
+        return null;
+    }
+
+    private static void AddUniqueSymbol(List<ISymbol> symbols, ISymbol symbol)
+    {
+        if (symbols.All(existing => !SymbolEqualityComparer.Default.Equals(existing, symbol)))
+            symbols.Add(symbol);
     }
 
     private static void ValidateRename(ISymbol symbol, RenameSymbolParams @params)
