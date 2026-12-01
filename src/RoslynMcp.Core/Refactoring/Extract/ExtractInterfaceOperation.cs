@@ -904,19 +904,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                 ErrorCodes.TypeNotFound,
                 $"Type '{typeName}' not found in file.");
 
-        var baseType = SyntaxFactory.SimpleBaseType(SyntaxFactory.ParseTypeName(interfaceName));
-
-        TypeDeclarationSyntax newTypeDeclaration;
-        if (typeDeclaration.BaseList == null)
-        {
-            newTypeDeclaration = typeDeclaration.WithBaseList(
-                SyntaxFactory.BaseList(SyntaxFactory.SingletonSeparatedList<BaseTypeSyntax>(baseType)));
-        }
-        else
-        {
-            var newBaseList = typeDeclaration.BaseList.AddTypes(baseType);
-            newTypeDeclaration = typeDeclaration.WithBaseList(newBaseList);
-        }
+        var newTypeDeclaration = TypeBaseListHelpers.WithAddedBaseType(typeDeclaration, interfaceName);
 
         // Strip the per-execution annotation so it does not linger in the
         // workspace after commit.
