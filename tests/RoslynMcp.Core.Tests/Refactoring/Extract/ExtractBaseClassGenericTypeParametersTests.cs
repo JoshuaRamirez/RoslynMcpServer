@@ -128,8 +128,9 @@ public class ExtractBaseClassGenericTypeParametersTests
         });
 
         Assert.True(result.Success, result.Error?.Message);
-        var boxBasePath = Path.Combine(Path.GetDirectoryName(workspace.SourcePath)!, "BoxBase.cs");
-        Assert.True(File.Exists(boxBasePath), "BoxBase.cs was not created");
+        var boxBasePath = Path.Combine(Path.GetDirectoryName(workspace.SourcePath)!, "BoxBase`1.cs");
+        Assert.True(File.Exists(boxBasePath), "BoxBase`1.cs was not created");
+        Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(workspace.SourcePath)!, "BoxBase.cs")));
         var baseText = Normalize(await File.ReadAllTextAsync(boxBasePath));
         var sourceText = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
         Assert.Contains("public class BoxBase<T>", baseText, StringComparison.Ordinal);

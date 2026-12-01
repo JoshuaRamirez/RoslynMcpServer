@@ -186,12 +186,15 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                 $"Type '{@params.TypeName}' already has base class '{typeSymbol.BaseType.Name}'.");
         }
 
-        // Check if base class name already exists
-        var existingType = await TypeResolver.FindTypeByNameAsync(
-            $"{typeSymbol.ContainingNamespace}.{@params.BaseClassName!}",
-            cancellationToken);
-
-        if (existingType != null)
+        // Check if a type with the same metadata name and arity already
+        // exists in this project (and its references). Non-generic BoxBase
+        // and BoxBase<T> can coexist (they are distinct metadata names).
+        if (await TypeExistsInSolutionAsync(
+                document.Project.Solution,
+                document.Project,
+                typeSymbol,
+                @params.BaseClassName!,
+                cancellationToken))
         {
             throw new RefactoringException(
                 ErrorCodes.NameCollision,
@@ -219,8 +222,9 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
         var namespaceName = GetContainingNamespaceName(typeSymbol);
 
         // Explicit targetFile always wins. separateFile=true with no targetFile
-        // writes {BaseClassName}.cs next to the source.
-        var targetFile = ResolveTargetFile(@params);
+        // writes {BaseClassName}.cs (or {BaseClassName}`N.cs for generic
+        // sources) next to the source.
+        var targetFile = ResolveTargetFile(@params, typeSymbol);
         var isNewFile = targetFile != @params.SourceFile!;
 
         if (isNewFile && typeSymbol.ContainingType != null)
@@ -392,13 +396,14 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
     /// helpers as <c>ExtractInterfaceOperation.ExecuteAllFilesAsync</c> /
     /// <c>ExtractConstantOperation.ExecuteAllFilesAsync</c>) and extracts a
     /// <c>{TypeName}Base</c> base class for every eligible non-static class
-    /// with extractable members into a sibling <c>{TypeName}Base.cs</c>.
+    /// with extractable members into a sibling <c>{TypeName}Base.cs</c>
+    /// (or <c>{TypeName}Base`N.cs</c> for generic sources).
     /// Optional <c>sourceFile</c> limits via <see cref="DocumentSourceFileFilter"/>.
     /// Linked documents that share a physical path are rewritten once and
     /// sibling text is coalesced via
     /// <see cref="AllFilesDocumentHelpers.CoalesceLinkedDocumentTextAsync"/>.
     /// Static types, unsupported kinds, types with no extractable members,
-    /// types that already have a non-Object base, generics, nested types,
+    /// types that already have a non-Object base, nested types,
     /// name collisions, occupied sibling destinations, uneditable /
     /// source-generated docs, and otherwise ineligible targets are skipped
     /// rather than failing the walk. Deterministic <c>SpanStart</c> order
@@ -539,7 +544,7 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                     string targetFile;
                     try
                     {
-                        targetFile = ResolveTargetFile(siteParams);
+                        targetFile = ResolveTargetFile(siteParams, typeSymbol);
                         ThrowIfSiblingTargetExists(siteParams, targetFile);
                     }
                     catch (RefactoringException)
@@ -765,13 +770,22 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
     }
 
     /// <summary>
-    /// Namespace-qualified metadata name for a derived base class
+    /// CLR metadata name for a derived base class, including arity
+    /// (<c>BoxBase</c> or <c>BoxBase`1</c>).
+    /// </summary>
+    internal static string BuildBaseClassMetadataName(string baseClassName, int arity) =>
+        arity <= 0 ? baseClassName : baseClassName + "`" + arity;
+
+    /// <summary>
+    /// Namespace-qualified metadata name for a derived base class, including
+    /// arity so <c>Ns.BoxBase</c> and <c>Ns.BoxBase`1</c> are distinct
     /// (<c>Ns.TypeBase</c> / <c>TypeBase</c> in the global namespace).
     /// </summary>
     internal static string BuildBaseClassKey(INamedTypeSymbol typeSymbol, string baseClassName)
     {
+        var metadataName = BuildBaseClassMetadataName(baseClassName, typeSymbol.Arity);
         var namespaceName = GetContainingNamespaceName(typeSymbol);
-        return namespaceName is null ? baseClassName : namespaceName + "." + baseClassName;
+        return namespaceName is null ? metadataName : namespaceName + "." + metadataName;
     }
 
     /// <summary>
@@ -1614,15 +1628,19 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
     /// <summary>
     /// Resolves the destination for the extracted base class.
     /// Explicit <see cref="ExtractBaseClassParams.TargetFile"/> always wins.
+    /// When omitted, a computed sibling for a generic source uses the
+    /// metadata name with arity (<c>BoxBase`1.cs</c>) so it does not
+    /// overwrite a non-generic <c>BoxBase.cs</c>.
     /// </summary>
-    private static string ResolveTargetFile(ExtractBaseClassParams @params) =>
-        // allFiles always uses a sibling {TypeName}Base.cs (SeparateFile forced).
+    private static string ResolveTargetFile(ExtractBaseClassParams @params, INamedTypeSymbol sourceType) =>
+        // allFiles always uses a sibling {TypeName}Base.cs (or
+        // {TypeName}Base`N.cs for generic sources). SeparateFile is forced.
         TargetFilePathHelpers.ResolveTargetFile(
             @params.TargetFile,
             @params.SourceFile,
             @params.SeparateFile,
             @params.AllFiles,
-            @params.BaseClassName);
+            BuildBaseClassMetadataName(@params.BaseClassName!, sourceType.Arity));
 
     private static void ThrowIfSiblingTargetExists(ExtractBaseClassParams @params, string targetFile) =>
         TargetFilePathHelpers.ThrowIfSiblingTargetExists(@params.TargetFile, @params.SeparateFile, targetFile);
