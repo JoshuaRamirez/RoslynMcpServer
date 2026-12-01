@@ -176,16 +176,18 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                 "Cannot extract interface from static class.");
         }
 
-        // Check if interface name already exists
+        // Check if interface name already exists. Compare by ValueText so
+        // @IWidget detects an existing IWidget (CS0101). #3648
+        var interfaceName = SyntaxIdentifierValidation.NormalizeIdentifier(@params.InterfaceName!);
         var existingInterface = await TypeResolver.FindTypeByNameAsync(
-            BuildInterfaceKey(typeSymbol, @params.InterfaceName!),
+            BuildInterfaceKey(typeSymbol, interfaceName),
             cancellationToken);
 
         if (existingInterface != null)
         {
             throw new RefactoringException(
                 ErrorCodes.InterfaceAlreadyExists,
-                $"Interface '{@params.InterfaceName}' already exists.");
+                $"Interface '{interfaceName}' already exists.");
         }
 
         // Get members to extract
@@ -201,12 +203,12 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
 
         // Generate interface declaration
         var interfaceDecl = SyntaxGenerationHelper.CreateInterfaceDeclaration(
-            @params.InterfaceName!,
+            interfaceName,
             membersToExtract,
             typeDeclaration,
             typeSymbol);
         var interfaceImplementationName = SyntaxGenerationHelper.CreateInterfaceImplementationName(
-            @params.InterfaceName!,
+            interfaceName,
             typeSymbol);
 
         // Get namespace
@@ -317,10 +319,10 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.InterfaceName!,
+                Name = interfaceName,
                 FullyQualifiedName = string.IsNullOrEmpty(namespaceName)
-                    ? @params.InterfaceName!
-                    : $"{namespaceName}.{@params.InterfaceName}",
+                    ? interfaceName
+                    : $"{namespaceName}.{interfaceName}",
                 Kind = Contracts.Enums.SymbolKind.Interface
             },
             0,
@@ -664,10 +666,11 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
     /// </summary>
     internal static string BuildInterfaceKey(INamedTypeSymbol typeSymbol, string interfaceName)
     {
+        var name = SyntaxIdentifierValidation.NormalizeIdentifier(interfaceName);
         var namespaceName = GetContainingNamespaceName(typeSymbol);
         return string.IsNullOrEmpty(namespaceName)
-            ? interfaceName
-            : namespaceName + "." + interfaceName;
+            ? name
+            : namespaceName + "." + name;
     }
 
     /// <summary>
@@ -984,7 +987,10 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
             @params.SourceFile,
             @params.SeparateFile,
             @params.AllFiles,
-            @params.InterfaceName);
+            // @IWidget.cs would not match the emitted `interface IWidget`. #3648
+            @params.InterfaceName is null
+                ? @params.InterfaceName
+                : SyntaxIdentifierValidation.NormalizeIdentifier(@params.InterfaceName));
 
     /// <summary>
     /// Derives the bulk interface name <c>I{TypeName}</c>.
