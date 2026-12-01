@@ -209,6 +209,20 @@ public sealed class ChangeSignatureOperation : RefactoringOperationBase<ChangeSi
                 $"Method '{methodName}' is an override and cannot be changed with single-site change_signature.");
         }
 
+        // Same FindOverridesAsync gate as allFiles TryChangeOneAsync: rewriting
+        // only the virtual/abstract base leaves overrides with the old arity
+        // (CS0115). #3573
+        var overrides = await SymbolFinder.FindOverridesAsync(
+            methodSymbol,
+            Context.Solution,
+            cancellationToken: cancellationToken);
+        if (overrides.Any())
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSymbolKind,
+                $"Method '{methodName}' has overrides and cannot be changed with single-site change_signature.");
+        }
+
         // Build new parameter list
         var newParameters = BuildNewParameterList(methodSymbol.Parameters.ToList(), @params.Parameters);
 
