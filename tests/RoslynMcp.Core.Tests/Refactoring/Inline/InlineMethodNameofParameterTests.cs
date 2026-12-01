@@ -1,4 +1,6 @@
+using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
+using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Inline;
 using RoslynMcp.Core.Workspace;
 using Xunit;
@@ -12,7 +14,8 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 /// arguments such as nameof(s.Length) become the final identifier
 /// literal; a user-defined nameof / @nameof call is still a call;
 /// nameof(Widget.x) is left unchanged when x is only a coincidental
-/// parameter name.
+/// parameter name. A parameter used only inside nameof does not count
+/// as a use, so a side-effecting argument such as Name(Get()) is refused.
 /// </summary>
 public class InlineMethodNameofParameterTests
 {
@@ -128,6 +131,60 @@ public class InlineMethodNameofParameterTests
             """;
 
         await AssertInlinedUseAsync(source, "public string Use() => nameof(Widget.x);");
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_NameofParameter_SideEffectingArgument_Throws()
+    {
+        const string source = """
+            public class C
+            {
+                public static int Get() => 1;
+
+                public string Name(int x) => nameof(x);
+
+                public string Use() => Name(Get());
+            }
+            """;
+
+        await AssertSideEffectingNameofArgumentRefusedAsync(source, "x");
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_NameofParameterMemberAccess_SideEffectingArgument_Throws()
+    {
+        const string source = """
+            public class C
+            {
+                public static string Get() => "hi";
+
+                public string Name(string s) => nameof(s.Length);
+
+                public string Use() => Name(Get());
+            }
+            """;
+
+        await AssertSideEffectingNameofArgumentRefusedAsync(source, "s");
+    }
+
+    private static async Task AssertSideEffectingNameofArgumentRefusedAsync(
+        string source,
+        string parameterName)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Name"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotInlineSideEffects, ex.ErrorCode);
+        Assert.Equal(
+            $"Cannot inline method 'Name': argument for '{parameterName}' has side effects and is not used exactly once.",
+            ex.Message);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
     private static async Task AssertInlinedUseAsync(

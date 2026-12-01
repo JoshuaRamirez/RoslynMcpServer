@@ -138,7 +138,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 $"No call sites found for method '{methodName}'.");
         }
 
-        await ValidateCallSitesAsync(methodSyntax, methodSymbol, callSites, cancellationToken);
+        await ValidateCallSitesAsync(methodSyntax, methodSymbol, callSites, semanticModel, cancellationToken);
 
         var removeMethod = @params.RemoveMethod && @params.CallSiteLocation == null;
         if (removeMethod && HasNonInvocationSelfReference(methodSyntax, methodSymbol, semanticModel, cancellationToken))
@@ -426,7 +426,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         if (callSites.Count == 0)
             return null;
 
-        await ValidateCallSitesAsync(currentMethod, methodSymbol, callSites, cancellationToken);
+        await ValidateCallSitesAsync(currentMethod, methodSymbol, callSites, semanticModel, cancellationToken);
 
         if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
             return null;
@@ -1252,9 +1252,10 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         MethodDeclarationSyntax methodSyntax,
         IMethodSymbol methodSymbol,
         IReadOnlyList<CallSite> callSites,
+        SemanticModel methodModel,
         CancellationToken cancellationToken)
     {
-        var usageCounts = CountParameterUsages(methodSyntax, methodSymbol);
+        var usageCounts = CountParameterUsages(methodSyntax, methodSymbol, methodModel, cancellationToken);
 
         foreach (var site in callSites)
         {
@@ -1369,15 +1370,23 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
     private static Dictionary<string, int> CountParameterUsages(
         MethodDeclarationSyntax methodSyntax,
-        IMethodSymbol methodSymbol)
+        IMethodSymbol methodSymbol,
+        SemanticModel model,
+        CancellationToken cancellationToken)
     {
         var counts = methodSymbol.Parameters.ToDictionary(p => p.Name, _ => 0, StringComparer.Ordinal);
         SyntaxNode? body = methodSyntax.Body ?? (SyntaxNode?)methodSyntax.ExpressionBody;
         if (body == null)
             return counts;
 
+        // nameof(x) / nameof(s.Length) become a string literal, so those
+        // identifiers are not uses. Counting them would let a side-effecting
+        // argument such as Name(Get()) be dropped. #3629
         foreach (var identifier in body.DescendantNodes().OfType<IdentifierNameSyntax>())
         {
+            if (IsNameOfOperatorArgument(identifier, model, cancellationToken))
+                continue;
+
             var key = SyntaxIdentifierValidation.NormalizeIdentifier(identifier.Identifier.ValueText);
             if (counts.ContainsKey(key))
                 counts[key]++;
