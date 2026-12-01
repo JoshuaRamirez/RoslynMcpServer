@@ -8,8 +8,9 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 
 /// <summary>
 /// Regression tests for #2997: convert_foreach_linq preferQuerySyntax pasted
-/// query contextual keywords (foreach (var group in groups)) unescaped, which
-/// failed to parse (CS1001 / CS0745).
+/// query contextual keywords (foreach (var group in groups), and explicit
+/// element types such as foreach (group item in items)) unescaped, which
+/// failed to parse (CS1001 / CS0745 / CS1031).
 /// </summary>
 public class ConvertForeachLinqQueryKeywordTests
 {
@@ -118,6 +119,199 @@ public class ConvertForeachLinqQueryKeywordTests
         Assert.True(errors.Count == 0, string.Join(Environment.NewLine, errors));
     }
 
+    private const string SimpleTypeSource = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+
+        public class group
+        {
+            public int Length => 2;
+        }
+
+        public static class Program
+        {
+            public static void Main()
+            {
+                var items = new List<group> { new group() };
+                var result = new List<int>();
+                foreach (group item in items)
+                {
+                    result.Add(item.Length);
+                }
+                Console.WriteLine(string.Join(",", result));
+            }
+        }
+        """;
+
+    private const string GenericTypeSource = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+
+        public class group
+        {
+            public int Length => 2;
+        }
+
+        public static class Program
+        {
+            public static void Main()
+            {
+                var items = new List<List<group>> { new List<group> { new group() } };
+                var result = new List<int>();
+                foreach (List<group> item in items)
+                {
+                    result.Add(item.Count);
+                }
+                Console.WriteLine(string.Join(",", result));
+            }
+        }
+        """;
+
+    private const string ArrayTypeSource = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+
+        public class group
+        {
+            public int Length => 2;
+        }
+
+        public static class Program
+        {
+            public static void Main()
+            {
+                var items = new List<group[]> { new[] { new group() } };
+                var result = new List<int>();
+                foreach (group[] item in items)
+                {
+                    result.Add(item.Length);
+                }
+                Console.WriteLine(string.Join(",", result));
+            }
+        }
+        """;
+
+    private const string QualifiedTypeSource = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+
+        namespace Ns
+        {
+            public class group
+            {
+                public int Length => 2;
+            }
+        }
+
+        public static class Program
+        {
+            public static void Main()
+            {
+                var items = new List<Ns.group> { new Ns.group() };
+                var result = new List<int>();
+                foreach (Ns.group item in items)
+                {
+                    result.Add(item.Length);
+                }
+                Console.WriteLine(string.Join(",", result));
+            }
+        }
+        """;
+
+    private const string AlreadyEscapedTypeSource = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+
+        public class group
+        {
+            public int Length => 2;
+        }
+
+        public static class Program
+        {
+            public static void Main()
+            {
+                var items = new List<group> { new group() };
+                var result = new List<int>();
+                foreach (@group item in items)
+                {
+                    result.Add(item.Length);
+                }
+                Console.WriteLine(string.Join(",", result));
+            }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task PreferQuerySyntax_SimpleElementType_EscapesAndCompiles()
+    {
+        await AssertQueryTypeEscapesAndCompiles(
+            SimpleTypeSource,
+            "foreach (group item in items)",
+            "from @group item in items");
+    }
+
+    [SkippableFact]
+    public async Task PreferQuerySyntax_GenericElementType_EscapesAndCompiles()
+    {
+        await AssertQueryTypeEscapesAndCompiles(
+            GenericTypeSource,
+            "foreach (List<group> item in items)",
+            "from List<@group> item in items");
+    }
+
+    [SkippableFact]
+    public async Task PreferQuerySyntax_ArrayElementType_EscapesAndCompiles()
+    {
+        await AssertQueryTypeEscapesAndCompiles(
+            ArrayTypeSource,
+            "foreach (group[] item in items)",
+            "from @group[] item in items");
+    }
+
+    [SkippableFact]
+    public async Task PreferQuerySyntax_QualifiedElementType_EscapesAndCompiles()
+    {
+        await AssertQueryTypeEscapesAndCompiles(
+            QualifiedTypeSource,
+            "foreach (Ns.group item in items)",
+            "from Ns.@group item in items");
+    }
+
+    [SkippableFact]
+    public async Task PreferQuerySyntax_AlreadyEscapedElementType_DoesNotDoubleEscape()
+    {
+        await AssertQueryTypeEscapesAndCompiles(
+            AlreadyEscapedTypeSource,
+            "foreach (@group item in items)",
+            "from @group item in items");
+    }
+
+    private static async Task AssertQueryTypeEscapesAndCompiles(string source, string foreachSnippet, string expectedAssignment)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+
+        var result = await new ConvertForeachLinqOperation(workspace.Context).ExecuteAsync(new ConvertForeachLinqParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = FindLine(source, foreachSnippet),
+            PreferQuerySyntax = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.DoesNotContain("foreach", after, StringComparison.Ordinal);
+        Assert.Contains(expectedAssignment, after, StringComparison.Ordinal);
+        Assert.DoesNotContain("@@", after, StringComparison.Ordinal);
+        var errors = await workspace.GetErrorDiagnosticsAsync();
+        Assert.True(errors.Count == 0, string.Join(Environment.NewLine, errors));
+    }
+
     private sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }
@@ -207,35 +401,5 @@ public class ConvertForeachLinqQueryKeywordTests
                 line++;
         }
         return line;
-    }
-
-    private static (int StartLine, int StartColumn, int EndLine, int EndColumn) FindSpan(string source, string snippet)
-    {
-        var index = source.IndexOf(snippet, StringComparison.Ordinal);
-        if (index < 0)
-            throw new InvalidOperationException($"Snippet not found: {snippet}");
-
-        return (GetLineColumn(source, index).Line, GetLineColumn(source, index).Column,
-            GetLineColumn(source, index + snippet.Length).Line, GetLineColumn(source, index + snippet.Length).Column);
-    }
-
-    private static (int Line, int Column) GetLineColumn(string source, int index)
-    {
-        var line = 1;
-        var column = 1;
-        for (var i = 0; i < index; i++)
-        {
-            if (source[i] == '\n')
-            {
-                line++;
-                column = 1;
-            }
-            else
-            {
-                column++;
-            }
-        }
-
-        return (line, column);
     }
 }

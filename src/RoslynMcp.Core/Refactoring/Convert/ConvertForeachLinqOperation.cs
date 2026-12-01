@@ -1028,8 +1028,10 @@ public sealed class ConvertForeachLinqOperation : RefactoringOperationBase<Conve
 
     /// <summary>
     /// Query contextual keywords such as <c>group</c>, <c>where</c>, or
-    /// <c>select</c> are legal foreach identifiers but must be <c>@</c>-escaped
-    /// when pasted into query syntax, or the query fails to parse (CS1001 / CS0745, #2997).
+    /// <c>select</c> are legal foreach identifiers and type names but must be
+    /// <c>@</c>-escaped when pasted into query syntax, or the query fails to
+    /// parse (CS1001 / CS0745 / CS1031, #2997). Already-verbatim identifiers
+    /// are left unchanged so <c>@group</c> does not become <c>@@group</c>.
     /// </summary>
     private static readonly HashSet<string> QueryContextualKeywords = new(StringComparer.Ordinal)
     {
@@ -1048,7 +1050,9 @@ public sealed class ConvertForeachLinqOperation : RefactoringOperationBase<Conve
     internal static T EscapeQueryContextualIdentifiers<T>(T node) where T : SyntaxNode =>
         node.ReplaceTokens(
             node.DescendantTokens().Where(token =>
-                token.IsKind(SyntaxKind.IdentifierToken) && IsQueryContextualKeyword(token.ValueText)),
+                token.IsKind(SyntaxKind.IdentifierToken)
+                && IsQueryContextualKeyword(token.ValueText)
+                && !token.Text.StartsWith("@", StringComparison.Ordinal)),
             (original, _) => SyntaxFactory.VerbatimIdentifier(
                 original.LeadingTrivia, original.ValueText, original.ValueText, original.TrailingTrivia));
 
@@ -1065,7 +1069,8 @@ public sealed class ConvertForeachLinqOperation : RefactoringOperationBase<Conve
         var identifier = QuerySafeIdentifier(conversion.VariableName);
         var collection = EscapeQueryContextualIdentifiers(conversion.Collection);
         if (conversion.ElementType != null)
-            return SyntaxFactory.FromClause(conversion.ElementType, identifier, collection);
+            return SyntaxFactory.FromClause(
+                EscapeQueryContextualIdentifiers(conversion.ElementType), identifier, collection);
 
         return SyntaxFactory.FromClause(identifier, collection);
     }
