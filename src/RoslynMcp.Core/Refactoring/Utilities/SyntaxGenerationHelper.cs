@@ -407,12 +407,16 @@ public static class SyntaxGenerationHelper
     /// </summary>
     /// <param name="interfaceName">Name of the interface.</param>
     /// <param name="members">Members to include in interface.</param>
-    /// <param name="sourceType">The type the interface is extracted from.</param>
+    /// <param name="sourceType">The selected type declaration, used when
+    /// <paramref name="sourceSymbol"/> is omitted.</param>
+    /// <param name="sourceSymbol">When provided, type parameters and
+    /// constraints are taken from any partial part of this symbol (#3648).</param>
     /// <returns>Interface declaration syntax.</returns>
     public static InterfaceDeclarationSyntax CreateInterfaceDeclaration(
         string interfaceName,
         IEnumerable<ISymbol> members,
-        TypeDeclarationSyntax? sourceType = null)
+        TypeDeclarationSyntax? sourceType = null,
+        INamedTypeSymbol? sourceSymbol = null)
     {
         var memberSyntax = new List<MemberDeclarationSyntax>();
 
@@ -433,18 +437,57 @@ public static class SyntaxGenerationHelper
             }
         }
 
-        var declaration = SyntaxFactory.InterfaceDeclaration(interfaceName)
+        var declaration = SyntaxFactory.InterfaceDeclaration(
+                EscapedIdentifier(SyntaxIdentifierValidation.NormalizeIdentifier(interfaceName)))
             .WithModifiers(SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.PublicKeyword)))
             .WithMembers(SyntaxFactory.List(memberSyntax));
 
-        if (sourceType?.TypeParameterList is { Parameters.Count: > 0 } typeParameterList)
+        TypeParameterListSyntax? typeParameterList = null;
+        SyntaxList<TypeParameterConstraintClauseSyntax> constraintClauses = default;
+
+        if (sourceSymbol is { TypeParameters.Length: > 0 })
+        {
+            TypeDeclarationSyntax? syntaxWithParameters = null;
+            TypeDeclarationSyntax? syntaxWithConstraints = null;
+            foreach (var syntaxRef in sourceSymbol.DeclaringSyntaxReferences)
+            {
+                if (syntaxRef.GetSyntax() is not TypeDeclarationSyntax typeSyntax
+                    || typeSyntax.TypeParameterList is not { Parameters.Count: > 0 })
+                {
+                    continue;
+                }
+
+                syntaxWithParameters ??= typeSyntax;
+                if (typeSyntax.ConstraintClauses.Count > 0)
+                {
+                    syntaxWithConstraints = typeSyntax;
+                    break;
+                }
+            }
+
+            typeParameterList = syntaxWithParameters?.TypeParameterList
+                ?? SyntaxFactory.TypeParameterList(
+                    SyntaxFactory.SeparatedList(
+                        sourceSymbol.TypeParameters.Select(tp =>
+                            SyntaxFactory.TypeParameter(EscapedIdentifier(tp.Name)))));
+            constraintClauses = syntaxWithConstraints?.ConstraintClauses
+                ?? syntaxWithParameters?.ConstraintClauses
+                ?? default;
+        }
+        else if (sourceType?.TypeParameterList is { Parameters.Count: > 0 })
+        {
+            typeParameterList = sourceType.TypeParameterList;
+            constraintClauses = sourceType.ConstraintClauses;
+        }
+
+        if (typeParameterList is { Parameters.Count: > 0 })
         {
             // Parse a dummy interface so the type-parameter list and
             // constraint clauses are new nodes, not aliases of the
             // source type's (a node cannot appear twice in one tree).
-            var constraints = sourceType.ConstraintClauses.Count == 0
+            var constraints = constraintClauses.Count == 0
                 ? string.Empty
-                : " " + string.Join(" ", sourceType.ConstraintClauses.Select(clause => clause.ToString()));
+                : " " + string.Join(" ", constraintClauses.Select(clause => clause.ToString()));
             var parsed = SyntaxFactory.ParseMemberDeclaration(
                 $"interface Dummy{typeParameterList}{constraints} {{ }}") as InterfaceDeclarationSyntax;
             if (parsed?.TypeParameterList != null)
@@ -467,13 +510,14 @@ public static class SyntaxGenerationHelper
         string interfaceName,
         INamedTypeSymbol sourceType)
     {
+        var name = EscapedIdentifierText(SyntaxIdentifierValidation.NormalizeIdentifier(interfaceName));
         if (sourceType.TypeParameters.Length == 0)
-            return interfaceName;
+            return name;
 
         var arguments = string.Join(
             ", ",
             sourceType.TypeParameters.Select(typeParameter => EscapedIdentifierText(typeParameter.Name)));
-        return $"{interfaceName}<{arguments}>";
+        return $"{name}<{arguments}>";
     }
 
     private static MethodDeclarationSyntax CreateInterfaceMethod(IMethodSymbol method)
