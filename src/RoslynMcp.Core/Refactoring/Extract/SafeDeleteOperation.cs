@@ -842,7 +842,10 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
     /// <c>IConversionOperation</c> / <c>SemanticModel.GetConversion</c>
     /// whose operator is the target (OriginalDefinition) so a used
     /// <c>implicit operator</c> is refused as in-use (3119), like an
-    /// explicit cast. #945
+    /// explicit cast. Also covers <c>foreach</c> element conversions
+    /// (<c>GetForEachStatementInfo.ElementConversion</c>) and the
+    /// (possibly lifted) conversion on <c>ICoalesceOperation.ValueConversion</c>.
+    /// #945
     /// </summary>
     private static async Task<IReadOnlyList<UsageLocation>> FindImplicitConversionUsagesAsync(
         ISymbol symbol,
@@ -878,27 +881,51 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
                 if (!ConversionOperatorMatches(model, expression, target, cancellationToken))
                     continue;
 
-                var location = expression.GetLocation();
-                if (!location.IsInSource)
+                TryAddUsage(document, expression, seen, usages);
+            }
+
+            // foreach element conversions and ?? ValueConversion are not
+            // parent IConversionOperation nodes of the collection / left
+            // operand. #945
+            foreach (var statement in root.DescendantNodes().OfType<CommonForEachStatementSyntax>())
+            {
+                if (declarationSpans.Any(span => span.Contains(statement.Span)))
                     continue;
 
-                var lineSpan = location.GetLineSpan();
-                var key = (
-                    document.FilePath ?? lineSpan.Path,
-                    lineSpan.StartLinePosition.Line + 1,
-                    lineSpan.StartLinePosition.Character + 1);
-                if (!seen.Add(key))
+                var info = model.GetForEachStatementInfo(statement);
+                if (!IsTargetConversionMethod(info.ElementConversion.MethodSymbol, target))
                     continue;
 
-                usages.Add(new UsageLocation(
-                    key.Item1,
-                    key.Item2,
-                    key.Item3,
-                    GetSnippet(location)));
+                TryAddUsage(document, statement, seen, usages);
             }
         }
 
         return usages;
+    }
+
+    private static void TryAddUsage(
+        Document document,
+        SyntaxNode node,
+        HashSet<(string File, int Line, int Column)> seen,
+        List<UsageLocation> usages)
+    {
+        var location = node.GetLocation();
+        if (!location.IsInSource)
+            return;
+
+        var lineSpan = location.GetLineSpan();
+        var key = (
+            document.FilePath ?? lineSpan.Path,
+            lineSpan.StartLinePosition.Line + 1,
+            lineSpan.StartLinePosition.Character + 1);
+        if (!seen.Add(key))
+            return;
+
+        usages.Add(new UsageLocation(
+            key.Item1,
+            key.Item2,
+            key.Item3,
+            GetSnippet(location)));
     }
 
     private static bool ConversionOperatorMatches(
@@ -916,6 +943,15 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
         {
             if (operation is IConversionOperation conversion &&
                 IsTargetConversionMethod(conversion.OperatorMethod, target))
+            {
+                return true;
+            }
+
+            // `c ?? 1L` stores the Cell→long (possibly lifted) conversion
+            // on ICoalesceOperation.ValueConversion, not as a parent
+            // IConversionOperation of `c`. #945
+            if (operation is ICoalesceOperation coalesce &&
+                IsTargetConversionMethod(coalesce.ValueConversion.MethodSymbol, target))
             {
                 return true;
             }

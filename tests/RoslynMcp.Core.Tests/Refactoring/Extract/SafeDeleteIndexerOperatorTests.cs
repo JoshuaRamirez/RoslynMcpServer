@@ -173,6 +173,74 @@ public class SafeDeleteIndexerOperatorTests
         await AssertUsedConversionRefused(ImplicitConversionUseGenericSource, "operator int", "RoslynMcpSafeDeleteImplGen_");
     }
 
+    private const string ImplicitConversionUseForeachArraySource = """
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+        }
+
+        public static class Use
+        {
+            public static long Sum(Cell[] cells)
+            {
+                long total = 0;
+                foreach (long x in cells)
+                    total += x;
+                return total;
+            }
+        }
+        """;
+
+    private const string ImplicitConversionUseForeachListSource = """
+        using System.Collections.Generic;
+
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+        }
+
+        public static class Use
+        {
+            public static long Sum(List<Cell> cells)
+            {
+                long total = 0;
+                foreach (long x in cells)
+                    total += x;
+                return total;
+            }
+        }
+        """;
+
+    private const string ImplicitConversionUseCoalesceSource = """
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+        }
+
+        public static class Use
+        {
+            public static long Get(Cell? c) => c ?? 1L;
+        }
+        """;
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_ForeachArray_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(ImplicitConversionUseForeachArraySource, "operator long", "RoslynMcpSafeDeleteImplFeArr_");
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_ForeachList_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(ImplicitConversionUseForeachListSource, "operator long", "RoslynMcpSafeDeleteImplFeList_");
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_Coalesce_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(ImplicitConversionUseCoalesceSource, "operator long", "RoslynMcpSafeDeleteImplCoal_");
+    }
+
     private const string UnusedLongConversionSource = """
         public sealed class Cell
         {
@@ -233,6 +301,11 @@ public class SafeDeleteIndexerOperatorTests
         var ex = await Assert.ThrowsAsync<RefactoringException>(() => Delete(workspace, span));
 
         Assert.Equal(ErrorCodes.MemberHasUsages, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+
+        var preview = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Delete(workspace, span, preview: true));
+        Assert.Equal(ErrorCodes.MemberHasUsages, preview.ErrorCode);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
