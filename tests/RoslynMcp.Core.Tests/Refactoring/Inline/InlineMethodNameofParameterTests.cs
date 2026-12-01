@@ -8,7 +8,11 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 /// <summary>
 /// Regression tests for #3629: ParameterSubstituter replaced a nameof
 /// argument with the call-site value, so inlining Name(3) where Name
-/// returns nameof(x) emitted nameof(3) (CS0182).
+/// returns nameof(x) emitted nameof(3) (CS0182). Member-access nameof
+/// arguments such as nameof(s.Length) become the final identifier
+/// literal; a user-defined nameof / @nameof call is still a call;
+/// nameof(Widget.x) is left unchanged when x is only a coincidental
+/// parameter name.
 /// </summary>
 public class InlineMethodNameofParameterTests
 {
@@ -39,6 +43,113 @@ public class InlineMethodNameofParameterTests
         Assert.Equal("public string Use() => \"x\";", useLine);
         Assert.DoesNotContain("nameof(3)", after, StringComparison.Ordinal);
         Assert.DoesNotContain("nameof(x)", after[after.IndexOf("Use(", StringComparison.Ordinal)..], StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_VerbatimNameofCall_SubstitutesArgument()
+    {
+        const string source = """
+            public class C
+            {
+                public static int @nameof(int y) => y;
+
+                public int Name(int x) => @nameof(x);
+
+                public int Use() => Name(3);
+            }
+            """;
+
+        await AssertInlinedUseAsync(source, "public int Use() => @nameof(3);");
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_UserDefinedNameofMethod_SubstitutesArgument()
+    {
+        const string source = """
+            public class C
+            {
+                public static int nameof(int y) => y;
+
+                public int Name(int x) => nameof(x);
+
+                public int Use() => Name(3);
+            }
+            """;
+
+        await AssertInlinedUseAsync(source, "public int Use() => nameof(3);");
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_NameofParameterMemberAccess_BecomesFinalIdentifierLiteral()
+    {
+        const string source = """
+            public class C
+            {
+                public string Name(string s) => nameof(s.Length);
+
+                public string Use() => Name("hi");
+            }
+            """;
+
+        await AssertInlinedUseAsync(source, "public string Use() => \"Length\";", "nameof(\"hi\".Length)");
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_NameofParameterToString_BecomesFinalIdentifierLiteral()
+    {
+        const string source = """
+            public class C
+            {
+                public string Name(int x) => nameof(x.ToString);
+
+                public string Use() => Name(3);
+            }
+            """;
+
+        await AssertInlinedUseAsync(source, "public string Use() => \"ToString\";", "nameof(3.ToString)");
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_NameofUnrelatedMemberWithParameterName_IsUnchanged()
+    {
+        const string source = """
+            public class Widget
+            {
+                public int x;
+            }
+
+            public class C
+            {
+                public string Name(int x) => nameof(Widget.x);
+
+                public string Use() => Name(3);
+            }
+            """;
+
+        await AssertInlinedUseAsync(source, "public string Use() => nameof(Widget.x);");
+    }
+
+    private static async Task AssertInlinedUseAsync(
+        string source,
+        string expectedUseLine,
+        string? forbiddenFragment = null)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Name"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = (await File.ReadAllTextAsync(workspace.SourcePath)).Replace("\r\n", "\n");
+        var useLine = after.Split('\n')
+            .Select(line => line.Trim())
+            .FirstOrDefault(line => line.Contains(" Use(", StringComparison.Ordinal));
+        Assert.Equal(expectedUseLine, useLine);
+        if (forbiddenFragment != null)
+            Assert.DoesNotContain(forbiddenFragment, after, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 

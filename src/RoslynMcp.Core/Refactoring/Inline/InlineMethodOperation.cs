@@ -1394,6 +1394,8 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         bool removeMethod,
         CancellationToken cancellationToken)
     {
+        var methodModel = await declaringDocument.GetSemanticModelAsync(cancellationToken)
+            ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
         var solution = declaringDocument.Project.Solution;
 
         var declaringRoot = await declaringDocument.GetSyntaxRootAsync(cancellationToken)
@@ -1414,7 +1416,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
             var invocations = RematchInvocations(root, group.Select(s => s.Span));
-            var rewriter = new InlineCallSiteRewriter(invocations, methodSyntax, methodSymbol);
+            var rewriter = new InlineCallSiteRewriter(invocations, methodSyntax, methodSymbol, methodModel, cancellationToken);
             var newRoot = rewriter.Visit(root)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Failed to rewrite call sites.");
 
@@ -1558,15 +1560,21 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         private readonly HashSet<InvocationExpressionSyntax> _targets;
         private readonly MethodDeclarationSyntax _methodSyntax;
         private readonly IMethodSymbol _methodSymbol;
+        private readonly SemanticModel _methodModel;
+        private readonly CancellationToken _cancellationToken;
 
         public InlineCallSiteRewriter(
             IReadOnlyList<InvocationExpressionSyntax> targets,
             MethodDeclarationSyntax methodSyntax,
-            IMethodSymbol methodSymbol)
+            IMethodSymbol methodSymbol,
+            SemanticModel methodModel,
+            CancellationToken cancellationToken)
         {
             _targets = new HashSet<InvocationExpressionSyntax>(targets);
             _methodSyntax = methodSyntax;
             _methodSymbol = methodSymbol;
+            _methodModel = methodModel;
+            _cancellationToken = cancellationToken;
         }
 
         public override SyntaxNode? VisitBlock(BlockSyntax node)
@@ -1729,10 +1737,10 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 $"Cannot inline method '{_methodSymbol.Name}' as an expression; only a return-only or expression-bodied method is supported.");
         }
 
-        private static T Substitute<T>(T node, IReadOnlyDictionary<string, ExpressionSyntax> parameterMap)
+        private T Substitute<T>(T node, IReadOnlyDictionary<string, ExpressionSyntax> parameterMap)
             where T : SyntaxNode
         {
-            var rewriter = new ParameterSubstituter(parameterMap);
+            var rewriter = new ParameterSubstituter(parameterMap, _methodModel, _cancellationToken);
             return (T)rewriter.Visit(node)!;
         }
 
@@ -1764,20 +1772,36 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     private sealed class ParameterSubstituter : CSharpSyntaxRewriter
     {
         private readonly IReadOnlyDictionary<string, ExpressionSyntax> _parameterMap;
+        private readonly SemanticModel _model;
+        private readonly CancellationToken _cancellationToken;
 
-        public ParameterSubstituter(IReadOnlyDictionary<string, ExpressionSyntax> parameterMap)
+        public ParameterSubstituter(
+            IReadOnlyDictionary<string, ExpressionSyntax> parameterMap,
+            SemanticModel model,
+            CancellationToken cancellationToken)
         {
             _parameterMap = parameterMap;
+            _model = model;
+            _cancellationToken = cancellationToken;
         }
 
         public override SyntaxNode? VisitInvocationExpression(InvocationExpressionSyntax node)
         {
-            // nameof(x) is a compile-time name, not a value. Substituting
-            // only the argument would leave nameof("x") / nameof(3) (CS0182).
-            // Replace the whole nameof(...) with the string it would have
-            // produced. #3629
-            if (TryGetNameOfParameterLiteral(node, out var literal))
-                return literal.WithTriviaFrom(node);
+            // nameof is a compile-time name, not a value. Substituting an
+            // argument would leave nameof(3), nameof("hi".Length), or
+            // nameof(3.ToString) (CS0182 / CS8082). Bind with INameOfOperation
+            // so a user-defined nameof method or @nameof(...) is still a
+            // call. #3629
+            if (_model.GetOperation(node, _cancellationToken) is INameOfOperation nameOf)
+            {
+                if (TryGetNameOfParameterLiteral(node, nameOf, out var literal))
+                    return literal.WithTriviaFrom(node);
+
+                // nameof(Widget.x) still binds after inlining when x is
+                // also a parameter. Do not visit its identifiers: replacing
+                // the member name throws InvalidCastException. #3629
+                return node;
+            }
 
             return base.VisitInvocationExpression(node);
         }
@@ -1808,24 +1832,52 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         private bool TryGetNameOfParameterLiteral(
             InvocationExpressionSyntax node,
+            INameOfOperation nameOf,
             out LiteralExpressionSyntax literal)
         {
             literal = null!;
-            if (node.Expression is not IdentifierNameSyntax { Identifier.ValueText: "nameof" })
-                return false;
-            if (node.ArgumentList.Arguments.Count != 1)
-                return false;
-            if (node.ArgumentList.Arguments[0].Expression is not IdentifierNameSyntax name)
+            if (!NameOfArgumentReferencesParameter(nameOf))
                 return false;
 
-            var parameterName = SyntaxIdentifierValidation.NormalizeIdentifier(name.Identifier.ValueText);
-            if (!_parameterMap.ContainsKey(parameterName))
+            var name = nameOf.ConstantValue.HasValue
+                ? nameOf.ConstantValue.Value as string
+                : GetNameOfFinalIdentifier(node);
+            if (string.IsNullOrEmpty(name))
                 return false;
 
             literal = SyntaxFactory.LiteralExpression(
                 SyntaxKind.StringLiteralExpression,
-                SyntaxFactory.Literal(parameterName));
+                SyntaxFactory.Literal(name));
             return true;
+        }
+
+        private bool NameOfArgumentReferencesParameter(INameOfOperation nameOf)
+        {
+            foreach (var operation in nameOf.Argument.DescendantsAndSelf())
+            {
+                if (operation is IParameterReferenceOperation parameterRef &&
+                    _parameterMap.ContainsKey(
+                        SyntaxIdentifierValidation.NormalizeIdentifier(parameterRef.Parameter.Name)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string? GetNameOfFinalIdentifier(InvocationExpressionSyntax node)
+        {
+            if (node.ArgumentList.Arguments.Count != 1)
+                return null;
+
+            return node.ArgumentList.Arguments[0].Expression switch
+            {
+                IdentifierNameSyntax name =>
+                    SyntaxIdentifierValidation.NormalizeIdentifier(name.Identifier.ValueText),
+                MemberAccessExpressionSyntax member => member.Name.Identifier.ValueText,
+                _ => null
+            };
         }
     }
 }
