@@ -13,7 +13,8 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 /// local function <c>Fn</c> → <c>x</c> when <c>x</c> existed only inside
 /// a nested local function or lambda. for / foreach / using / catch /
 /// switch / query locals still occupy the enclosing method (CS0136 /
-/// CS1931) and stay refused.
+/// CS1931) and stay refused. A nested function that references the
+/// symbol being renamed still conflicts (#2962 / CS0149 / capture rebind).
 /// </summary>
 public class RenameSymbolNarrowScopeOverrefusalTests
 {
@@ -185,6 +186,115 @@ public class RenameSymbolNarrowScopeOverrefusalTests
 
         Assert.True(result.Success, result.Error?.Message);
         Assert.True(result.Preview);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    private const string NestedLocalFunctionOntoEnclosingSource = """
+        using System;
+
+        public static class Report
+        {
+            public static string Trace(string tag)
+            {
+                string Log(string m) => "[log] " + m;
+
+                string Work()
+                {
+                    string Note(string m) => "[note] " + m;
+                    return Log(tag) + " " + Note(tag);
+                }
+
+                return Work();
+            }
+        }
+        """;
+
+    private const string LocalFunctionOntoLambdaParameterSource = """
+        using System;
+
+        public class Report
+        {
+            public int Run()
+            {
+                int F() => 1;
+                Func<int, int> a = x => F() + x;
+                return a(1);
+            }
+        }
+        """;
+
+    private const string LocalCaptureByNestedParameterSource = """
+        using System;
+
+        public class C
+        {
+            public void M()
+            {
+                int y = 1;
+                void Inner(int x) { Console.WriteLine(y); }
+                Inner(2);
+            }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task RenameSymbol_NestedLocalFunctionOntoEnclosing_ThrowsNameConflictScope()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            NestedLocalFunctionOntoEnclosingSource, "RoslynMcpRenameNarrowNoteLog_");
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+            {
+                SourceFile = workspace.SourcePath,
+                SymbolName = "Note",
+                NewName = "Log",
+                Line = FindLine(NestedLocalFunctionOntoEnclosingSource, "string Note"),
+                RenameFile = false
+            }));
+
+        Assert.Equal(ErrorCodes.NameConflictScope, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task RenameSymbol_LocalFunctionOntoLambdaParameterThatReferencesIt_ThrowsNameConflictScope()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            LocalFunctionOntoLambdaParameterSource, "RoslynMcpRenameNarrowFx_");
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+            {
+                SourceFile = workspace.SourcePath,
+                SymbolName = "F",
+                NewName = "x",
+                Line = FindLine(LocalFunctionOntoLambdaParameterSource, "int F()"),
+                RenameFile = false
+            }));
+
+        Assert.Equal(ErrorCodes.NameConflictScope, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task RenameSymbol_AllFiles_LocalCapturedByNestedParameter_Skips()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            LocalCaptureByNestedParameterSource, "RoslynMcpRenameNarrowCapture_");
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var result = await new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+        {
+            AllFiles = true,
+            SymbolName = "y",
+            NewName = "x",
+            RenameFile = false
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
