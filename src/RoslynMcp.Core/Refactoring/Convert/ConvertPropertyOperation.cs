@@ -363,22 +363,27 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
         if (parent is TypeDeclarationSyntax typeDecl)
         {
             var propertyIndex = typeDecl.Members.IndexOf(property);
+            var (fieldWithTrivia, propertyWithTrivia) = WithFullPropertyTrivia(
+                backingField, newProperty, property);
             var newMembers = typeDecl.Members
-                .Insert(propertyIndex, backingField.WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed));
+                .Insert(propertyIndex, fieldWithTrivia);
             var newTypeDecl = typeDecl.WithMembers(newMembers);
 
             // Now replace the original property (which shifted by 1) with the new full property
             var shiftedProperty = newTypeDecl.Members[propertyIndex + 1] as PropertyDeclarationSyntax;
             if (shiftedProperty != null)
             {
-                newTypeDecl = (TypeDeclarationSyntax)newTypeDecl.ReplaceNode(shiftedProperty, newProperty);
+                newTypeDecl = (TypeDeclarationSyntax)newTypeDecl.ReplaceNode(shiftedProperty, propertyWithTrivia);
             }
 
+            after = fieldWithTrivia.ToFullString() + propertyWithTrivia.ToFullString();
             return (root.ReplaceNode(typeDecl, newTypeDecl), before, after);
         }
 
         // Fallback: just replace the property
-        return (root.ReplaceNode(property, newProperty), before, after);
+        var (_, fallbackProperty) = WithFullPropertyTrivia(backingField, newProperty, property);
+        after = fallbackProperty.ToFullString();
+        return (root.ReplaceNode(property, fallbackProperty), before, after);
     }
 
     private static (SyntaxNode newRoot, string before, string after) ConvertToAutoProperty(
@@ -404,7 +409,9 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             throw new RefactoringException(ErrorCodes.CannotConvert, incompatibleMessage);
         }
 
-        return (root.ReplaceNode(property, newProperty), before, after);
+        var autoWithTrivia = WithAutoPropertyTrivia(newProperty, property);
+        after = autoWithTrivia.ToFullString();
+        return (root.ReplaceNode(property, autoWithTrivia), before, after);
     }
 
     /// <summary>
@@ -895,6 +902,226 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
     }
 
     /// <summary>
+    /// Puts leading <c>#if</c> / <c>#region</c> (and other) directives on
+    /// the new backing field and trailing directives after the rewritten
+    /// property so they stay on their own lines (CS1040 / CS1038). Same-line
+    /// comments on the auto-property semicolon are copied once onto the
+    /// field. Documentation comments and ordinary <c>//</c> comments that
+    /// sit after the last leading directive stay on the property;
+    /// comments interleaved among directives stay with those directives
+    /// on the field, with their indent and trailing newline kept intact
+    /// so they do not comment out the property. #2366
+    /// </summary>
+    internal static (FieldDeclarationSyntax Field, PropertyDeclarationSyntax Property)
+        WithFullPropertyTrivia(
+            FieldDeclarationSyntax backingField,
+            PropertyDeclarationSyntax newProperty,
+            PropertyDeclarationSyntax original)
+    {
+        // Auto-property trailing trivia is the semicolon's trailing trivia;
+        // do not concatenate both or the comment is applied twice.
+        var trailing = original.SemicolonToken.IsKind(SyntaxKind.SemicolonToken)
+            ? original.SemicolonToken.TrailingTrivia
+            : original.GetTrailingTrivia();
+        var (sameLine, afterLine) = SplitTrailingTrivia(trailing);
+        var (directiveLeading, memberLeading) = SplitLeadingTrivia(original.GetLeadingTrivia());
+
+        var field = backingField
+            .WithLeadingTrivia(EnsureEndsWithEndOfLine(directiveLeading))
+            .WithSemicolonToken(
+                backingField.SemicolonToken.WithTrailingTrivia(
+                    EnsureEndsWithEndOfLine(sameLine)));
+
+        var propertyLeading = memberLeading.Count > 0
+            ? EnsureSingleLineCommentTerminated(memberLeading)
+            : MemberIndentTrivia(original.GetLeadingTrivia());
+
+        var property = newProperty
+            .WithLeadingTrivia(propertyLeading)
+            .WithTrailingTrivia(EnsureStartsWithEndOfLine(afterLine));
+
+        return (field, property);
+    }
+
+    /// <summary>
+    /// Restores leading / trailing trivia on a ToAutoProperty rewrite so
+    /// a following <c>#endregion</c> / <c>#endif</c> stays on its own line.
+    /// </summary>
+    internal static PropertyDeclarationSyntax WithAutoPropertyTrivia(
+        PropertyDeclarationSyntax newProperty,
+        PropertyDeclarationSyntax original)
+    {
+        var (sameLine, afterLine) = SplitTrailingTrivia(original.GetTrailingTrivia());
+        var trailing = sameLine.AddRange(
+            afterLine.Count == 0 && sameLine.Count == 0
+                ? SyntaxFactory.TriviaList(SyntaxFactory.CarriageReturnLineFeed)
+                : afterLine.Count == 0
+                    ? SyntaxFactory.TriviaList(SyntaxFactory.CarriageReturnLineFeed)
+                    : afterLine);
+
+        if (sameLine.Count > 0 && afterLine.Count == 0)
+            trailing = EnsureEndsWithEndOfLine(sameLine);
+
+        return newProperty
+            .WithLeadingTrivia(original.GetLeadingTrivia())
+            .WithTrailingTrivia(EnsureStartsWithEndOfLine(
+                sameLine.Count > 0 && afterLine.Count > 0
+                    ? sameLine.AddRange(EnsureStartsWithEndOfLine(afterLine))
+                    : trailing));
+    }
+
+    /// <summary>
+    /// Trivia through the last leading directive — including comments
+    /// that sit between directives, with their indentation and trailing
+    /// end-of-line — goes on the field. Trivia after that last directive
+    /// (docs, comments, indent) stays on the property. Splitting a
+    /// comment away from its following newline would glue the comment
+    /// onto the property line.
+    /// </summary>
+    private static (SyntaxTriviaList Directives, SyntaxTriviaList Members)
+        SplitLeadingTrivia(SyntaxTriviaList trivia)
+    {
+        var lastDirective = -1;
+        for (var i = 0; i < trivia.Count; i++)
+        {
+            if (IsPreprocessorDirective(trivia[i]))
+                lastDirective = i;
+        }
+
+        if (lastDirective < 0)
+            return (SyntaxFactory.TriviaList(), trivia);
+
+        var directives = new List<SyntaxTrivia>(lastDirective + 1);
+        for (var i = 0; i <= lastDirective; i++)
+            directives.Add(trivia[i]);
+
+        var members = new List<SyntaxTrivia>();
+        for (var i = lastDirective + 1; i < trivia.Count; i++)
+            members.Add(trivia[i]);
+
+        return (SyntaxFactory.TriviaList(directives), SyntaxFactory.TriviaList(members));
+    }
+
+    /// <summary>
+    /// If a <c>//</c> (or <c>///</c>) comment is the last significant
+    /// leading trivia and has no trailing end-of-line, append one so the
+    /// following property is not commented out.
+    /// </summary>
+    private static SyntaxTriviaList EnsureSingleLineCommentTerminated(SyntaxTriviaList trivia)
+    {
+        var lastComment = -1;
+        for (var i = trivia.Count - 1; i >= 0; i--)
+        {
+            if (trivia[i].IsKind(SyntaxKind.WhitespaceTrivia) ||
+                trivia[i].IsKind(SyntaxKind.EndOfLineTrivia))
+            {
+                continue;
+            }
+
+            if (trivia[i].IsKind(SyntaxKind.SingleLineCommentTrivia) ||
+                trivia[i].IsKind(SyntaxKind.SingleLineDocumentationCommentTrivia))
+            {
+                lastComment = i;
+            }
+
+            break;
+        }
+
+        if (lastComment < 0)
+            return trivia;
+
+        // An end-of-line after the comment already terminates the line,
+        // even if indent trivia follows. Only append a newline when the
+        // comment would otherwise glue onto the property.
+        for (var i = lastComment + 1; i < trivia.Count; i++)
+        {
+            if (trivia[i].IsKind(SyntaxKind.EndOfLineTrivia))
+                return trivia;
+        }
+
+        return EnsureEndsWithEndOfLine(trivia);
+    }
+
+    private static (SyntaxTriviaList SameLine, SyntaxTriviaList AfterLine)
+        SplitTrailingTrivia(SyntaxTriviaList trivia)
+    {
+        var same = new List<SyntaxTrivia>();
+        var after = new List<SyntaxTrivia>();
+        var seenEndOfLine = false;
+        foreach (var item in trivia)
+        {
+            if (!seenEndOfLine)
+            {
+                if (item.IsKind(SyntaxKind.EndOfLineTrivia))
+                {
+                    seenEndOfLine = true;
+                    after.Add(item);
+                }
+                else if (IsPreprocessorDirective(item))
+                {
+                    // A directive in trailing trivia must start a new line.
+                    seenEndOfLine = true;
+                    after.Add(SyntaxFactory.CarriageReturnLineFeed);
+                    after.Add(item);
+                }
+                else
+                {
+                    same.Add(item);
+                }
+            }
+            else
+            {
+                after.Add(item);
+            }
+        }
+
+        return (SyntaxFactory.TriviaList(same), SyntaxFactory.TriviaList(after));
+    }
+
+    private static bool IsPreprocessorDirective(SyntaxTrivia trivia) =>
+        trivia.IsDirective ||
+        trivia.IsKind(SyntaxKind.RegionDirectiveTrivia) ||
+        trivia.IsKind(SyntaxKind.EndRegionDirectiveTrivia) ||
+        trivia.IsKind(SyntaxKind.IfDirectiveTrivia) ||
+        trivia.IsKind(SyntaxKind.ElseDirectiveTrivia) ||
+        trivia.IsKind(SyntaxKind.ElifDirectiveTrivia) ||
+        trivia.IsKind(SyntaxKind.EndIfDirectiveTrivia);
+
+    private static SyntaxTriviaList EnsureEndsWithEndOfLine(SyntaxTriviaList trivia)
+    {
+        if (trivia.Count == 0)
+            return SyntaxFactory.TriviaList(SyntaxFactory.CarriageReturnLineFeed);
+        if (trivia.ToFullString().EndsWith("\n", StringComparison.Ordinal))
+            return trivia;
+        return trivia.Add(SyntaxFactory.CarriageReturnLineFeed);
+    }
+
+    private static SyntaxTriviaList EnsureStartsWithEndOfLine(SyntaxTriviaList trivia)
+    {
+        if (trivia.Count == 0)
+            return SyntaxFactory.TriviaList(SyntaxFactory.CarriageReturnLineFeed);
+        var text = trivia.ToFullString();
+        if (text.StartsWith("\n", StringComparison.Ordinal) ||
+            text.StartsWith("\r\n", StringComparison.Ordinal))
+            return trivia;
+        return SyntaxFactory.TriviaList(SyntaxFactory.CarriageReturnLineFeed).AddRange(trivia);
+    }
+
+    private static SyntaxTriviaList MemberIndentTrivia(SyntaxTriviaList originalLeading)
+    {
+        var indent = "    ";
+        var text = originalLeading.ToFullString().Replace("\r\n", "\n", StringComparison.Ordinal);
+        var newline = text.LastIndexOf('\n');
+        var suffix = newline >= 0 ? text[(newline + 1)..] : text;
+        if (suffix.Length > 0 && suffix.All(ch => ch is ' ' or '\t'))
+            indent = suffix;
+
+        return SyntaxFactory.TriviaList(
+            SyntaxFactory.CarriageReturnLineFeed,
+            SyntaxFactory.Whitespace(indent));
+    }
+
+    /// <summary>
     /// Visits nested types first, then converts each eligible property in
     /// the current type once. ToFullProperty inserts the backing field
     /// immediately before the converted property so insertion indices stay
@@ -948,8 +1175,10 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
                     if (_direction == ConversionDirection.ToFullProperty &&
                         TryBuildFullProperty(property, out var backingField, out var newProperty, out _, out _))
                     {
-                        newMembers.Add(backingField.WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed));
-                        newMembers.Add(newProperty);
+                        var (fieldWithTrivia, propertyWithTrivia) = WithFullPropertyTrivia(
+                            backingField, newProperty, property);
+                        newMembers.Add(fieldWithTrivia);
+                        newMembers.Add(propertyWithTrivia);
                         ConvertedCount++;
                         changed = true;
                         continue;
@@ -959,7 +1188,7 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
                         !property.HasAnnotation(InitializedBackingFieldAnnotation) &&
                         TryBuildAutoProperty(property, out var autoProperty, out _, out _))
                     {
-                        newMembers.Add(autoProperty);
+                        newMembers.Add(WithAutoPropertyTrivia(autoProperty, property));
                         ConvertedCount++;
                         changed = true;
                         continue;
