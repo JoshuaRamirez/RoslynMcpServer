@@ -356,11 +356,14 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
                 newTypeDecl = (TypeDeclarationSyntax)newTypeDecl.ReplaceNode(shiftedProperty, propertyWithTrivia);
             }
 
+            after = fieldWithTrivia.ToFullString() + propertyWithTrivia.ToFullString();
             return (root.ReplaceNode(typeDecl, newTypeDecl), before, after);
         }
 
         // Fallback: just replace the property
-        return (root.ReplaceNode(property, newProperty), before, after);
+        var (_, fallbackProperty) = WithFullPropertyTrivia(backingField, newProperty, property);
+        after = fallbackProperty.ToFullString();
+        return (root.ReplaceNode(property, fallbackProperty), before, after);
     }
 
     private static (SyntaxNode newRoot, string before, string after) ConvertToAutoProperty(
@@ -387,6 +390,7 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
         }
 
         var autoWithTrivia = WithAutoPropertyTrivia(newProperty, property);
+        after = autoWithTrivia.ToFullString();
         return (root.ReplaceNode(property, autoWithTrivia), before, after);
     }
 
@@ -791,17 +795,12 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
     }
 
     /// <summary>
-    /// Visits nested types first, then converts each eligible property in
-    /// the current type once. ToFullProperty inserts the backing field
-    /// immediately before the converted property so insertion indices stay
-    /// correct without a last-to-first pass.
-    /// </summary>
-    /// <summary>
-    /// Puts the original property's leading directives on the new backing
-    /// field and its trailing directives / end-of-line comments back on
-    /// the rewritten members so <c>#if</c> / <c>#region</c> are not glued
-    /// onto a code line (CS1040 / CS1038) and <c>//</c> comments survive
-    /// <c>NormalizeWhitespace</c> (#2366).
+    /// Puts leading <c>#if</c> / <c>#region</c> (and other) directives on
+    /// the new backing field and trailing directives after the rewritten
+    /// property so they stay on their own lines (CS1040 / CS1038). Same-line
+    /// comments on the auto-property semicolon are copied once onto the
+    /// field. Documentation comments and ordinary <c>//</c> comments stay
+    /// on the property. #2366
     /// </summary>
     internal static (FieldDeclarationSyntax Field, PropertyDeclarationSyntax Property)
         WithFullPropertyTrivia(
@@ -809,17 +808,26 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             PropertyDeclarationSyntax newProperty,
             PropertyDeclarationSyntax original)
     {
-        var (sameLine, afterLine) = SplitTrailingTrivia(
-            original.SemicolonToken.TrailingTrivia.AddRange(original.GetTrailingTrivia()));
+        // Auto-property trailing trivia is the semicolon's trailing trivia;
+        // do not concatenate both or the comment is applied twice.
+        var trailing = original.SemicolonToken.IsKind(SyntaxKind.SemicolonToken)
+            ? original.SemicolonToken.TrailingTrivia
+            : original.GetTrailingTrivia();
+        var (sameLine, afterLine) = SplitTrailingTrivia(trailing);
+        var (directiveLeading, memberLeading) = SplitLeadingTrivia(original.GetLeadingTrivia());
 
         var field = backingField
-            .WithLeadingTrivia(EnsureEndsWithEndOfLine(original.GetLeadingTrivia()))
+            .WithLeadingTrivia(EnsureEndsWithEndOfLine(directiveLeading))
             .WithSemicolonToken(
                 backingField.SemicolonToken.WithTrailingTrivia(
                     EnsureEndsWithEndOfLine(sameLine)));
 
+        var propertyLeading = memberLeading.Count > 0
+            ? memberLeading
+            : MemberIndentTrivia(original.GetLeadingTrivia());
+
         var property = newProperty
-            .WithLeadingTrivia(MemberIndentTrivia(original.GetLeadingTrivia()))
+            .WithLeadingTrivia(propertyLeading)
             .WithTrailingTrivia(EnsureStartsWithEndOfLine(afterLine));
 
         return (field, property);
@@ -850,6 +858,42 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
                 sameLine.Count > 0 && afterLine.Count > 0
                     ? sameLine.AddRange(EnsureStartsWithEndOfLine(afterLine))
                     : trailing));
+    }
+
+    private static (SyntaxTriviaList Directives, SyntaxTriviaList Members)
+        SplitLeadingTrivia(SyntaxTriviaList trivia)
+    {
+        var directives = new List<SyntaxTrivia>();
+        var members = new List<SyntaxTrivia>();
+        var pendingWhitespace = new List<SyntaxTrivia>();
+        foreach (var item in trivia)
+        {
+            if (item.IsKind(SyntaxKind.WhitespaceTrivia) || item.IsKind(SyntaxKind.EndOfLineTrivia))
+            {
+                pendingWhitespace.Add(item);
+                continue;
+            }
+
+            if (IsPreprocessorDirective(item))
+            {
+                directives.AddRange(pendingWhitespace);
+                directives.Add(item);
+                pendingWhitespace.Clear();
+            }
+            else
+            {
+                // Documentation comments, // comments, and any other
+                // non-directive trivia stay on the property.
+                members.AddRange(pendingWhitespace);
+                members.Add(item);
+                pendingWhitespace.Clear();
+            }
+        }
+
+        // Trailing indent belongs on the property (or the field, if there
+        // is no property-side trivia and we later use MemberIndentTrivia).
+        members.AddRange(pendingWhitespace);
+        return (SyntaxFactory.TriviaList(directives), SyntaxFactory.TriviaList(members));
     }
 
     private static (SyntaxTriviaList SameLine, SyntaxTriviaList AfterLine)
@@ -931,6 +975,12 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             SyntaxFactory.Whitespace(indent));
     }
 
+    /// <summary>
+    /// Visits nested types first, then converts each eligible property in
+    /// the current type once. ToFullProperty inserts the backing field
+    /// immediately before the converted property so insertion indices stay
+    /// correct without a last-to-first pass.
+    /// </summary>
     private sealed class ConvertPropertyRewriter : CSharpSyntaxRewriter
     {
         private readonly ConversionDirection _direction;

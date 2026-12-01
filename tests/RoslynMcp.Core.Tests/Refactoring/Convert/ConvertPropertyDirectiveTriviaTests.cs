@@ -48,6 +48,17 @@ public class ConvertPropertyDirectiveTriviaTests
         }
         """;
 
+    private const string RegionAutoWithDocsSource = """
+        public class Settings
+        {
+            #region Options
+            /// <summary>How many attempts.</summary>
+            // retries setting
+            public int Retries { get; set; } = 3; // how many attempts
+            #endregion
+        }
+        """;
+
     [SkippableFact]
     public async Task ToFullProperty_InsideRegion_KeepsDirectivesOnOwnLinesAndComment()
     {
@@ -145,6 +156,136 @@ public class ConvertPropertyDirectiveTriviaTests
         Assert.Contains("private int _retries = 3;", after, StringComparison.Ordinal);
         Assert.Contains("return _retries;", after, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task ToFullProperty_TrailingComment_IsNotDuplicated()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(RegionAutoSource);
+        var result = await new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+        {
+            SourceFile = workspace.SourcePath,
+            PropertyName = "Retries",
+            Direction = "ToFullProperty"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(
+            "private int _retries = 3; // how many attempts",
+            FieldLine(after));
+        Assert.Equal(1, CountOccurrences(after, "// how many attempts"));
+        Assert.DoesNotContain("// how many attempts", TextAfterFieldComment(after), StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task ToFullProperty_DocAndLineComments_StayOnTheProperty()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(RegionAutoWithDocsSource);
+        var result = await new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+        {
+            SourceFile = workspace.SourcePath,
+            PropertyName = "Retries",
+            Direction = "ToFullProperty"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertDirectivesAreOnTheirOwnLines(after);
+        Assert.Equal(
+            "private int _retries = 3; // how many attempts",
+            FieldLine(after));
+        Assert.Equal(1, CountOccurrences(after, "// how many attempts"));
+
+        var lines = after.Split('\n').Select(l => l.Trim()).ToList();
+        var region = lines.IndexOf("#region Options");
+        var field = lines.IndexOf("private int _retries = 3; // how many attempts");
+        var doc = lines.IndexOf("/// <summary>How many attempts.</summary>");
+        var comment = lines.IndexOf("// retries setting");
+        var property = lines.IndexOf("public int Retries");
+        var endregion = lines.IndexOf("#endregion");
+        Assert.True(region >= 0 && field == region + 1, after);
+        Assert.True(doc == field + 1, after);
+        Assert.True(comment == doc + 1, after);
+        Assert.True(property == comment + 1, after);
+        Assert.True(endregion > property, after);
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task ToFullProperty_Preview_MatchesApplyTriviaAndWritesNothing()
+    {
+        await using var previewWorkspace = await TempWorkspace.CreateAsync(RegionAutoWithDocsSource);
+        var before = await File.ReadAllTextAsync(previewWorkspace.SourcePath);
+        var preview = await new ConvertPropertyOperation(previewWorkspace.Context).ExecuteAsync(new ConvertPropertyParams
+        {
+            SourceFile = previewWorkspace.SourcePath,
+            PropertyName = "Retries",
+            Direction = "ToFullProperty",
+            Preview = true
+        });
+
+        Assert.True(preview.Success, preview.Error?.Message);
+        Assert.True(preview.Preview);
+        Assert.Equal(before, await File.ReadAllTextAsync(previewWorkspace.SourcePath));
+        Assert.NotNull(preview.PendingChanges);
+        Assert.NotEmpty(preview.PendingChanges);
+        var snippet = Normalize(preview.PendingChanges[0].AfterSnippet ?? "");
+
+        await using var applyWorkspace = await TempWorkspace.CreateAsync(RegionAutoWithDocsSource);
+        var apply = await new ConvertPropertyOperation(applyWorkspace.Context).ExecuteAsync(new ConvertPropertyParams
+        {
+            SourceFile = applyWorkspace.SourcePath,
+            PropertyName = "Retries",
+            Direction = "ToFullProperty"
+        });
+
+        Assert.True(apply.Success, apply.Error?.Message);
+        var applied = Normalize(await File.ReadAllTextAsync(applyWorkspace.SourcePath));
+        Assert.Contains(snippet.Trim(), applied, StringComparison.Ordinal);
+        Assert.Equal(
+            "private int _retries = 3; // how many attempts",
+            FieldLine(snippet));
+        Assert.Equal(1, CountOccurrences(snippet, "// how many attempts"));
+        Assert.True(
+            snippet.IndexOf("#region Options", StringComparison.Ordinal) <
+            snippet.IndexOf("private int _retries", StringComparison.Ordinal),
+            snippet);
+        Assert.True(
+            snippet.IndexOf("private int _retries", StringComparison.Ordinal) <
+            snippet.IndexOf("/// <summary>How many attempts.</summary>", StringComparison.Ordinal),
+            snippet);
+        Assert.True(
+            snippet.IndexOf("/// <summary>How many attempts.</summary>", StringComparison.Ordinal) <
+            snippet.IndexOf("public int Retries", StringComparison.Ordinal),
+            snippet);
+    }
+
+    private static string FieldLine(string text) =>
+        text.Split('\n')
+            .Select(l => l.Trim())
+            .First(l => l.StartsWith("private int _retries", StringComparison.Ordinal));
+
+    private static string TextAfterFieldComment(string text)
+    {
+        const string needle = "private int _retries = 3; // how many attempts";
+        var i = text.IndexOf(needle, StringComparison.Ordinal);
+        return i < 0 ? text : text[(i + needle.Length)..];
+    }
+
+    private static int CountOccurrences(string text, string needle)
+    {
+        var count = 0;
+        var start = 0;
+        while (true)
+        {
+            var i = text.IndexOf(needle, start, StringComparison.Ordinal);
+            if (i < 0)
+                return count;
+            count++;
+            start = i + needle.Length;
+        }
     }
 
     private static void AssertDirectivesAreOnTheirOwnLines(string text)
