@@ -781,7 +781,38 @@ public static class SyntaxGenerationHelper
         if (HasUnscopedRef(parameter))
             syntax = syntax.WithAttributeLists(UnscopedRefAttributeLists(parameter));
 
-        return NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
+        syntax = NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
+
+        // Copy explicit defaults so interface-typed callers can still omit
+        // the argument (CS7036). #1195
+        if (TryGetParameterDefault(parameter, out var defaultClause))
+            syntax = syntax.WithDefault(defaultClause);
+
+        return syntax;
+    }
+
+    /// <summary>
+    /// The original <c>= ...</c> clause from the parameter's declaring
+    /// syntax when it has an explicit default. #1195
+    /// </summary>
+    private static bool TryGetParameterDefault(
+        IParameterSymbol parameter,
+        out EqualsValueClauseSyntax defaultClause)
+    {
+        defaultClause = null!;
+        if (!parameter.HasExplicitDefaultValue)
+            return false;
+
+        foreach (var syntaxRef in parameter.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax() is ParameterSyntax { Default: { } clause })
+            {
+                defaultClause = clause.WithoutTrivia();
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
