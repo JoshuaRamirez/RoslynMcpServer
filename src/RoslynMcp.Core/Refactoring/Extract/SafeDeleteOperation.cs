@@ -642,6 +642,9 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
         ForEachStatementSyntax forEach => forEach.Identifier,
         SingleVariableDesignationSyntax designation => designation.Identifier,
         LabeledStatementSyntax labeled => labeled.Identifier,
+        OperatorDeclarationSyntax @operator => @operator.OperatorToken,
+        ConversionOperatorDeclarationSyntax conversion => conversion.Type.GetLastToken(),
+        IndexerDeclarationSyntax indexer => indexer.ThisKeyword,
         _ => null
     };
 
