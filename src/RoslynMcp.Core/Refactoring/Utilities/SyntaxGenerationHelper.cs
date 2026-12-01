@@ -435,9 +435,16 @@ public static class SyntaxGenerationHelper
     private static MethodDeclarationSyntax CreateInterfaceMethod(IMethodSymbol method)
     {
         var parameters = method.Parameters.Select(p =>
-            SyntaxFactory.Parameter(SyntaxFactory.Identifier(p.Name))
+        {
+            var syntax = SyntaxFactory.Parameter(SyntaxFactory.Identifier(p.Name))
                 .WithType(SyntaxFactory.ParseTypeName(p.Type.ToDisplayString())
-                    .WithTrailingTrivia(SyntaxFactory.Space)));
+                    .WithTrailingTrivia(SyntaxFactory.Space));
+            // Copy parameter-level [UnscopedRef] onto the interface
+            // parameter (member-level copy is #3192). #3576
+            if (HasUnscopedRef(p))
+                syntax = syntax.WithAttributeLists(UnscopedRefAttributeLists(p));
+            return syntax;
+        });
 
         var returnType = SyntaxFactory.ParseTypeName(method.ReturnType.ToDisplayString());
 
