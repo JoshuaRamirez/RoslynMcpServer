@@ -199,6 +199,16 @@ public sealed class ChangeSignatureOperation : RefactoringOperationBase<ChangeSi
                 $"Method '{methodName}' is an interface member declaration and cannot be changed with single-site change_signature.");
         }
 
+        // Same IsOverride gate as allFiles IsEligible: rewriting only the
+        // override leaves the virtual/abstract base with the old arity
+        // (CS0115). #2967
+        if (methodSymbol.IsOverride)
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSymbolKind,
+                $"Method '{methodName}' is an override and cannot be changed with single-site change_signature.");
+        }
+
         // Build new parameter list
         var newParameters = BuildNewParameterList(methodSymbol.Parameters.ToList(), @params.Parameters);
 
