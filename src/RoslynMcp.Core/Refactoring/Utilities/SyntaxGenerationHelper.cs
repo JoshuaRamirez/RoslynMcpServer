@@ -869,10 +869,10 @@ public static class SyntaxGenerationHelper
     /// cast of those is copied from the declaring syntax. Any other
     /// expression (an unqualified const such as <c>int n = K</c>) is
     /// rebuilt from <see cref="IParameterSymbol.ExplicitDefaultValue"/>
-    /// so the interface does not depend on identifiers that are out of
-    /// scope (CS0103). #1195
+    /// so the generated signature does not depend on identifiers that
+    /// are out of scope (CS0103) or inaccessible (CS0122). #1195
     /// </summary>
-    private static bool TryGetParameterDefault(
+    internal static bool TryGetParameterDefault(
         IParameterSymbol parameter,
         out EqualsValueClauseSyntax defaultClause)
     {
@@ -1058,11 +1058,10 @@ public static class SyntaxGenerationHelper
     /// on an override or implementation is CS8987 (#2404).
     /// <c>ScopedValue</c> covers <c>scoped</c> ref-struct values and the
     /// implicit scope of <c>params</c> spans. Callers that also emit
-    /// <c>params</c> (the shared <see cref="CreateParameter"/>) must not
-    /// also emit <c>scoped</c>: <c>scoped params</c> is CS1001, and
-    /// <c>params</c> alone is implicitly scoped. Callers that still drop
-    /// <c>params</c> (for example <c>implement_abstract</c>) still use
-    /// this result to spell out <c>scoped</c>. <c>ScopedRef</c> covers
+    /// <c>params</c> (the shared <see cref="CreateParameter"/> and
+    /// <c>implement_abstract</c>) must not also emit <c>scoped</c>:
+    /// <c>scoped params</c> is CS1001, and <c>params</c> alone is
+    /// implicitly scoped. <c>ScopedRef</c> covers
     /// <c>scoped ref</c> / <c>scoped in</c> / <c>scoped ref readonly</c>;
     /// <c>out</c> is always implicitly scoped, so no keyword is emitted.
     /// </summary>
@@ -1074,7 +1073,7 @@ public static class SyntaxGenerationHelper
             _ => false
         };
 
-    private static SyntaxTokenList RefKindParameterModifiers(RefKind refKind) =>
+    internal static SyntaxTokenList RefKindParameterModifiers(RefKind refKind) =>
         refKind switch
         {
             RefKind.Ref => SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.RefKeyword)),
