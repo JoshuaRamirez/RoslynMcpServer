@@ -14,7 +14,8 @@ public sealed class RemoveParameterParams
     public string? SourceFile { get; init; }
 
     /// <summary>
-    /// When true, process every eligible method in every C# document
+    /// When true, process every eligible method, ordinary constructor,
+    /// and local function (not primary constructors) in every C# document
     /// (or the optional single <see cref="SourceFile"/>) that has a
     /// parameter named <see cref="ParameterName"/>, removing it under
     /// today's single-site validation.
