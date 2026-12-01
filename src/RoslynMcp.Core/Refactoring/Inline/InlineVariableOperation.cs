@@ -660,16 +660,6 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
         member.NameEquals == null;
 
     /// <summary>
-    /// True when the local is written after initialization, either directly or through
-    /// a receiver chain (see <see cref="ClassifyWrite"/>). A direct write (assignment,
-    /// deconstruction element, <c>++</c>/<c>--</c>) always refuses. A write through the local
-    /// as a receiver (<c>local.X = v</c>, <c>((T)local)[i] = v</c>, <c>local.M().X++</c>)
-    /// refuses unless the initializer is the same object at every use site
-    /// (<see cref="InitializerIsSharedReference"/>): writing a field of a struct copy must stay
-    /// refused (#2462), and so must a write that would land on a re-created object (#3090 review).
-    /// A local read inside an index or argument (<c>values[index] = 10</c>) is not a write (#3090).
-    /// </summary>
-    /// <summary>
     /// Innermost callable, accessor, lambda, or compilation unit that can
     /// contain uses of <paramref name="declarator"/>. Locals in property /
     /// indexer / event accessors, top-level statements, and field-initializer
@@ -694,6 +684,16 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
         return declarator.SyntaxTree.GetRoot();
     }
 
+    /// <summary>
+    /// True when the local is written after initialization, either directly or through
+    /// a receiver chain (see <see cref="ClassifyWrite"/>). A direct write (assignment,
+    /// deconstruction element, <c>++</c>/<c>--</c>) always refuses. A write through the local
+    /// as a receiver (<c>local.X = v</c>, <c>((T)local)[i] = v</c>, <c>local.M().X++</c>)
+    /// refuses unless the initializer is the same object at every use site
+    /// (<see cref="InitializerIsSharedReference"/>): writing a field of a struct copy must stay
+    /// refused (#2462), and so must a write that would land on a re-created object (#3090 review).
+    /// A local read inside an index or argument (<c>values[index] = 10</c>) is not a write (#3090).
+    /// </summary>
     private static bool IsReassigned(
         SyntaxNode usageScope,
         string variableName,
