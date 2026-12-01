@@ -140,7 +140,7 @@ This document summarizes all work completed to prepare the RoslynMcp solution fo
      - Build and test solution
      - Pack RoslynMcp.Contracts
      - Pack RoslynMcp.Core
-     - Push to NuGet.org (requires NUGET_API_KEY secret)
+     - Push to NuGet.org via NuGet Trusted Publishing (OIDC); `NuGet/login@v1` issues a short-lived `NUGET_API_KEY`
      - Upload packages as artifacts
    - Includes version input for manual runs
 
@@ -234,7 +234,7 @@ Build succeeded.
    ```
 
 3. Configure GitHub repository settings
-4. Add NUGET_API_KEY secret
+4. Configure NuGet Trusted Publishing (OIDC); do not add a stored `NUGET_API_KEY` repo secret
 5. Create v0.1.0 release
 
 ---
