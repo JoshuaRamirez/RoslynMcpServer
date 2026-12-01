@@ -205,7 +205,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
             membersToExtract);
 
         // Get namespace
-        var namespaceName = typeSymbol.ContainingNamespace?.ToDisplayString();
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
 
         // Explicit targetFile always wins. separateFile=true with no targetFile
         // writes {InterfaceName}.cs next to the source.
@@ -651,10 +651,27 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
     /// </summary>
     internal static string BuildInterfaceKey(INamedTypeSymbol typeSymbol, string interfaceName)
     {
-        if (typeSymbol.ContainingNamespace == null || typeSymbol.ContainingNamespace.IsGlobalNamespace)
-            return interfaceName;
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
+        return string.IsNullOrEmpty(namespaceName)
+            ? interfaceName
+            : namespaceName + "." + interfaceName;
+    }
 
-        return typeSymbol.ContainingNamespace.ToDisplayString() + "." + interfaceName;
+    /// <summary>
+    /// The source type's namespace, or <see langword="null"/> when it is
+    /// the global namespace. <c>ToDisplayString()</c> on the global
+    /// namespace is <c>"&lt;global namespace&gt;"</c>, which is not a
+    /// legal namespace identifier (CS1001). #1403
+    /// </summary>
+    internal static string? GetContainingNamespaceName(INamedTypeSymbol typeSymbol)
+    {
+        if (typeSymbol.ContainingNamespace is null
+            || typeSymbol.ContainingNamespace.IsGlobalNamespace)
+        {
+            return null;
+        }
+
+        return typeSymbol.ContainingNamespace.ToDisplayString();
     }
 
     private static async Task<bool> InterfaceExistsInSolutionAsync(
@@ -724,7 +741,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
             @params.InterfaceName!,
             allExtractable);
 
-        var namespaceName = typeSymbol.ContainingNamespace?.ToDisplayString();
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
 
         SyntaxAnnotation? targetTypeAnnotation = null;
         var willRewriteSource = targetFile == @params.SourceFile || @params.AddInterfaceToType;
