@@ -29,4 +29,27 @@ internal static class NamedTypeHelpers
     /// </summary>
     internal static bool IsObjectOrValueType(INamedTypeSymbol type) =>
         type.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType;
+
+    /// <summary>
+    /// True when <paramref name="typeSymbol"/> has
+    /// <c>System.Runtime.CompilerServices.InlineArrayAttribute</c>.
+    /// Inline array structs must declare exactly one instance field (CS9169).
+    /// </summary>
+    internal static bool IsInlineArray(INamedTypeSymbol typeSymbol)
+    {
+        foreach (var attribute in typeSymbol.GetAttributes())
+        {
+            var attributeType = attribute.AttributeClass;
+            if (attributeType is null)
+                continue;
+
+            if (attributeType.Name == "InlineArrayAttribute" &&
+                attributeType.ContainingNamespace.ToDisplayString() == "System.Runtime.CompilerServices")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

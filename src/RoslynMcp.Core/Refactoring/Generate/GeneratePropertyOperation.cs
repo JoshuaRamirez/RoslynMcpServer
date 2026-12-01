@@ -185,6 +185,7 @@ public sealed class GeneratePropertyOperation : RefactoringOperationBase<Generat
         var existingProperty = ResolvePropertyToReplace(typeSymbol, propertyName, @params.ReplaceExisting);
         ValidateAutoPropertyAccessors(typeSymbol, @params.InitOnly, hasBackingField: backingField != null);
         ValidateInitOnlyLanguageVersion(typeDecl.SyntaxTree, @params.InitOnly);
+        ValidateInlineArrayInstanceAutoProperty(typeSymbol, backingField);
 
         var visibility = string.IsNullOrWhiteSpace(@params.Visibility) ? "public" : @params.Visibility.Trim();
         var property = backingField != null
@@ -441,6 +442,7 @@ public sealed class GeneratePropertyOperation : RefactoringOperationBase<Generat
             existingProperty = ResolvePropertyToReplace(typeSymbol, propertyName, @params.ReplaceExisting);
             ValidateAutoPropertyAccessors(typeSymbol, @params.InitOnly, hasBackingField: backingField != null);
             ValidateInitOnlyLanguageVersion(typeDeclaration.SyntaxTree, @params.InitOnly);
+            ValidateInlineArrayInstanceAutoProperty(typeSymbol, backingField);
         }
         catch (RefactoringException)
         {
@@ -538,6 +540,25 @@ public sealed class GeneratePropertyOperation : RefactoringOperationBase<Generat
                 ErrorCodes.InvalidSymbolKind,
                 $"Type '{typeSymbol.Name}' is not a supported target for generate_property.");
         }
+    }
+
+    /// <summary>
+    /// An instance auto-property synthesizes a second instance field, which is
+    /// illegal on an <c>[InlineArray]</c> struct (CS9169). Wrapping the
+    /// existing element field, or a static property, remains allowed. #3204
+    /// </summary>
+    internal static void ValidateInlineArrayInstanceAutoProperty(INamedTypeSymbol typeSymbol, IFieldSymbol? backingField)
+    {
+        if (backingField != null)
+            return;
+        if (ShouldBeStatic(typeSymbol, backingField))
+            return;
+        if (!NamedTypeHelpers.IsInlineArray(typeSymbol))
+            return;
+
+        throw new RefactoringException(
+            ErrorCodes.InvalidTargetType,
+            $"Cannot add an instance auto-property to [InlineArray] struct '{typeSymbol.Name}'.");
     }
 
     internal static void ValidateFieldCanBeWrapped(IFieldSymbol field, bool initOnly)
