@@ -202,7 +202,11 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         // Generate interface declaration
         var interfaceDecl = SyntaxGenerationHelper.CreateInterfaceDeclaration(
             @params.InterfaceName!,
-            membersToExtract);
+            membersToExtract,
+            typeDeclaration);
+        var interfaceImplementationName = SyntaxGenerationHelper.CreateInterfaceImplementationName(
+            @params.InterfaceName!,
+            typeSymbol);
 
         // Get namespace
         var namespaceName = GetContainingNamespaceName(typeSymbol);
@@ -215,7 +219,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         // If preview mode, return without applying
         if (@params.Preview)
         {
-            return CreatePreviewResult(operationId, @params, membersToExtract, interfaceDecl, namespaceName, targetFile);
+            return CreatePreviewResult(operationId, @params, membersToExtract, interfaceDecl, namespaceName, targetFile, interfaceImplementationName);
         }
 
         // Fresh instance per execution. A static annotation is shared
@@ -278,7 +282,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                     updatedDoc,
                     targetTypeAnnotation!,
                     @params.TypeName!,
-                    @params.InterfaceName!,
+                    interfaceImplementationName,
                     cancellationToken);
             }
         }
@@ -739,7 +743,11 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
 
         var interfaceDecl = SyntaxGenerationHelper.CreateInterfaceDeclaration(
             @params.InterfaceName!,
-            allExtractable);
+            allExtractable,
+            typeDeclaration);
+        var interfaceImplementationName = SyntaxGenerationHelper.CreateInterfaceImplementationName(
+            @params.InterfaceName!,
+            typeSymbol);
 
         var namespaceName = GetContainingNamespaceName(typeSymbol);
 
@@ -795,7 +803,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                     updatedDoc,
                     targetTypeAnnotation!,
                     @params.TypeName!,
-                    @params.InterfaceName!,
+                    interfaceImplementationName,
                     cancellationToken);
             }
         }
@@ -991,7 +999,8 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         List<ISymbol> members,
         InterfaceDeclarationSyntax interfaceDecl,
         string? namespaceName,
-        string targetFile)
+        string targetFile,
+        string interfaceImplementationName)
     {
         var memberNames = string.Join(", ", members.Select(m => m.Name));
         var interfaceCode = interfaceDecl.NormalizeWhitespace().ToFullString();
@@ -1018,7 +1027,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                 ChangeType = ChangeKind.Modify,
                 Description = $"Add {@params.InterfaceName} to base list of {@params.TypeName}",
                 BeforeSnippet = $"class {@params.TypeName}",
-                AfterSnippet = $"class {@params.TypeName} : {@params.InterfaceName}"
+                AfterSnippet = $"class {@params.TypeName} : {interfaceImplementationName}"
             });
         }
 

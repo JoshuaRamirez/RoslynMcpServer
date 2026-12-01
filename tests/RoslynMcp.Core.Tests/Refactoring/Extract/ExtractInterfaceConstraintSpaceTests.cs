@@ -46,7 +46,7 @@ public class ExtractInterfaceConstraintSpaceTests
         Assert.True(result.Success, result.Error?.Message);
         var after = await File.ReadAllTextAsync(workspace.SourcePath);
         Assert.DoesNotContain("IBoxwhere", after, StringComparison.Ordinal);
-        Assert.Contains(": IBox where", after, StringComparison.Ordinal);
+        Assert.Contains(": IBox<T> where", after, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
@@ -59,7 +59,7 @@ public class ExtractInterfaceConstraintSpaceTests
         Assert.True(result.Success, result.Error?.Message);
         var after = await File.ReadAllTextAsync(workspace.SourcePath);
         Assert.DoesNotContain("IPoolwhere", after, StringComparison.Ordinal);
-        Assert.Contains("IPool where", after, StringComparison.Ordinal);
+        Assert.Contains("IPool<T> where", after, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
@@ -72,7 +72,7 @@ public class ExtractInterfaceConstraintSpaceTests
         Assert.True(result.Success, result.Error?.Message);
         var after = await File.ReadAllTextAsync(workspace.SourcePath);
         Assert.DoesNotContain("IPacketwhere", after, StringComparison.Ordinal);
-        Assert.Contains(": IPacket where", after, StringComparison.Ordinal);
+        Assert.Contains(": IPacket<T> where", after, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
