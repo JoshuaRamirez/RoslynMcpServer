@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-01
+
+### Fixed
+- fix(extract_interface): copy ref / ref readonly returns onto the generated interface (#1187) (#3587)
+- fix(remove_parameter): refuse when a #if sits in the parameter list (#3577) (#3592)
+- fix(extract_interface): copy parameter-level [UnscopedRef] onto the generated interface (#3576) (#3589)
+- fix(remove_parameter): resolve constructors and local functions (#3578) (#3593)
+- fix(extract_interface): copy out / ref / in parameter modifiers onto the generated interface (#1178) (#3588)
+- fix(introduce_parameter): refuse a file-local type on a non-file-local signature (#3574) (#3585)
+- fix(convert_property): match @-verbatim property names in FindProperty (#3575) (#3586)
+- fix(change_signature): refuse single-site Add on a virtual base that has overrides (#3573) (#3583)
+- fix(change_signature): refuse single-site Add on an interface implementation (#2968) (#3584)
+- fix(safe_delete): treat interface implementations as usages (#2965) (#3572)
+- fix(convert_foreach_linq): @-escape query contextual keywords in preferQuerySyntax (#3570)
+- fix(rename_symbol): allow a rename across sibling blocks that do not share a scope (#3478) (#3571)
+- fix(inline_method): refuse to delete a method that names itself (#3569)
+- fix(remove_parameter): refuse when a sibling has [CallerArgumentExpression] (#3567)
+- fix(convert_property): refuse ToAutoProperty on static or volatile backing fields (#3566)
+- fix(generate_property/introduce_field): refuse a second instance field on [InlineArray] structs (#3565)
+- fix(introduce_parameter): refuse promoting a local declared in a local function (#3564)
+- fix(extract_interface): copy [UnscopedRef] onto generated interface members (#3568)
+- fix(change_signature): refuse single-site changes to an override method (#3563)
+- fix(introduce_field): refuse file-local field types on a non-file-local type (#3561)
+- fix(inline_variable): inline locals in accessors, top-level, and field lambdas (#3562)
+- fix(introduce_field/extract_variable): refuse static class types as field or local types (#3560)
+
 ### Fixed
 - `introduce_field` and `extract_variable` refuse a static class type used as a field or local type, with 3116 InvalidTargetType (#2973). Selecting a type-name receiver such as `Console` in `Console.WriteLine("hi")` (or a user-defined `static class Util`) previously reported success and emitted `private System.Console _console = Console;` / `var console = Console;`, which failed to compile with CS0723. Apply and preview now refuse and write nothing. An instance expression such as `new StringBuilder()` still promotes or extracts cleanly.
 - `inline_variable` now inlines locals declared in a property, indexer or event accessor, in top-level statements, and in a field-initializer lambda (#2982). Usage search used only a `BaseMethodDeclarationSyntax` ancestor, so `int doubled = _w * 2;` in a getter (and the same shape in a setter, event accessor, indexer, `int doubled = w * 2;` at top level, or `int half = Seed / 2;` in `public static Func<int> Make = () => …`) was refused with 4003 RoslynError "Variable must be inside a method.", and `allFiles` skipped those locals silently. Uses are now searched in the enclosing accessor, lambda, method, or compilation unit, giving `return (_w * 2) + 1;` and the equivalent rewrites. Locals in ordinary methods and constructors still inline as before.
@@ -927,7 +953,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Cross-platform .NET global tool (`roslyn-mcp`)
 - MCP protocol support for Claude Code and Claude Desktop
 
-[Unreleased]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.15.0...v0.16.0
