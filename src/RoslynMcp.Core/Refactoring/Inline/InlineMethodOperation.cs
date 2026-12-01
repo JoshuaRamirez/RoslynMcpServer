@@ -75,7 +75,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         if (!File.Exists(sourceFile))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
 
-        if (!IdentifierPattern.IsMatch(methodName))
+        if (!IdentifierPattern.IsMatch(SyntaxIdentifierValidation.NormalizeIdentifier(methodName)))
             throw new RefactoringException(ErrorCodes.InvalidSymbolName, $"'{methodName}' is not a valid method name.");
 
         if (@params.Line.HasValue && @params.Line < 1)
@@ -446,6 +446,14 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             cancellationToken);
     }
 
+    /// <summary>
+    /// Matches <paramref name="methodName"/> to a declaration identifier by
+    /// <c>ValueText</c> after <see cref="SyntaxIdentifierValidation.NormalizeIdentifier"/>,
+    /// so <c>methodName</c> "class" finds <c>void @class()</c> (#3603).
+    /// </summary>
+    private static bool MethodNameMatches(SyntaxToken identifier, string methodName) =>
+        identifier.ValueText == SyntaxIdentifierValidation.NormalizeIdentifier(methodName);
+
     internal static MethodDeclarationSyntax FindMethodDeclaration(SyntaxNode root, InlineMethodParams @params)
     {
         var methodName = @params.MethodName
@@ -453,7 +461,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         var methods = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (methods.Count == 0)
@@ -549,7 +557,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     {
         var methods = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (column.HasValue)
@@ -1180,7 +1188,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     string methodName)
     {
         var methodDecl = node.AncestorsAndSelf().OfType<MethodDeclarationSyntax>().FirstOrDefault();
-        if (methodDecl == null || methodDecl.Identifier.Text != methodName)
+        if (methodDecl == null || !MethodNameMatches(methodDecl.Identifier, methodName))
             return false;
 
         return methodDecl.Identifier.Span.Contains(location.SourceSpan) ||
@@ -1322,7 +1330,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             foreach (var candidate in arguments)
             {
                 if (candidate.NameColon != null &&
-                    candidate.NameColon.Name.Identifier.Text == parameter.Name)
+                    ParameterIdentifierMatches(candidate.NameColon.Name.Identifier, parameter.Name))
                 {
                     argument = candidate;
                     break;
@@ -1339,7 +1347,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             }
 
             var defaultSyntax = methodSyntax.ParameterList.Parameters
-                .FirstOrDefault(p => p.Identifier.Text == parameter.Name)?
+                .FirstOrDefault(p => ParameterIdentifierMatches(p.Identifier, parameter.Name))?
                 .Default?.Value;
 
             if (defaultSyntax != null)
@@ -1348,6 +1356,16 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         return map;
     }
+
+
+    /// <summary>
+    /// True when a parameter identifier's <c>ValueText</c> matches
+    /// <paramref name="parameterName"/> (<see cref="ISymbol.Name"/>)
+    /// after <see cref="SyntaxIdentifierValidation.NormalizeIdentifier"/>.
+    /// <c>@int</c> has Text <c>@int</c> and ValueText <c>int</c>. #3619
+    /// </summary>
+    private static bool ParameterIdentifierMatches(SyntaxToken identifier, string parameterName) =>
+        SyntaxIdentifierValidation.NormalizeIdentifier(identifier.ValueText) == parameterName;
 
     private static Dictionary<string, int> CountParameterUsages(
         MethodDeclarationSyntax methodSyntax,
@@ -1360,8 +1378,9 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         foreach (var identifier in body.DescendantNodes().OfType<IdentifierNameSyntax>())
         {
-            if (counts.ContainsKey(identifier.Identifier.Text))
-                counts[identifier.Identifier.Text]++;
+            var key = SyntaxIdentifierValidation.NormalizeIdentifier(identifier.Identifier.ValueText);
+            if (counts.ContainsKey(key))
+                counts[key]++;
         }
 
         return counts;
@@ -1469,7 +1488,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         var sameName = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (sameName.Count != 1)
@@ -1753,7 +1772,9 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         public override SyntaxNode? VisitIdentifierName(IdentifierNameSyntax node)
         {
-            if (!_parameterMap.TryGetValue(node.Identifier.Text, out var replacement))
+            if (!_parameterMap.TryGetValue(
+                    SyntaxIdentifierValidation.NormalizeIdentifier(node.Identifier.ValueText),
+                    out var replacement))
                 return base.VisitIdentifierName(node);
 
             var needsParens = node.Parent is BinaryExpressionSyntax or MemberAccessExpressionSyntax
