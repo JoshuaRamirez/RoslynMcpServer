@@ -127,7 +127,7 @@ The repository is now ready for:
 - ✅ Announce on developer forums
 
 ### Publishing
-- ✅ Publish NuGet packages (after adding NUGET_API_KEY secret)
+- ✅ Publish NuGet packages via NuGet Trusted Publishing (OIDC), not a stored `NUGET_API_KEY` repo secret
 - ✅ Create v0.1.0 release on GitHub
 - ✅ Announce on NuGet.org
 
