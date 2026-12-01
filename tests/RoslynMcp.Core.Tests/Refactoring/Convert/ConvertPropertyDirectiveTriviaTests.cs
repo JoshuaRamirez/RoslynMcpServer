@@ -59,6 +59,18 @@ public class ConvertPropertyDirectiveTriviaTests
         }
         """;
 
+    private const string CommentBetweenDirectivesSource = """
+        public class Settings
+        {
+            #region Options
+            // inside region
+            #if true
+            public int Retries { get; set; } = 3;
+            #endif
+            #endregion
+        }
+        """;
+
     [SkippableFact]
     public async Task ToFullProperty_InsideRegion_KeepsDirectivesOnOwnLinesAndComment()
     {
@@ -248,18 +260,53 @@ public class ConvertPropertyDirectiveTriviaTests
             "private int _retries = 3; // how many attempts",
             FieldLine(snippet));
         Assert.Equal(1, CountOccurrences(snippet, "// how many attempts"));
-        Assert.True(
-            snippet.IndexOf("#region Options", StringComparison.Ordinal) <
-            snippet.IndexOf("private int _retries", StringComparison.Ordinal),
-            snippet);
-        Assert.True(
-            snippet.IndexOf("private int _retries", StringComparison.Ordinal) <
-            snippet.IndexOf("/// <summary>How many attempts.</summary>", StringComparison.Ordinal),
-            snippet);
-        Assert.True(
-            snippet.IndexOf("/// <summary>How many attempts.</summary>", StringComparison.Ordinal) <
-            snippet.IndexOf("public int Retries", StringComparison.Ordinal),
-            snippet);
+        AssertAppearsInOrder(
+            snippet,
+            "#region Options",
+            "private int _retries",
+            "/// <summary>How many attempts.</summary>",
+            "public int Retries");
+    }
+
+    [SkippableFact]
+    public async Task ToFullProperty_CommentBetweenDirectives_KeepsNewlineAndCompiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(CommentBetweenDirectivesSource);
+        var result = await new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+        {
+            SourceFile = workspace.SourcePath,
+            PropertyName = "Retries",
+            Direction = "ToFullProperty"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertDirectivesAreOnTheirOwnLines(after);
+        Assert.DoesNotContain("// inside region    public int Retries", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("// inside region public int Retries", after, StringComparison.Ordinal);
+
+        var lines = after.Split('\n').Select(l => l.Trim()).ToList();
+        var region = lines.IndexOf("#region Options");
+        var inside = lines.IndexOf("// inside region");
+        var ifTrue = lines.IndexOf("#if true");
+        var field = lines.IndexOf("private int _retries = 3;");
+        var property = lines.IndexOf("public int Retries");
+        var endif = lines.IndexOf("#endif");
+        var endregion = lines.IndexOf("#endregion");
+        Assert.True(region >= 0, after);
+        Assert.True(inside >= 0, after);
+        Assert.True(ifTrue >= 0, after);
+        Assert.True(field >= 0, after);
+        Assert.True(property >= 0, after);
+        Assert.True(endif >= 0, after);
+        Assert.True(endregion >= 0, after);
+        Assert.Equal(region + 1, inside);
+        Assert.Equal(inside + 1, ifTrue);
+        Assert.Equal(ifTrue + 1, field);
+        Assert.Equal(field + 1, property);
+        Assert.True(endif > property, after);
+        Assert.True(endregion == endif + 1, after);
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
     }
 
     private static string FieldLine(string text) =>
@@ -272,6 +319,18 @@ public class ConvertPropertyDirectiveTriviaTests
         const string needle = "private int _retries = 3; // how many attempts";
         var i = text.IndexOf(needle, StringComparison.Ordinal);
         return i < 0 ? text : text[(i + needle.Length)..];
+    }
+
+    private static void AssertAppearsInOrder(string text, params string[] needles)
+    {
+        var position = -1;
+        foreach (var needle in needles)
+        {
+            var next = text.IndexOf(needle, StringComparison.Ordinal);
+            Assert.True(next >= 0, $"missing '{needle}' in:\n{text}");
+            Assert.True(next > position, $"'{needle}' is out of order in:\n{text}");
+            position = next;
+        }
     }
 
     private static int CountOccurrences(string text, string needle)

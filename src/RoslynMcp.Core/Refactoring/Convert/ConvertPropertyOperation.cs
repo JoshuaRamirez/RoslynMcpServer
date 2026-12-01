@@ -799,8 +799,11 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
     /// the new backing field and trailing directives after the rewritten
     /// property so they stay on their own lines (CS1040 / CS1038). Same-line
     /// comments on the auto-property semicolon are copied once onto the
-    /// field. Documentation comments and ordinary <c>//</c> comments stay
-    /// on the property. #2366
+    /// field. Documentation comments and ordinary <c>//</c> comments that
+    /// sit after the last leading directive stay on the property;
+    /// comments interleaved among directives stay with those directives
+    /// on the field, with their indent and trailing newline kept intact
+    /// so they do not comment out the property. #2366
     /// </summary>
     internal static (FieldDeclarationSyntax Field, PropertyDeclarationSyntax Property)
         WithFullPropertyTrivia(
@@ -823,7 +826,7 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
                     EnsureEndsWithEndOfLine(sameLine)));
 
         var propertyLeading = memberLeading.Count > 0
-            ? memberLeading
+            ? EnsureSingleLineCommentTerminated(memberLeading)
             : MemberIndentTrivia(original.GetLeadingTrivia());
 
         var property = newProperty
@@ -860,40 +863,76 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
                     : trailing));
     }
 
+    /// <summary>
+    /// Trivia through the last leading directive — including comments
+    /// that sit between directives, with their indentation and trailing
+    /// end-of-line — goes on the field. Trivia after that last directive
+    /// (docs, comments, indent) stays on the property. Splitting a
+    /// comment away from its following newline would glue the comment
+    /// onto the property line.
+    /// </summary>
     private static (SyntaxTriviaList Directives, SyntaxTriviaList Members)
         SplitLeadingTrivia(SyntaxTriviaList trivia)
     {
-        var directives = new List<SyntaxTrivia>();
-        var members = new List<SyntaxTrivia>();
-        var pendingWhitespace = new List<SyntaxTrivia>();
-        foreach (var item in trivia)
+        var lastDirective = -1;
+        for (var i = 0; i < trivia.Count; i++)
         {
-            if (item.IsKind(SyntaxKind.WhitespaceTrivia) || item.IsKind(SyntaxKind.EndOfLineTrivia))
+            if (IsPreprocessorDirective(trivia[i]))
+                lastDirective = i;
+        }
+
+        if (lastDirective < 0)
+            return (SyntaxFactory.TriviaList(), trivia);
+
+        var directives = new List<SyntaxTrivia>(lastDirective + 1);
+        for (var i = 0; i <= lastDirective; i++)
+            directives.Add(trivia[i]);
+
+        var members = new List<SyntaxTrivia>();
+        for (var i = lastDirective + 1; i < trivia.Count; i++)
+            members.Add(trivia[i]);
+
+        return (SyntaxFactory.TriviaList(directives), SyntaxFactory.TriviaList(members));
+    }
+
+    /// <summary>
+    /// If a <c>//</c> (or <c>///</c>) comment is the last significant
+    /// leading trivia and has no trailing end-of-line, append one so the
+    /// following property is not commented out.
+    /// </summary>
+    private static SyntaxTriviaList EnsureSingleLineCommentTerminated(SyntaxTriviaList trivia)
+    {
+        var lastComment = -1;
+        for (var i = trivia.Count - 1; i >= 0; i--)
+        {
+            if (trivia[i].IsKind(SyntaxKind.WhitespaceTrivia) ||
+                trivia[i].IsKind(SyntaxKind.EndOfLineTrivia))
             {
-                pendingWhitespace.Add(item);
                 continue;
             }
 
-            if (IsPreprocessorDirective(item))
+            if (trivia[i].IsKind(SyntaxKind.SingleLineCommentTrivia) ||
+                trivia[i].IsKind(SyntaxKind.SingleLineDocumentationCommentTrivia))
             {
-                directives.AddRange(pendingWhitespace);
-                directives.Add(item);
-                pendingWhitespace.Clear();
+                lastComment = i;
             }
-            else
-            {
-                // Documentation comments, // comments, and any other
-                // non-directive trivia stay on the property.
-                members.AddRange(pendingWhitespace);
-                members.Add(item);
-                pendingWhitespace.Clear();
-            }
+
+            break;
         }
 
-        // Trailing indent belongs on the property (or the field, if there
-        // is no property-side trivia and we later use MemberIndentTrivia).
-        members.AddRange(pendingWhitespace);
-        return (SyntaxFactory.TriviaList(directives), SyntaxFactory.TriviaList(members));
+        if (lastComment < 0)
+            return trivia;
+
+        // An end-of-line after the comment already terminates the line,
+        // even if indent trivia follows. Only append a newline when the
+        // comment would otherwise glue onto the property.
+        for (var i = lastComment + 1; i < trivia.Count; i++)
+        {
+            if (trivia[i].IsKind(SyntaxKind.EndOfLineTrivia))
+                return trivia;
+        }
+
+        return EnsureEndsWithEndOfLine(trivia);
     }
 
     private static (SyntaxTriviaList SameLine, SyntaxTriviaList AfterLine)
