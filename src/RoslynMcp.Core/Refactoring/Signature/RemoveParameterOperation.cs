@@ -101,7 +101,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
         var methodDecl = FindParameterHostDeclaration(root, methodName, @params.Line, @params.Column);
-        var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken) as IMethodSymbol
+        var methodSymbol = GetDeclaredParameterHostSymbol(semanticModel, methodDecl, cancellationToken)
             ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve method symbol.");
 
         var targetParameterList = GetRewrittenParameterList(methodDecl);
@@ -641,6 +641,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
     {
         BaseMethodDeclarationSyntax method => method.ParameterList,
         LocalFunctionStatementSyntax local => local.ParameterList,
+        TypeDeclarationSyntax { ParameterList: { } list } => list,
         _ => null
     };
 
@@ -730,13 +731,15 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
     }
 
     internal static bool IsParameterHostDeclaration(SyntaxNode node) =>
-        node is MethodDeclarationSyntax or ConstructorDeclarationSyntax or LocalFunctionStatementSyntax;
+        node is MethodDeclarationSyntax or ConstructorDeclarationSyntax or LocalFunctionStatementSyntax
+            or TypeDeclarationSyntax { ParameterList: not null };
 
     private static string? ParameterHostName(SyntaxNode node) => node switch
     {
         MethodDeclarationSyntax method => method.Identifier.Text,
         ConstructorDeclarationSyntax constructor => constructor.Identifier.Text,
         LocalFunctionStatementSyntax local => local.Identifier.Text,
+        TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier.Text,
         _ => null
     };
 
@@ -745,6 +748,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         MethodDeclarationSyntax method => method.Identifier,
         ConstructorDeclarationSyntax constructor => constructor.Identifier,
         LocalFunctionStatementSyntax local => local.Identifier,
+        TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier,
         _ => default
     };
 
@@ -765,6 +769,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             MethodDeclarationSyntax method => method.Identifier.Span.IntersectsWith(referenceSpan),
             ConstructorDeclarationSyntax constructor => constructor.Identifier.Span.IntersectsWith(referenceSpan),
             LocalFunctionStatementSyntax local => local.Identifier.Span.IntersectsWith(referenceSpan),
+            TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier.Span.IntersectsWith(referenceSpan),
             _ => false
         });
 
@@ -773,8 +778,47 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         MethodDeclarationSyntax method => (SyntaxNode?)method.Body ?? method.ExpressionBody,
         ConstructorDeclarationSyntax constructor => (SyntaxNode?)constructor.Body ?? constructor.ExpressionBody,
         LocalFunctionStatementSyntax local => (SyntaxNode?)local.Body ?? local.ExpressionBody,
+        // Primary-constructor captures live in the type body, not a ctor block (#3607).
+        TypeDeclarationSyntax { ParameterList: not null } type => type,
         _ => null
     };
+
+    /// <summary>
+    /// The method, constructor, local function, or primary constructor
+    /// declared by <paramref name="host"/>. A primary constructor is the
+    /// <see cref="IMethodSymbol"/> that contains the type's
+    /// <c>ParameterList</c> parameters (#3607).
+    /// </summary>
+    internal static IMethodSymbol? GetDeclaredParameterHostSymbol(
+        SemanticModel semanticModel,
+        SyntaxNode host,
+        CancellationToken cancellationToken)
+    {
+        if (host is TypeDeclarationSyntax { ParameterList: { } parameterList } type)
+        {
+            foreach (var parameter in parameterList.Parameters)
+            {
+                if (semanticModel.GetDeclaredSymbol(parameter, cancellationToken) is IParameterSymbol
+                    {
+                        ContainingSymbol: IMethodSymbol method
+                    })
+                {
+                    return method;
+                }
+            }
+
+            if (semanticModel.GetDeclaredSymbol(type, cancellationToken) is INamedTypeSymbol named)
+            {
+                return named.InstanceConstructors.FirstOrDefault(constructor =>
+                    constructor.DeclaringSyntaxReferences.Any(reference =>
+                        reference.GetSyntax() is TypeDeclarationSyntax));
+            }
+
+            return null;
+        }
+
+        return semanticModel.GetDeclaredSymbol(host, cancellationToken) as IMethodSymbol;
+    }
 
     internal static IParameterSymbol FindParameter(IMethodSymbol method, string name)
     {
@@ -1429,6 +1473,28 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             _removeIndex = removeIndex;
             _originalParams = originalParams;
             _namesAtIndex = namesAtIndex;
+        }
+
+        public override SyntaxNode? VisitClassDeclaration(ClassDeclarationSyntax node) =>
+            RewriteTypeParameterList(node, (ClassDeclarationSyntax)base.VisitClassDeclaration(node)!);
+
+        public override SyntaxNode? VisitStructDeclaration(StructDeclarationSyntax node) =>
+            RewriteTypeParameterList(node, (StructDeclarationSyntax)base.VisitStructDeclaration(node)!);
+
+        public override SyntaxNode? VisitRecordDeclaration(RecordDeclarationSyntax node) =>
+            RewriteTypeParameterList(node, (RecordDeclarationSyntax)base.VisitRecordDeclaration(node)!);
+
+        private T RewriteTypeParameterList<T>(T original, T visited)
+            where T : TypeDeclarationSyntax
+        {
+            if (visited.ParameterList == null)
+                return visited;
+
+            return RewriteParameterList(
+                original,
+                visited,
+                visited.ParameterList,
+                list => (T)visited.WithParameterList(list));
         }
 
         public override SyntaxNode? VisitMethodDeclaration(MethodDeclarationSyntax node)
