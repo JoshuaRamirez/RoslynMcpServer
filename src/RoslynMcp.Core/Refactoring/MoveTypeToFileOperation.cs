@@ -266,7 +266,7 @@ public sealed class MoveTypeToFileOperation
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                var typeName = typeDecl.Identifier.Text;
+                var typeName = SyntaxIdentifierValidation.NormalizeIdentifier(typeDecl.Identifier.ValueText);
                 if (string.IsNullOrWhiteSpace(typeName))
                     continue;
 
@@ -492,7 +492,7 @@ public sealed class MoveTypeToFileOperation
             return null;
 
         var match = TypeDeclarationHelpers.CollectTopLevelTypes(root).FirstOrDefault(t =>
-            t.Identifier.Text == plan.TypeName &&
+            SyntaxIdentifierValidation.TypeNameMatches(t.Identifier, plan.TypeName) &&
             GetNamespaceName(t, semanticModel, cancellationToken) == plan.Namespace);
         if (match == null)
             return null;
@@ -562,7 +562,7 @@ public sealed class MoveTypeToFileOperation
             {
                 var existingTypes = targetRoot.DescendantNodes()
                     .OfType<TypeDeclarationSyntax>()
-                    .Where(t => t.Identifier.Text == resolution.Symbol.Name)
+                    .Where(t => SyntaxIdentifierValidation.TypeNameMatches(t.Identifier, resolution.Symbol.Name))
                     .ToList();
 
                 if (existingTypes.Count > 0)
