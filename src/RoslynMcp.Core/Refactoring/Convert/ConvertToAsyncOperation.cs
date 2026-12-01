@@ -69,7 +69,9 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
         if (string.IsNullOrWhiteSpace(@params.MethodName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "methodName is required.");
 
-        if (!SyntaxIdentifierValidation.IsValidIdentifier(@params.MethodName!))
+        // Reserved keywords are valid lookup names for existing verbatim
+        // methods (`methodName` "class" finds `void @class()`). #3626
+        if (!IsValidMethodNameLookup(@params.MethodName!))
             throw new RefactoringException(ErrorCodes.InvalidSymbolName, $"'{@params.MethodName}' is not a valid method name.");
 
         SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile);
@@ -82,6 +84,24 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
 
         if (!File.Exists(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+    }
+
+
+    /// <summary>
+    /// Whether <paramref name="methodName"/> can name an existing method,
+    /// including a reserved keyword such as <c>class</c> / <c>@class</c>.
+    /// Rejects <c>@@class</c>, blanks, and other unusable spellings.
+    /// </summary>
+    internal static bool IsValidMethodNameLookup(string methodName)
+    {
+        if (SyntaxIdentifierValidation.IsValidIdentifier(methodName))
+            return true;
+
+        var bare = SyntaxIdentifierValidation.NormalizeIdentifier(methodName);
+        if (string.IsNullOrEmpty(bare) || bare.StartsWith('@'))
+            return false;
+
+        return SyntaxFacts.GetKeywordKind(bare) != SyntaxKind.None;
     }
 
     /// <inheritdoc />
@@ -105,7 +125,7 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
         var methodName = @params.MethodName!;
         var methodDeclarations = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => FindMethodHelpers.MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (methodDeclarations.Count == 0)
@@ -150,6 +170,10 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
         {
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve method symbol.");
         }
+
+        // Use ValueText so methodName "@class" and "class" both rename to
+        // classAsync rather than @classAsync. #3626
+        methodName = methodDecl.Identifier.ValueText;
 
         // Check if already async
         if (methodDecl.Modifiers.Any(SyntaxKind.AsyncKeyword))
@@ -229,7 +253,7 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
             newMethodName).Visit(methodToRewrite)!;
 
         var newMethod = methodToRewrite
-            .WithIdentifier(SyntaxFactory.Identifier(newMethodName))
+            .WithIdentifier(SyntaxGenerationHelper.EscapedIdentifier(newMethodName))
             .WithReturnType(SyntaxGenerationHelper.ToAsyncReturnType(methodSymbol.ReturnType)
                 .WithTrailingTrivia(SyntaxFactory.Space))
             .AddModifiers(SyntaxFactory.Token(SyntaxKind.AsyncKeyword).WithTrailingTrivia(SyntaxFactory.Space));
@@ -364,7 +388,7 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
                 if (symbol == null)
                     continue;
 
-                var methodName = method.Identifier.Text;
+                var methodName = method.Identifier.ValueText;
                 candidates.Add(new ConversionCandidate(
                     document.Id,
                     method,
@@ -636,7 +660,7 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
                 candidate.NewMethodName).Visit(methodToRewrite)!;
 
             methodReplacements[candidate.Method] = methodToRewrite
-                .WithIdentifier(SyntaxFactory.Identifier(candidate.NewMethodName))
+                .WithIdentifier(SyntaxGenerationHelper.EscapedIdentifier(candidate.NewMethodName))
                 .WithReturnType(SyntaxGenerationHelper.ToAsyncReturnType(candidate.Symbol.ReturnType)
                     .WithTrailingTrivia(SyntaxFactory.Space))
                 .AddModifiers(SyntaxFactory.Token(SyntaxKind.AsyncKeyword).WithTrailingTrivia(SyntaxFactory.Space));
@@ -741,7 +765,7 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
                 continue;
 
             var match = candidates.FirstOrDefault(c =>
-                c.MethodName == name.Identifier.Text &&
+                FindMethodHelpers.MethodNameMatches(name.Identifier, c.MethodName) &&
                 c.NewMethodName != c.MethodName);
             if (match != null)
                 yield return (name, match.NewMethodName);
@@ -936,12 +960,12 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
 
     internal static SimpleNameSyntax? FindNameNode(SyntaxNode node, string methodName)
     {
-        if (node is SimpleNameSyntax simple && simple.Identifier.Text == methodName)
+        if (node is SimpleNameSyntax simple && FindMethodHelpers.MethodNameMatches(simple.Identifier, methodName))
             return simple;
 
         return node.DescendantNodesAndSelf()
             .OfType<SimpleNameSyntax>()
-            .FirstOrDefault(name => name.Identifier.Text == methodName);
+            .FirstOrDefault(name => FindMethodHelpers.MethodNameMatches(name.Identifier, methodName));
     }
 
     internal static InvocationExpressionSyntax? GetContainingInvocation(SimpleNameSyntax name)

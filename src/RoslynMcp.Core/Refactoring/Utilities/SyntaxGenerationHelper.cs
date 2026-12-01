@@ -105,8 +105,10 @@ public static class SyntaxGenerationHelper
         // Add type parameters if generic
         if (method.TypeParameters.Length > 0)
         {
+            // EscapedIdentifier so M<@class> is emitted as M<@class>, not M<class>
+            // (CS1001). #1307 / #1309
             var typeParams = method.TypeParameters.Select(tp =>
-                SyntaxFactory.TypeParameter(tp.Name));
+                SyntaxFactory.TypeParameter(EscapedIdentifier(tp.Name)));
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(SyntaxFactory.SeparatedList(typeParams)));
         }
@@ -498,9 +500,30 @@ public static class SyntaxGenerationHelper
                 SyntaxFactory.TypeParameter(EscapedIdentifier(tp.Name)));
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(SyntaxFactory.SeparatedList(typeParams)));
+
+            // Copy method-level where clauses so the implementing method
+            // still matches the interface (CS0425). #1200
+            var constraintClauses = GetMethodConstraintClauses(method);
+            if (constraintClauses.Count > 0)
+                methodDecl = methodDecl.WithConstraintClauses(constraintClauses);
         }
 
         return methodDecl;
+    }
+
+    private static SyntaxList<TypeParameterConstraintClauseSyntax> GetMethodConstraintClauses(IMethodSymbol method)
+    {
+        foreach (var syntaxRef in method.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax() is not MethodDeclarationSyntax { ConstraintClauses.Count: > 0 } syntax)
+                continue;
+
+            var clauses = syntax.ConstraintClauses
+                .Select(clause => clause.WithoutTrivia().WithLeadingTrivia(SyntaxFactory.Space));
+            return SyntaxFactory.List(clauses);
+        }
+
+        return default;
     }
 
     private static PropertyDeclarationSyntax CreateInterfaceProperty(IPropertySymbol property)
