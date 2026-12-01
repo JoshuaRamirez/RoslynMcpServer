@@ -434,17 +434,9 @@ public static class SyntaxGenerationHelper
 
     private static MethodDeclarationSyntax CreateInterfaceMethod(IMethodSymbol method)
     {
-        var parameters = method.Parameters.Select(p =>
-        {
-            var syntax = SyntaxFactory.Parameter(SyntaxFactory.Identifier(p.Name))
-                .WithType(SyntaxFactory.ParseTypeName(p.Type.ToDisplayString())
-                    .WithTrailingTrivia(SyntaxFactory.Space));
-            // Copy parameter-level [UnscopedRef] onto the interface
-            // parameter (member-level copy is #3192). #3576
-            if (HasUnscopedRef(p))
-                syntax = syntax.WithAttributeLists(UnscopedRefAttributeLists(p));
-            return syntax;
-        });
+        // Preserve out / ref / in / ref readonly on interface parameters
+        // so the existing implementation still matches (CS0535). #1178
+        var parameters = method.Parameters.Select(CreateParameter);
 
         var returnType = SyntaxFactory.ParseTypeName(method.ReturnType.ToDisplayString());
 
