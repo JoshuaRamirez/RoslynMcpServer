@@ -666,8 +666,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         int? line,
         int? column)
     {
+        var requested = SyntaxIdentifierValidation.NormalizeIdentifier(methodName);
         var hosts = root.DescendantNodes()
-            .Where(n => ParameterHostName(n) == methodName)
+            .Where(n => ParameterHostName(n) == requested)
             .ToList();
 
         if (hosts.Count == 0)
@@ -734,12 +735,16 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         node is MethodDeclarationSyntax or ConstructorDeclarationSyntax or LocalFunctionStatementSyntax
             or TypeDeclarationSyntax { ParameterList: not null };
 
+    /// <summary>
+    /// Logical host name (<c>Identifier.ValueText</c>) so methodName
+    /// "class" matches <c>void @class()</c> (#3605).
+    /// </summary>
     private static string? ParameterHostName(SyntaxNode node) => node switch
     {
-        MethodDeclarationSyntax method => method.Identifier.Text,
-        ConstructorDeclarationSyntax constructor => constructor.Identifier.Text,
-        LocalFunctionStatementSyntax local => local.Identifier.Text,
-        TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier.Text,
+        MethodDeclarationSyntax method => method.Identifier.ValueText,
+        ConstructorDeclarationSyntax constructor => constructor.Identifier.ValueText,
+        LocalFunctionStatementSyntax local => local.Identifier.ValueText,
+        TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier.ValueText,
         _ => null
     };
 
