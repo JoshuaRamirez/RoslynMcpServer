@@ -51,6 +51,37 @@ public class ConvertPropertyCollidingBackingFieldTests
         }
         """;
 
+    private const string SameFilePartialSource = """
+        public partial class Person
+        {
+            private int _age = 99;
+        }
+
+        public partial class Person
+        {
+            public int Age { get; set; }
+        }
+        """;
+
+    private const string TwoFilePartialPropertyPart = """
+        public partial class Person
+        {
+            public int Age { get; set; }
+        }
+
+        public class Widget
+        {
+            public int Name { get; set; }
+        }
+        """;
+
+    private const string TwoFilePartialFieldPart = """
+        public partial class Person
+        {
+            private int _age = 99;
+        }
+        """;
+
     [SkippableFact]
     public async Task ToFullProperty_ExistingBackingField_IsRefusedAndWritesNothing()
     {
@@ -130,6 +161,95 @@ public class ConvertPropertyCollidingBackingFieldTests
         Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
     }
 
+    [SkippableFact]
+    public async Task ToFullProperty_SameFilePartial_IsRefusedAndWritesNothing()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SameFilePartialSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+            {
+                SourceFile = workspace.SourcePath,
+                PropertyName = "Age",
+                Direction = "ToFullProperty"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotConvert, ex.ErrorCode);
+        Assert.Equal(
+            "Cannot convert to a full property: a member named '_age' already exists.",
+            ex.Message);
+        Assert.DoesNotContain("already a full property", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ToFullProperty_TwoFilePartial_IsRefusedAndWritesNothing()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            TwoFilePartialPropertyPart, TwoFilePartialFieldPart);
+        var beforeSource = await File.ReadAllTextAsync(workspace.SourcePath);
+        var beforeOther = await File.ReadAllTextAsync(workspace.OtherPartPath!);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+            {
+                SourceFile = workspace.SourcePath,
+                PropertyName = "Age",
+                Direction = "ToFullProperty"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotConvert, ex.ErrorCode);
+        Assert.Equal(
+            "Cannot convert to a full property: a member named '_age' already exists.",
+            ex.Message);
+        Assert.DoesNotContain("already a full property", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(beforeSource, await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(beforeOther, await File.ReadAllTextAsync(workspace.OtherPartPath!));
+    }
+
+    [SkippableFact]
+    public async Task ToFullProperty_AllFiles_TwoFilePartial_SkipsCollidingAndConvertsSibling()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            TwoFilePartialPropertyPart, TwoFilePartialFieldPart);
+        var beforeOther = await File.ReadAllTextAsync(workspace.OtherPartPath!);
+
+        var result = await new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+        {
+            AllFiles = true,
+            Direction = "ToFullProperty"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public int Age { get; set; }", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("private int _age;", after, StringComparison.Ordinal);
+        Assert.Contains("private int _name", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("public int Name { get; set; }", after, StringComparison.Ordinal);
+        Assert.Equal(beforeOther, await File.ReadAllTextAsync(workspace.OtherPartPath!));
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task ToFullProperty_AllFiles_SameFilePartial_SkipsCollidingPart()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SameFilePartialSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var result = await new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+        {
+            AllFiles = true,
+            Direction = "ToFullProperty"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Equal(before, after);
+        Assert.Equal(1, CountOccurrences(Normalize(after), "private int _age"));
+        Assert.Empty(await workspace.GetProjectErrorDiagnosticsAsync());
+    }
+
     private static int CountOccurrences(string text, string needle)
     {
         var count = 0;
@@ -150,9 +270,10 @@ public class ConvertPropertyCollidingBackingFieldTests
     {
         public required string DirectoryPath { get; init; }
         public required string SourcePath { get; init; }
+        public string? OtherPartPath { get; init; }
         public required WorkspaceContext Context { get; init; }
 
-        public static async Task<TempWorkspace> CreateAsync(string source)
+        public static async Task<TempWorkspace> CreateAsync(string source, string? otherPart = null)
         {
             Skip.IfNot(ModuleInitializer.MsBuildAvailable, ModuleInitializer.MsBuildError ?? "MSBuild not available");
 
@@ -160,6 +281,7 @@ public class ConvertPropertyCollidingBackingFieldTests
             Directory.CreateDirectory(directory);
             var projectPath = Path.Combine(directory, "TestApp.csproj");
             var sourcePath = Path.Combine(directory, "Program.cs");
+            string? otherPartPath = null;
             await File.WriteAllTextAsync(projectPath, """
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
@@ -173,6 +295,11 @@ public class ConvertPropertyCollidingBackingFieldTests
                 </Project>
                 """);
             await File.WriteAllTextAsync(sourcePath, source);
+            if (otherPart != null)
+            {
+                otherPartPath = Path.Combine(directory, "OtherPart.cs");
+                await File.WriteAllTextAsync(otherPartPath, otherPart);
+            }
 
             try
             {
@@ -183,7 +310,13 @@ public class ConvertPropertyCollidingBackingFieldTests
                     throw new InvalidOperationException($"Workspace loaded but did not include {sourcePath}.");
                 }
 
-                return new TempWorkspace { DirectoryPath = directory, SourcePath = sourcePath, Context = context };
+                return new TempWorkspace
+                {
+                    DirectoryPath = directory,
+                    SourcePath = sourcePath,
+                    OtherPartPath = otherPartPath,
+                    Context = context
+                };
             }
             catch (Exception ex) when (ex is not SkipException)
             {
