@@ -1006,13 +1006,13 @@ public sealed class ConvertForeachLinqOperation : RefactoringOperationBase<Conve
     private static ExpressionSyntax BuildQueryThenToList(ForeachLinqConversion conversion)
     {
         QueryBodySyntax body = SyntaxFactory.QueryBody(
-            SyntaxFactory.SelectClause(conversion.Projection));
+            SyntaxFactory.SelectClause(EscapeQueryContextualIdentifiers(conversion.Projection)));
 
         if (conversion.Filter != null)
         {
             body = body.WithClauses(
                 SyntaxFactory.SingletonList<QueryClauseSyntax>(
-                    SyntaxFactory.WhereClause(conversion.Filter)));
+                    SyntaxFactory.WhereClause(EscapeQueryContextualIdentifiers(conversion.Filter))));
         }
 
         var query = SyntaxFactory.QueryExpression(
@@ -1027,6 +1027,32 @@ public sealed class ConvertForeachLinqOperation : RefactoringOperationBase<Conve
     }
 
     /// <summary>
+    /// Query contextual keywords such as <c>group</c>, <c>where</c>, or
+    /// <c>select</c> are legal foreach identifiers but must be <c>@</c>-escaped
+    /// when pasted into query syntax, or the query fails to parse (CS1001 / CS0745, #2997).
+    /// </summary>
+    private static readonly HashSet<string> QueryContextualKeywords = new(StringComparer.Ordinal)
+    {
+        "from", "where", "select", "group", "into", "orderby", "join", "let",
+        "on", "equals", "by", "ascending", "descending"
+    };
+
+    internal static bool IsQueryContextualKeyword(string name) =>
+        QueryContextualKeywords.Contains(name);
+
+    internal static SyntaxToken QuerySafeIdentifier(string name) =>
+        IsQueryContextualKeyword(name)
+            ? SyntaxFactory.VerbatimIdentifier(default, name, name, default)
+            : SyntaxFactory.Identifier(name);
+
+    internal static T EscapeQueryContextualIdentifiers<T>(T node) where T : SyntaxNode =>
+        node.ReplaceTokens(
+            node.DescendantTokens().Where(token =>
+                token.IsKind(SyntaxKind.IdentifierToken) && IsQueryContextualKeyword(token.ValueText)),
+            (original, _) => SyntaxFactory.VerbatimIdentifier(
+                original.LeadingTrivia, original.ValueText, original.ValueText, original.TrailingTrivia));
+
+    /// <summary>
     /// Explicit foreach element type, or null when the loop is <c>var</c>
     /// (query syntax stays untyped — <c>from item in …</c>, not
     /// <c>from var item in …</c>).
@@ -1036,11 +1062,12 @@ public sealed class ConvertForeachLinqOperation : RefactoringOperationBase<Conve
 
     private static FromClauseSyntax BuildFromClause(ForeachLinqConversion conversion)
     {
-        var identifier = SyntaxFactory.Identifier(conversion.VariableName);
+        var identifier = QuerySafeIdentifier(conversion.VariableName);
+        var collection = EscapeQueryContextualIdentifiers(conversion.Collection);
         if (conversion.ElementType != null)
-            return SyntaxFactory.FromClause(conversion.ElementType, identifier, conversion.Collection);
+            return SyntaxFactory.FromClause(conversion.ElementType, identifier, collection);
 
-        return SyntaxFactory.FromClause(identifier, conversion.Collection);
+        return SyntaxFactory.FromClause(identifier, collection);
     }
 
     private static SyntaxNode ReplaceForeachWithLinq(SyntaxNode root, ForEachStatementSyntax foreach_, ExpressionSyntax linqExpr) =>
