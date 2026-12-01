@@ -590,9 +590,10 @@ public sealed class MoveTypeToFileOperation
         // Extract the type declaration with its trivia
         var typeNode = resolution.Declaration;
 
-        // Get the namespace
+        // Get the namespace. ToDisplayString() on the global namespace is
+        // "<global namespace>", which is not a legal identifier (CS1001). #1577
         var namespaceDecl = typeNode.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().FirstOrDefault();
-        var namespaceName = namespaceDecl?.Name.ToString() ?? resolution.Symbol.ContainingNamespace.ToDisplayString();
+        var namespaceName = GetContainingNamespaceName(namespaceDecl, resolution.Symbol);
 
         // Get required using directives
         var usings = sourceRoot!.DescendantNodes()
@@ -645,27 +646,48 @@ public sealed class MoveTypeToFileOperation
             SourceFileEmptied = !remainingContent,
             TargetFileCreated = targetDoc == null,
             TypeNode = typeNode,
-            Namespace = namespaceName
+            Namespace = namespaceName ?? ""
         });
+    }
+
+    private static string? GetContainingNamespaceName(
+        BaseNamespaceDeclarationSyntax? namespaceDecl,
+        ISymbol symbol)
+    {
+        if (namespaceDecl != null)
+            return namespaceDecl.Name.ToString();
+        if (symbol.ContainingNamespace is null || symbol.ContainingNamespace.IsGlobalNamespace)
+            return null;
+        return symbol.ContainingNamespace.ToDisplayString();
     }
 
     private string CreateTargetFileContent(
         TypeDeclarationSyntax typeNode,
-        string namespaceName,
+        string? namespaceName,
         List<UsingDirectiveSyntax> usings)
     {
         // Build using directives
         var usingStatements = string.Join("\n", usings.Select(u => u.ToFullString().TrimEnd()));
 
-        // Use file-scoped namespace (modern C# style)
-        var namespaceDecl = $"namespace {namespaceName};";
-
         // Get the type declaration with original formatting
         var typeDecl = typeNode.ToFullString();
 
-        var content = string.IsNullOrEmpty(usingStatements)
-            ? $"{namespaceDecl}\n\n{typeDecl}"
-            : $"{usingStatements}\n\n{namespaceDecl}\n\n{typeDecl}";
+        string content;
+        if (string.IsNullOrEmpty(namespaceName))
+        {
+            // Global-namespace types must not be wrapped in
+            // "namespace <global namespace>;" (CS1001). #1577
+            content = string.IsNullOrEmpty(usingStatements)
+                ? typeDecl
+                : $"{usingStatements}\n\n{typeDecl}";
+        }
+        else
+        {
+            var namespaceDecl = $"namespace {namespaceName};";
+            content = string.IsNullOrEmpty(usingStatements)
+                ? $"{namespaceDecl}\n\n{typeDecl}"
+                : $"{usingStatements}\n\n{namespaceDecl}\n\n{typeDecl}";
+        }
 
         return content.TrimStart();
     }
@@ -673,7 +695,7 @@ public sealed class MoveTypeToFileOperation
     private SyntaxNode AddTypeToExistingFile(
         SyntaxNode root,
         TypeDeclarationSyntax typeNode,
-        string namespaceName)
+        string? namespaceName)
     {
         // Find the namespace in the target file
         var targetNamespace = root.DescendantNodes()
