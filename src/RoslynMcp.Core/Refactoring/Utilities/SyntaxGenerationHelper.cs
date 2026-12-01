@@ -399,13 +399,18 @@ public static class SyntaxGenerationHelper
 
     /// <summary>
     /// Creates an interface declaration with extracted members.
+    /// When <paramref name="sourceType"/> is generic, the interface
+    /// receives the same type parameters and constraints so members
+    /// that refer to those parameters stay bound (#1395).
     /// </summary>
     /// <param name="interfaceName">Name of the interface.</param>
     /// <param name="members">Members to include in interface.</param>
+    /// <param name="sourceType">The type the interface is extracted from.</param>
     /// <returns>Interface declaration syntax.</returns>
     public static InterfaceDeclarationSyntax CreateInterfaceDeclaration(
         string interfaceName,
-        IEnumerable<ISymbol> members)
+        IEnumerable<ISymbol> members,
+        TypeDeclarationSyntax? sourceType = null)
     {
         var memberSyntax = new List<MemberDeclarationSyntax>();
 
@@ -426,10 +431,47 @@ public static class SyntaxGenerationHelper
             }
         }
 
-        return SyntaxFactory.InterfaceDeclaration(interfaceName)
+        var declaration = SyntaxFactory.InterfaceDeclaration(interfaceName)
             .WithModifiers(SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.PublicKeyword)))
-            .WithMembers(SyntaxFactory.List(memberSyntax))
-            .NormalizeWhitespace();
+            .WithMembers(SyntaxFactory.List(memberSyntax));
+
+        if (sourceType?.TypeParameterList is { Parameters.Count: > 0 } typeParameterList)
+        {
+            // Parse a dummy interface so the type-parameter list and
+            // constraint clauses are new nodes, not aliases of the
+            // source type's (a node cannot appear twice in one tree).
+            var constraints = sourceType.ConstraintClauses.Count == 0
+                ? string.Empty
+                : " " + string.Join(" ", sourceType.ConstraintClauses.Select(clause => clause.ToString()));
+            var parsed = SyntaxFactory.ParseMemberDeclaration(
+                $"interface Dummy{typeParameterList}{constraints} {{ }}") as InterfaceDeclarationSyntax;
+            if (parsed?.TypeParameterList != null)
+            {
+                declaration = declaration
+                    .WithTypeParameterList(parsed.TypeParameterList)
+                    .WithConstraintClauses(parsed.ConstraintClauses);
+            }
+        }
+
+        return declaration.NormalizeWhitespace();
+    }
+
+    /// <summary>
+    /// Base-list name for an extracted interface, including type
+    /// arguments when <paramref name="sourceType"/> is generic
+    /// (<c>IBox&lt;T&gt;</c>, #1395).
+    /// </summary>
+    public static string CreateInterfaceImplementationName(
+        string interfaceName,
+        INamedTypeSymbol sourceType)
+    {
+        if (sourceType.TypeParameters.Length == 0)
+            return interfaceName;
+
+        var arguments = string.Join(
+            ", ",
+            sourceType.TypeParameters.Select(typeParameter => EscapedIdentifierText(typeParameter.Name)));
+        return $"{interfaceName}<{arguments}>";
     }
 
     private static MethodDeclarationSyntax CreateInterfaceMethod(IMethodSymbol method)
@@ -451,8 +493,9 @@ public static class SyntaxGenerationHelper
 
         if (method.TypeParameters.Length > 0)
         {
+            // EscapedIdentifier so M<@class> is emitted as M<@class>, not M<class> (#1310).
             var typeParams = method.TypeParameters.Select(tp =>
-                SyntaxFactory.TypeParameter(tp.Name));
+                SyntaxFactory.TypeParameter(EscapedIdentifier(tp.Name)));
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(SyntaxFactory.SeparatedList(typeParams)));
         }
