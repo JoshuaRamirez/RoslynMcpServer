@@ -165,6 +165,12 @@ public sealed class IntroduceParameterOperation : RefactoringOperationBase<Intro
             paramType = declaredType;
         }
 
+        // File-local types cannot appear in member signatures of a
+        // non-file-local type (CS9051 / CS0051). Peer introduce_field #2974.
+        ValidateFileLocalParameterType(
+            GetLocalType(localDecl, declaredType, semanticModel, cancellationToken),
+            methodSymbol.ContainingType);
+
         // Get the initializer expression (used as default value at call sites)
         var initializer = localDecl.Initializer?.Value;
 
@@ -473,6 +479,14 @@ public sealed class IntroduceParameterOperation : RefactoringOperationBase<Intro
         else
         {
             paramType = declaredType;
+        }
+
+        // Skip rather than emit a CS9051 signature. #3574
+        if (UsesFileLocalTypeInNonFileLocalContainer(
+                GetLocalType(localDecl, declaredType, semanticModel, cancellationToken),
+                methodSymbol.ContainingType))
+        {
+            return null;
         }
 
         var initializer = localDecl.Initializer.Value;
@@ -876,5 +890,109 @@ public sealed class IntroduceParameterOperation : RefactoringOperationBase<Intro
 
         return covering;
     }
+
+    private static ITypeSymbol? GetLocalType(
+        VariableDeclaratorSyntax localDecl,
+        TypeSyntax declaredType,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        if (semanticModel.GetDeclaredSymbol(localDecl, cancellationToken) is ILocalSymbol local)
+            return local.Type;
+
+        return semanticModel.GetTypeInfo(declaredType, cancellationToken).Type;
+    }
+
+    /// <summary>
+    /// Refuse a parameter type that is or nests a file-local type when the
+    /// containing type is not file-local (CS9051). #3574
+    /// </summary>
+    private static void ValidateFileLocalParameterType(ITypeSymbol? parameterType, INamedTypeSymbol? containingType)
+    {
+        if (!UsesFileLocalTypeInNonFileLocalContainer(parameterType, containingType))
+            return;
+
+        var fileLocalName = FindFileLocalTypeName(parameterType!) ?? parameterType!.ToDisplayString();
+        var containerName = containingType?.Name ?? "unknown";
+        throw new RefactoringException(
+            ErrorCodes.InvalidTargetType,
+            $"Cannot introduce a parameter of file-local type '{fileLocalName}' into a member of non-file-local type '{containerName}'.");
+    }
+
+    /// <summary>
+    /// True when <paramref name="parameterType"/> is or nests a file-local
+    /// type and <paramref name="containingType"/> is not itself in a
+    /// file-local container. Roslyn reports <c>IsFileLocal</c> false on a
+    /// nested type that does not itself carry <c>file</c>; walk
+    /// <c>ContainingType</c> (same as introduce_field #2974).
+    /// </summary>
+    private static bool UsesFileLocalTypeInNonFileLocalContainer(
+        ITypeSymbol? parameterType,
+        INamedTypeSymbol? containingType)
+    {
+        if (parameterType == null || !ContainsFileLocalType(parameterType))
+            return false;
+
+        return !IsInFileLocalContainer(containingType);
+    }
+
+    private static bool IsInFileLocalContainer(INamedTypeSymbol? type)
+    {
+        for (var current = type; current != null; current = current.ContainingType)
+        {
+            if (current.IsFileLocal)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsFileLocalType(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol { IsFileLocal: true })
+            return true;
+
+        if (type is IArrayTypeSymbol array)
+            return ContainsFileLocalType(array.ElementType);
+
+        if (type is IPointerTypeSymbol pointer)
+            return ContainsFileLocalType(pointer.PointedAtType);
+
+        if (type is INamedTypeSymbol named)
+        {
+            foreach (var argument in named.TypeArguments)
+            {
+                if (ContainsFileLocalType(argument))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? FindFileLocalTypeName(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol { IsFileLocal: true } namedFileLocal)
+            return namedFileLocal.Name;
+
+        if (type is IArrayTypeSymbol array)
+            return FindFileLocalTypeName(array.ElementType);
+
+        if (type is IPointerTypeSymbol pointer)
+            return FindFileLocalTypeName(pointer.PointedAtType);
+
+        if (type is INamedTypeSymbol named)
+        {
+            foreach (var argument in named.TypeArguments)
+            {
+                var found = FindFileLocalTypeName(argument);
+                if (found != null)
+                    return found;
+            }
+        }
+
+        return null;
+    }
+
 
 }
