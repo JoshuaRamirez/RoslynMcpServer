@@ -815,8 +815,13 @@ public static class SyntaxGenerationHelper
                 .WithTrailingTrivia(SyntaxFactory.Space));
 
         var modifiers = RefKindParameterModifiers(parameter.RefKind);
-        if (EmitsScopedModifier(parameter))
+        // params spans are implicitly scoped. Emitting both, in this order,
+        // is `scoped params` (CS1001). `params` alone is enough. #1194
+        if (EmitsScopedModifier(parameter) && !parameter.IsParams)
             modifiers = modifiers.Insert(0, SyntaxFactory.Token(SyntaxKind.ScopedKeyword));
+        // Preserve params so the implementing method still matches (CS1501). #1194
+        if (parameter.IsParams)
+            modifiers = modifiers.Add(SyntaxFactory.Token(SyntaxKind.ParamsKeyword));
         if (modifiers.Count > 0)
             syntax = syntax.WithModifiers(modifiers);
 
@@ -833,9 +838,13 @@ public static class SyntaxGenerationHelper
     /// <c>scoped</c> keyword to keep the declared escape scope; dropping it
     /// on an override or implementation is CS8987 (#2404).
     /// <c>ScopedValue</c> covers <c>scoped</c> ref-struct values and the
-    /// implicit scope of <c>params</c> spans (the stub never emits
-    /// <c>params</c>, so the scope must be spelled out). <c>ScopedRef</c>
-    /// covers <c>scoped ref</c> / <c>scoped in</c> / <c>scoped ref readonly</c>;
+    /// implicit scope of <c>params</c> spans. Callers that also emit
+    /// <c>params</c> (the shared <see cref="CreateParameter"/>) must not
+    /// also emit <c>scoped</c>: <c>scoped params</c> is CS1001, and
+    /// <c>params</c> alone is implicitly scoped. Callers that still drop
+    /// <c>params</c> (for example <c>implement_abstract</c>) still use
+    /// this result to spell out <c>scoped</c>. <c>ScopedRef</c> covers
+    /// <c>scoped ref</c> / <c>scoped in</c> / <c>scoped ref readonly</c>;
     /// <c>out</c> is always implicitly scoped, so no keyword is emitted.
     /// </summary>
     internal static bool EmitsScopedModifier(IParameterSymbol parameter) =>
