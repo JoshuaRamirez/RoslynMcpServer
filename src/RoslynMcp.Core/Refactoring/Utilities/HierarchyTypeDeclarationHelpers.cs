@@ -11,7 +11,7 @@ namespace RoslynMcp.Core.Refactoring.Utilities;
 /// Same body as the prior <c>FindTypeDeclaration</c> copies (enum/delegate
 /// in the line set for InvalidSymbolKind). Pull/Push default
 /// <c>stripQualifiedName: true</c> (FQN simpleName strip); ExtractInterface /
-/// GenerateToString pass <c>false</c> (exact identifier text). Intentionally
+/// GenerateToString pass <c>false</c> (no FQN strip; still matches <c>ValueText</c>). Intentionally
 /// separate from <see cref="TypeDeclarationHelpers.FindTypeDeclaration"/>,
 /// which stays <see cref="TypeDeclarationSyntax"/>-only.
 /// </summary>
@@ -64,7 +64,7 @@ internal static class HierarchyTypeDeclarationHelpers
 
         var typeCandidates = root.DescendantNodes()
             .OfType<TypeDeclarationSyntax>()
-            .Where(t => t.Identifier.Text == name)
+            .Where(t => TypeNameMatches(t.Identifier, name))
             .ToList();
 
         // Line set (including column+line) uses BaseTypeDeclarationSyntax
@@ -76,11 +76,11 @@ internal static class HierarchyTypeDeclarationHelpers
         var lineCandidates = line.HasValue
             ? root.DescendantNodes()
                 .OfType<BaseTypeDeclarationSyntax>()
-                .Where(t => t.Identifier.Text == name)
+                .Where(t => TypeNameMatches(t.Identifier, name))
                 .Cast<MemberDeclarationSyntax>()
                 .Concat(root.DescendantNodes()
                     .OfType<DelegateDeclarationSyntax>()
-                    .Where(d => d.Identifier.Text == name))
+                    .Where(d => TypeNameMatches(d.Identifier, name)))
                 .ToList()
             : typeCandidates.Cast<MemberDeclarationSyntax>().ToList();
 
@@ -135,4 +135,12 @@ internal static class HierarchyTypeDeclarationHelpers
             .FirstOrDefault()
             ?? typeCandidates.FirstOrDefault();
     }
+    /// <summary>
+    /// Matches a type identifier to <paramref name="typeName"/> using
+    /// <c>ValueText</c> and <see cref="SyntaxIdentifierValidation.NormalizeIdentifier"/>
+    /// so <c>Item</c> and <c>@Item</c> both find <c>@Item</c> (#3648).
+    /// </summary>
+    private static bool TypeNameMatches(SyntaxToken identifier, string typeName) =>
+        SyntaxIdentifierValidation.NormalizeIdentifier(identifier.ValueText)
+            == SyntaxIdentifierValidation.NormalizeIdentifier(typeName);
 }
