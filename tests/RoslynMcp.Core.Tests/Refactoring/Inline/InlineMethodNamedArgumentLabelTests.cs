@@ -1,4 +1,6 @@
+using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
+using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Inline;
 using RoslynMcp.Core.Workspace;
 using Xunit;
@@ -8,6 +10,9 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 /// <summary>
 /// Regression tests for #3650: inlining a method whose body passes a
 /// parameter as a named argument (<c>Other(x: x)</c>) threw 4003.
+/// NameColon labels are not parameter uses, so a side-effecting
+/// argument used only as a label is refused, and <c>Other(x: x)</c>
+/// at <c>Use(Get())</c> inlines to <c>Other(x: Get())</c>.
 /// </summary>
 public class InlineMethodNamedArgumentLabelTests
 {
@@ -59,6 +64,62 @@ public class InlineMethodNamedArgumentLabelTests
         Assert.True(result.Success, result.Error?.Message);
         var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
         Assert.Equal("public int Run() => Other(3);", UseLine(after));
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_NamedArgumentLabelOnly_SideEffectingArgument_Throws()
+    {
+        const string source = """
+            public class Worker
+            {
+                public static int Get() => 1;
+                public int Use(int x) => Other(x: 1);
+                public int Other(int x) => x + 1;
+                public int Run() => Use(Get());
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "RoslynMcpInlineNamedArgUnused_");
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Use"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotInlineSideEffects, ex.ErrorCode);
+        Assert.Equal(
+            "Cannot inline method 'Use': argument for 'x' has side effects and is not used exactly once.",
+            ex.Message);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_NamedArgumentLabelAndValue_SubstitutesSideEffectingArgument()
+    {
+        const string source = """
+            public class Worker
+            {
+                public static int Get() => 1;
+                public int Use(int x) => Other(x: x);
+                public int Other(int x) => x + 1;
+                public int Run() => Use(Get());
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "RoslynMcpInlineNamedArgOnce_");
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Use"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal("public int Run() => Other(x: Get());", UseLine(after));
+        Assert.DoesNotContain("Other(Get(): Get())", after, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
