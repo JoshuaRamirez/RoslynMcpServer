@@ -1,4 +1,6 @@
+using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
+using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Inline;
 using RoslynMcp.Core.Workspace;
 using Xunit;
@@ -7,7 +9,11 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 
 /// <summary>
 /// Regression tests for #3651: inlining a params method substituted
-/// only the first argument, dropping the rest.
+/// only the first argument, dropping the rest. Normal-form arguments
+/// (<c>null</c>, collection expressions, a <c>string[]</c> passed to
+/// <c>params object[]</c>) are passed through; expanded generic calls
+/// emit the constructed element type; expanded params collections are
+/// refused with <see cref="ErrorCodes.InvalidSelection"/>.
 /// </summary>
 public class InlineMethodParamsArgumentsTests
 {
@@ -89,6 +95,8 @@ public class InlineMethodParamsArgumentsTests
         var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
         Assert.Contains("return nums.Length;", after, StringComparison.Ordinal);
         Assert.DoesNotContain("new int[] { nums }", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("new int[] {nums}", after, StringComparison.Ordinal);
+        Assert.Equal("return nums.Length;", ReturnLine(after));
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
@@ -116,6 +124,238 @@ public class InlineMethodParamsArgumentsTests
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
+    [SkippableFact]
+    public async Task InlineMethod_ParamsNullArgument_IntArray_PassesNullThrough()
+    {
+        const string source = """
+            public class Worker
+            {
+                public int Sum(params int[] values) => Identity(values);
+                public int Identity(int[] values) => values?.Length ?? 0;
+                public int Run() => Sum(null);
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "RoslynMcpInlineParamsNullInt_");
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Sum"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal("public int Run() => Identity(null);", UseLine(after));
+        Assert.DoesNotContain("new int[] { null }", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ParamsNullArgument_StringArray_PassesNullThrough()
+    {
+        const string source = """
+            public class Worker
+            {
+                public int Sum(params string[] values) => Identity(values);
+                public int Identity(string[] values) => values?.Length ?? 0;
+                public int Run() => Sum(null);
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "RoslynMcpInlineParamsNullStr_");
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Sum"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal("public int Run() => Identity(null);", UseLine(after));
+        Assert.DoesNotContain("new string[] { null }", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ParamsCollectionExpression_PassesTheCollectionThrough()
+    {
+        const string source = """
+            public class Worker
+            {
+                public int Sum(params int[] values) => Identity(values);
+                public int Identity(int[] values) => values.Length;
+                public int Run() => Sum([1, 2, 3]);
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "RoslynMcpInlineParamsCollExpr_");
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Sum"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal("public int Run() => Identity([1, 2, 3]);", UseLine(after));
+        Assert.DoesNotContain("new int[] { [1, 2, 3] }", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ParamsStringArrayPassedToObjectArray_PassesTheArrayThrough()
+    {
+        const string source = """
+            public class Worker
+            {
+                public int Sum(params object[] values) => Identity(values);
+                public int Identity(object[] values) => values.Length;
+                public int Run()
+                {
+                    string[] arr = new[] { "a" };
+                    return Sum(arr);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "RoslynMcpInlineParamsStrToObj_");
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Sum"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal("return Identity(arr);", ReturnLine(after));
+        Assert.DoesNotContain("new object[] { arr }", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ParamsGenericCount_EmitsConstructedElementType()
+    {
+        const string source = """
+            public class Worker
+            {
+                public int Count<T>(params T[] values) => values.Length;
+                public int Run() => Count(1, 2);
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "RoslynMcpInlineParamsGeneric_");
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Count"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal("public int Run() => new int[] { 1, 2 }.Length;", UseLine(after));
+        Assert.DoesNotContain("new T[]", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ParamsConstructedGenericType_EmitsConstructedElementType()
+    {
+        const string source = """
+            public class Box<T>
+            {
+                public static int Count(params T[] values) => values.Length;
+            }
+
+            public class Worker
+            {
+                public int Run() => Box<int>.Count(1, 2);
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "RoslynMcpInlineParamsBox_");
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Count"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal("public int Run() => new int[] { 1, 2 }.Length;", UseLine(after));
+        Assert.DoesNotContain("new T[]", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ParamsListExpanded_ThrowsInvalidSelection()
+    {
+        await AssertExpandedParamsCollectionRefusedAsync(
+            """
+            using System.Collections.Generic;
+
+            public class Worker
+            {
+                public int Count(params List<int> values) => values.Count;
+                public int Run() => Count(1, 2, 3);
+            }
+            """,
+            "RoslynMcpInlineParamsList_",
+            "List<int>");
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ParamsSpanExpanded_ThrowsInvalidSelection()
+    {
+        await AssertExpandedParamsCollectionRefusedAsync(
+            """
+            using System;
+
+            public class Worker
+            {
+                public int Count(params Span<int> values) => values.Length;
+                public int Run() => Count(1, 2, 3);
+            }
+            """,
+            "RoslynMcpInlineParamsSpan_",
+            "Span<int>");
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ParamsReadOnlySpanExpanded_ThrowsInvalidSelection()
+    {
+        await AssertExpandedParamsCollectionRefusedAsync(
+            """
+            using System;
+
+            public class Worker
+            {
+                public int Count(params ReadOnlySpan<int> values) => values.Length;
+                public int Run() => Count(1, 2, 3);
+            }
+            """,
+            "RoslynMcpInlineParamsRos_",
+            "ReadOnlySpan<int>");
+    }
+
+    private static async Task AssertExpandedParamsCollectionRefusedAsync(
+        string source, string prefix, string typeDisplay)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source, prefix);
+        var operation = new InlineMethodOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new InlineMethodParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Count"
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidSelection, ex.ErrorCode);
+        Assert.Equal(
+            $"Cannot inline method 'Count': expanded params parameter 'values' has a non-array type '{typeDisplay}' and cannot be inlined.",
+            ex.Message);
+    }
+
     private static string Normalize(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);
 
     private static string UseLine(string after) =>
@@ -123,6 +363,12 @@ public class InlineMethodParamsArgumentsTests
             .Select(line => line.Trim())
             .FirstOrDefault(line => line.Contains(" Use(", StringComparison.Ordinal)
                 || line.Contains(" Run(", StringComparison.Ordinal))!;
+
+    private static string ReturnLine(string after) =>
+        after.Split('\n')
+            .Select(line => line.Trim())
+            .FirstOrDefault(line => line.StartsWith("return ", StringComparison.Ordinal))!;
+
 
     private sealed class TempWorkspace : IAsyncDisposable
     {
@@ -142,6 +388,7 @@ public class InlineMethodParamsArgumentsTests
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
                     <TargetFramework>net9.0</TargetFramework>
+                    <LangVersion>latest</LangVersion>
                     <Nullable>enable</Nullable>
                     <ImplicitUsings>disable</ImplicitUsings>
                     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>

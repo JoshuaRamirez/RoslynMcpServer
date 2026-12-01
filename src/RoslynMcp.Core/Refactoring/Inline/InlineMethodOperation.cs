@@ -1324,10 +1324,14 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     {
         var map = new Dictionary<string, ExpressionSyntax>(StringComparer.Ordinal);
         var arguments = invocation.ArgumentList.Arguments;
+        var invocationOperation = GetInvocationOperation(invocation, model, cancellationToken);
+        // Prefer the constructed target (Count<T>(1, 2) => T[] is int[]) so
+        // expanded params arrays are emitted with a bound element type.
+        var constructedMethod = invocationOperation?.TargetMethod ?? methodSymbol;
 
-        for (var i = 0; i < methodSymbol.Parameters.Length; i++)
+        for (var i = 0; i < constructedMethod.Parameters.Length; i++)
         {
-            var parameter = methodSymbol.Parameters[i];
+            var parameter = constructedMethod.Parameters[i];
             ArgumentSyntax? argument = null;
 
             foreach (var candidate in arguments)
@@ -1342,27 +1346,15 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
             if (parameter.IsParams && argument == null)
             {
-                var rest = arguments
-                    .Skip(i)
-                    .Where(candidate => candidate.NameColon == null)
-                    .ToList();
-                if (rest.Count == 1 &&
-                    IsParamsArrayArgument(rest[0], parameter, model, cancellationToken))
-                {
-                    map[parameter.Name] = rest[0].Expression;
-                }
-                else if (rest.Count > 0)
-                {
-                    map[parameter.Name] = CreateParamsArrayExpression(parameter, rest);
-                }
-                else
-                {
-                    var defaultSyntax = methodSyntax.ParameterList.Parameters
-                        .FirstOrDefault(p => ParameterIdentifierMatches(p.Identifier, parameter.Name))?
-                        .Default?.Value;
-                    map[parameter.Name] = defaultSyntax ?? CreateParamsArrayExpression(parameter, []);
-                }
-
+                map[parameter.Name] = MapParamsArgument(
+                    methodSyntax,
+                    constructedMethod,
+                    parameter,
+                    invocation,
+                    arguments,
+                    i,
+                    invocationOperation,
+                    model);
                 continue;
             }
 
@@ -1386,43 +1378,149 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         return map;
     }
 
-    private static bool IsParamsArrayArgument(
-        ArgumentSyntax argument,
+    /// <summary>
+    /// Maps a params parameter from the call site. Uses
+    /// <see cref="IArgumentOperation.ArgumentKind"/> so normal form
+    /// (<c>Explicit</c>: <c>Sum(null)</c>, <c>Sum([1, 2, 3])</c>, a
+    /// <c>string[]</c> passed to <c>params object[]</c>) is passed
+    /// through, and expanded form (<c>ParamArray</c>) is wrapped as
+    /// <c>new T[] { ... }</c>. Expanded non-array params collections
+    /// (<c>ParamCollection</c>) are refused. #3651
+    /// </summary>
+    private static ExpressionSyntax MapParamsArgument(
+        MethodDeclarationSyntax methodSyntax,
+        IMethodSymbol methodSymbol,
         IParameterSymbol parameter,
+        InvocationExpressionSyntax invocation,
+        SeparatedSyntaxList<ArgumentSyntax> arguments,
+        int parameterIndex,
+        IInvocationOperation? invocationOperation,
+        SemanticModel model)
+    {
+        var rest = arguments
+            .Skip(parameterIndex)
+            .Where(candidate => candidate.NameColon == null)
+            .ToList();
+        var argumentOperation = FindArgumentOperation(invocationOperation, parameter);
+
+        if (argumentOperation == null)
+        {
+            throw new RefactoringException(
+                ErrorCodes.RoslynError,
+                $"Could not determine the params argument kind for '{parameter.Name}' at a call site of '{methodSymbol.Name}'.");
+        }
+
+        switch (argumentOperation.ArgumentKind)
+        {
+            case ArgumentKind.Explicit:
+                if (rest.Count == 1)
+                    return rest[0].Expression;
+                if (argumentOperation.Syntax is ArgumentSyntax explicitArgument)
+                    return explicitArgument.Expression;
+                if (argumentOperation.Syntax is ExpressionSyntax explicitExpression)
+                    return explicitExpression;
+                throw new RefactoringException(
+                    ErrorCodes.RoslynError,
+                    $"Could not read the explicit params argument for '{parameter.Name}' at a call site of '{methodSymbol.Name}'.");
+
+            case ArgumentKind.ParamArray:
+                return CreateParamsArrayExpression(methodSymbol, parameter, rest, invocation, model);
+
+            case ArgumentKind.DefaultValue:
+                var defaultSyntax = methodSyntax.ParameterList.Parameters
+                    .FirstOrDefault(p => ParameterIdentifierMatches(p.Identifier, parameter.Name))?
+                    .Default?.Value;
+                return defaultSyntax ?? CreateParamsArrayExpression(methodSymbol, parameter, [], invocation, model);
+
+            case ArgumentKind.ParamCollection:
+                throw CreateUnsupportedParamsCollectionException(methodSymbol, parameter);
+
+            default:
+                if (parameter.Type is not IArrayTypeSymbol)
+                    throw CreateUnsupportedParamsCollectionException(methodSymbol, parameter);
+
+                return CreateParamsArrayExpression(methodSymbol, parameter, rest, invocation, model);
+        }
+    }
+
+    private static IInvocationOperation? GetInvocationOperation(
+        InvocationExpressionSyntax invocation,
         SemanticModel model,
         CancellationToken cancellationToken)
     {
-        if (argument.Expression is ArrayCreationExpressionSyntax or ImplicitArrayCreationExpressionSyntax)
-            return true;
-
+        var node = invocation;
         // The rewriter may visit a rematched tree that is not the one
-        // this SemanticModel is bound to. Only call GetTypeInfo on the
-        // original tree; otherwise treat a lone non-array expression as
-        // an expanded element (the expanded-args path wraps it).
-        if (argument.SyntaxTree != model.SyntaxTree)
-            return false;
+        // this SemanticModel is bound to. Rematch by span before
+        // GetOperation, which requires a node from the model's tree.
+        if (invocation.SyntaxTree != model.SyntaxTree)
+        {
+            node = RematchInvocation(model.SyntaxTree.GetRoot(cancellationToken), invocation.Span);
+            if (node == null)
+                return null;
+        }
 
-        var type = model.GetTypeInfo(argument.Expression, cancellationToken).Type;
-        return type != null && SymbolEqualityComparer.Default.Equals(type, parameter.Type);
+        return model.GetOperation(node, cancellationToken) as IInvocationOperation;
     }
 
-    private static readonly SymbolDisplayFormat ParamsElementDisplayFormat = new(
-        globalNamespaceStyle: SymbolDisplayGlobalNamespaceStyle.Omitted,
-        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
-        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
-        miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
+    private static IArgumentOperation? FindArgumentOperation(
+        IInvocationOperation? invocationOperation,
+        IParameterSymbol parameter)
+    {
+        if (invocationOperation == null)
+            return null;
+
+        foreach (var argument in invocationOperation.Arguments)
+        {
+            if (argument.Parameter is not { } candidate)
+                continue;
+
+            if (SymbolEqualityComparer.Default.Equals(candidate, parameter) ||
+                SymbolEqualityComparer.Default.Equals(candidate.OriginalDefinition, parameter.OriginalDefinition))
+            {
+                return argument;
+            }
+        }
+
+        return invocationOperation.Arguments.FirstOrDefault(
+            argument => argument.Parameter is { } candidate &&
+                        string.Equals(candidate.Name, parameter.Name, StringComparison.Ordinal));
+    }
 
     private static ExpressionSyntax CreateParamsArrayExpression(
+        IMethodSymbol methodSymbol,
         IParameterSymbol parameter,
-        IReadOnlyList<ArgumentSyntax> arguments)
+        IReadOnlyList<ArgumentSyntax> arguments,
+        InvocationExpressionSyntax invocation,
+        SemanticModel model)
     {
-        var elementType = parameter.Type is IArrayTypeSymbol array
-            ? array.ElementType
-            : parameter.Type;
-        var typeText = elementType.ToDisplayString(ParamsElementDisplayFormat);
+        if (parameter.Type is not IArrayTypeSymbol arrayType)
+            throw CreateUnsupportedParamsCollectionException(methodSymbol, parameter);
+
+        var typeText = ToMinimallyQualifiedTypeName(arrayType.ElementType, invocation, model);
         var items = string.Join(", ", arguments.Select(argument => argument.Expression.ToFullString().Trim()));
         var parsed = SyntaxFactory.ParseExpression($"new {typeText}[] {{ {items} }}");
         return parsed.WithoutTrivia();
+    }
+
+    private static RefactoringException CreateUnsupportedParamsCollectionException(
+        IMethodSymbol methodSymbol,
+        IParameterSymbol parameter)
+    {
+        var typeText = parameter.Type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat);
+        return new RefactoringException(
+            ErrorCodes.InvalidSelection,
+            $"Cannot inline method '{methodSymbol.Name}': expanded params parameter '{parameter.Name}' has a non-array type '{typeText}' and cannot be inlined.");
+    }
+
+    private static string ToMinimallyQualifiedTypeName(
+        ITypeSymbol type,
+        InvocationExpressionSyntax invocation,
+        SemanticModel model)
+    {
+        if (invocation.SyntaxTree == model.SyntaxTree)
+            return type.ToMinimalDisplayString(model, invocation.SpanStart);
+
+        return type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat);
     }
 
 
