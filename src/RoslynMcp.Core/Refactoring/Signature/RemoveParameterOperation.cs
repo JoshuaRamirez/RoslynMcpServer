@@ -19,7 +19,8 @@ namespace RoslynMcp.Core.Refactoring.Signature;
 /// and interface implementations.
 /// Optional <c>allFiles</c> walks every C# document (or the optional single
 /// <c>sourceFile</c>) and removes the named parameter from every eligible method,
-/// skipping ineligible methods rather than throwing.
+/// ordinary constructor, and local function (not primary constructors),
+/// skipping ineligible hosts rather than throwing.
 /// </summary>
 public sealed class RemoveParameterOperation : RefactoringOperationBase<RemoveParameterParams>
 {
@@ -220,7 +221,8 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
     /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
     /// document filter as <c>AddParameterOperation.ExecuteAllFilesAsync</c>)
     /// and removes <paramref name="params"/>.ParameterName from every eligible
-    /// <see cref="MethodDeclarationSyntax"/>. Optional <c>sourceFile</c> limits
+    /// method, ordinary constructor, and local function (not primary constructors).
+    /// Optional <c>sourceFile</c> limits
     /// via <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Linked multi-project views of
     /// the same path are skipped rather than coalescing (same contract as
     /// <c>SafeDeleteOperation.ExecuteAllFilesAsync</c> / add_parameter allFiles);
@@ -1072,11 +1074,19 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 if (model == null)
                     continue;
 
+                var searchRoots = new List<SyntaxNode>();
                 var body = GetBodyUsageRoot(method, syntax);
-                if (body == null)
+                if (body != null)
+                    searchRoots.Add(body);
+                // A constructor parameter used only in : base(...) / : this(...)
+                // is still a use. GetBody searches only the body. #3652
+                if (syntax is ConstructorDeclarationSyntax { Initializer: { } initializer })
+                    searchRoots.Add(initializer);
+                if (searchRoots.Count == 0)
                     continue;
 
-                foreach (var identifier in body.DescendantNodes().OfType<IdentifierNameSyntax>())
+                foreach (var identifier in searchRoots
+                    .SelectMany(root => root.DescendantNodes().OfType<IdentifierNameSyntax>()))
                 {
                     // NameColon labels in new C(unused: 2) / : this(unused: 0)
                     // bind to the parameter but are call-site argument names,
