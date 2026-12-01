@@ -1770,6 +1770,18 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             _parameterMap = parameterMap;
         }
 
+        public override SyntaxNode? VisitInvocationExpression(InvocationExpressionSyntax node)
+        {
+            // nameof(x) is a compile-time name, not a value. Substituting
+            // only the argument would leave nameof("x") / nameof(3) (CS0182).
+            // Replace the whole nameof(...) with the string it would have
+            // produced. #3629
+            if (TryGetNameOfParameterLiteral(node, out var literal))
+                return literal.WithTriviaFrom(node);
+
+            return base.VisitInvocationExpression(node);
+        }
+
         public override SyntaxNode? VisitIdentifierName(IdentifierNameSyntax node)
         {
             if (!_parameterMap.TryGetValue(
@@ -1792,6 +1804,28 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             }
 
             return replacement.WithoutTrivia().WithTriviaFrom(node);
+        }
+
+        private bool TryGetNameOfParameterLiteral(
+            InvocationExpressionSyntax node,
+            out LiteralExpressionSyntax literal)
+        {
+            literal = null!;
+            if (node.Expression is not IdentifierNameSyntax { Identifier.ValueText: "nameof" })
+                return false;
+            if (node.ArgumentList.Arguments.Count != 1)
+                return false;
+            if (node.ArgumentList.Arguments[0].Expression is not IdentifierNameSyntax name)
+                return false;
+
+            var parameterName = SyntaxIdentifierValidation.NormalizeIdentifier(name.Identifier.ValueText);
+            if (!_parameterMap.ContainsKey(parameterName))
+                return false;
+
+            literal = SyntaxFactory.LiteralExpression(
+                SyntaxKind.StringLiteralExpression,
+                SyntaxFactory.Literal(parameterName));
+            return true;
         }
     }
 }
