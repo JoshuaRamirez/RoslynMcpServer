@@ -68,7 +68,7 @@ This document tracks the completion status of all tasks required for public GitH
   - Triggered on GitHub releases
   - Manual workflow dispatch option
   - Builds and tests before publishing
-  - Publishes to NuGet.org (requires NUGET_API_KEY secret)
+  - Publishes to NuGet.org via NuGet Trusted Publishing (OIDC); `NuGet/login@v1` issues a short-lived `NUGET_API_KEY`
   - Uploads packages as artifacts
 
 ## ✅ Phase 4: Code Quality Fixes (COMPLETE)
@@ -112,8 +112,10 @@ This document tracks the completion status of all tasks required for public GitH
    - Require status checks to pass (build, quality)
    - Require branches to be up to date
 
-6. **Add GitHub secrets** (for NuGet publishing):
-   - `NUGET_API_KEY` - Your NuGet.org API key
+6. **Configure NuGet Trusted Publishing** (OIDC), not a stored `NUGET_API_KEY` repo secret:
+   - `publish.yml` requests `id-token: write`, logs in with `NuGet/login@v1`, and pushes with the short-lived `NUGET_API_KEY` from that step
+   - `NuGet/login@v1` requires a `user` input (this repository's workflow uses `user: JoshuaRamirez`)
+   - On [nuget.org](https://www.nuget.org/), sign in and create a trusted-publishing policy for this GitHub repository (`JoshuaRamirez/RoslynMcpServer`) and the `publish.yml` workflow. The action has no policy input; the policy is configured on nuget.org (account or organization Trusted Publishing settings).
 
 7. **Create initial release**:
    - Tag: `v0.1.0`
@@ -142,7 +144,7 @@ This document tracks the completion status of all tasks required for public GitH
 - Create GitHub repository
 - Configure repository settings
 - Set up branch protection
-- Add NuGet API key secret
+- Create a nuget.org trusted-publishing policy for this repository and `publish.yml`
 - Create initial release
 
 ## 🎯 Ready for Git Init

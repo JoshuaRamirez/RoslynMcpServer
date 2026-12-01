@@ -733,6 +733,11 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
     /// </summary>
     internal static bool HasSimpleNameConflict(ISymbol symbol, string newName)
     {
+        // ValueText / ISymbol.Name do not include a leading `@`, so
+        // NewName "@x" must be normalized or an existing `@x` (or `x`)
+        // is missed and the write fails with CS0128 (#3580).
+        newName = SyntaxIdentifierValidation.NormalizeIdentifier(newName);
+
         if (IsMethodScopedSymbol(symbol))
             return HasMethodScopeNameConflict(symbol, newName);
 

@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Operations;
 using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
@@ -977,6 +978,21 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 var invocation = FindInvokedCall(node, location.Location.SourceSpan);
                 if (invocation == null)
                 {
+                    // nameof(Ping) as the nameof *operator* binds to the name,
+                    // not to a method-group use of this overload. Skip it when
+                    // another same-named member remains and is accessible at
+                    // this nameof site; otherwise still refuse so nameof does
+                    // not become CS0103 / CS0122. A user-defined nameof(...)
+                    // method is a real method-group argument and must not be
+                    // skipped. #3579
+                    var nameofModel = await document.GetSemanticModelAsync(cancellationToken)
+                        ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not get semantic model.");
+                    if (IsNameOfOperatorArgument(node, nameofModel, cancellationToken) &&
+                        HasRemainingSameNameMember(methodSymbol, nameofModel, node, cancellationToken))
+                    {
+                        continue;
+                    }
+
                     throw new RefactoringException(
                         ErrorCodes.InvalidSelection,
                         $"Method '{methodSymbol.Name}' is used as a method group or non-invocation reference and cannot be inlined.");
@@ -1032,10 +1048,136 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     }
 
 
-    private static bool IsMethodDeclarationIdentifierReference(
+    /// <summary>
+    /// True when <paramref name="node"/> sits in a <c>nameof(...)</c>
+    /// operator argument. Binds with the semantic model so a user-defined
+    /// <c>nameof</c> method is not treated as the operator.
+    /// </summary>
+    private static bool IsNameOfOperatorArgument(
         SyntaxNode node,
-        Location location,
-        string methodName)
+        SemanticModel model,
+        CancellationToken cancellationToken)
+    {
+        foreach (var invocation in node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>())
+        {
+            if (model.GetOperation(invocation, cancellationToken) is INameOfOperation)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="method"/>'s containing type still has another
+    /// member of the same name that is accessible at <paramref name="nameofSite"/>,
+    /// so a <c>nameof</c> of that name stays valid after this method is removed.
+    /// </summary>
+    private static bool HasRemainingSameNameMember(
+        IMethodSymbol method,
+        SemanticModel model,
+        SyntaxNode nameofSite,
+        CancellationToken cancellationToken)
+    {
+        var containingType = method.ContainingType;
+        if (containingType == null)
+            return false;
+
+        var within = GetNameOfContainingType(model, nameofSite, cancellationToken);
+        var throughType = GetNameOfThroughType(model, nameofSite, cancellationToken);
+
+        foreach (var member in containingType.GetMembers(method.Name))
+        {
+            if (SymbolEqualityComparer.Default.Equals(member, method))
+                continue;
+            if (member.OriginalDefinition is IMethodSymbol other &&
+                SymbolEqualityComparer.Default.Equals(other.OriginalDefinition, method.OriginalDefinition))
+            {
+                continue;
+            }
+
+            // throughType captures the protected-instance qualifier rule
+            // (CS1540): nameof(C.Ping) / nameof(b.Ping) inside Derived : C
+            // cannot see protected Ping() on C. Simple names and this.Ping
+            // pass throughType: null. #3579
+            if (within != null
+                ? model.Compilation.IsSymbolAccessibleWithin(member, within, throughType)
+                : model.IsAccessible(nameofSite.Span.Start, member))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The type that encloses the <c>nameof</c> site, used as the
+    /// <c>within</c> argument to <see cref="Compilation.IsSymbolAccessibleWithin(ISymbol, ISymbol, ITypeSymbol?)"/>.
+    /// </summary>
+    private static ISymbol? GetNameOfContainingType(
+        SemanticModel model,
+        SyntaxNode nameofSite,
+        CancellationToken cancellationToken)
+    {
+        for (var symbol = model.GetEnclosingSymbol(nameofSite.Span.Start, cancellationToken);
+             symbol != null;
+             symbol = symbol.ContainingSymbol)
+        {
+            if (symbol is INamedTypeSymbol type)
+                return type;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The receiver type of a qualified <c>nameof</c> argument, or
+    /// <see langword="null"/> for a simple name or <c>this.Ping</c> /
+    /// <c>base.Ping</c>.
+    /// </summary>
+    private static ITypeSymbol? GetNameOfThroughType(
+        SemanticModel model,
+        SyntaxNode nameofSite,
+        CancellationToken cancellationToken)
+    {
+        foreach (var invocation in nameofSite.AncestorsAndSelf().OfType<InvocationExpressionSyntax>())
+        {
+            if (model.GetOperation(invocation, cancellationToken) is not INameOfOperation)
+                continue;
+
+            if (invocation.ArgumentList.Arguments.Count != 1)
+                return null;
+
+            var argument = invocation.ArgumentList.Arguments[0].Expression;
+            if (argument is not MemberAccessExpressionSyntax memberAccess)
+                return null;
+
+            var receiver = memberAccess.Expression;
+            if (receiver is ThisExpressionSyntax or BaseExpressionSyntax)
+                return null;
+
+            var type = model.GetTypeInfo(receiver, cancellationToken).Type;
+            if (type != null)
+                return type;
+
+            return model.GetSymbolInfo(receiver, cancellationToken).Symbol switch
+            {
+                ITypeSymbol typeSymbol => typeSymbol,
+                ILocalSymbol local => local.Type,
+                IParameterSymbol parameter => parameter.Type,
+                IFieldSymbol field => field.Type,
+                IPropertySymbol property => property.Type,
+                _ => null
+            };
+        }
+
+        return null;
+    }
+
+    private static bool IsMethodDeclarationIdentifierReference(
+    SyntaxNode node,
+    Location location,
+    string methodName)
     {
         var methodDecl = node.AncestorsAndSelf().OfType<MethodDeclarationSyntax>().FirstOrDefault();
         if (methodDecl == null || methodDecl.Identifier.Text != methodName)
