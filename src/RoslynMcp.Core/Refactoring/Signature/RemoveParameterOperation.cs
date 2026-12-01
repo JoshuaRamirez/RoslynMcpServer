@@ -150,6 +150,11 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 $"Parameter '{@params.ParameterName}' is used in the method body in a way that cannot be replaced without leaving the solution uncompilable.");
         }
 
+        if (TryGetCallerArgumentExpressionConflict(relatedMethods, removeIndex, @params.ParameterName, out var caeMessage))
+        {
+            throw new RefactoringException(ErrorCodes.CompilationError, caeMessage);
+        }
+
         foreach (var usage in bodyUsages)
             DocumentEditableHelpers.ValidateDocumentIsEditable(usage.Document, Context.Workspace);
 
@@ -483,6 +488,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             return null;
 
         if (bodyUsages.Any(u => !u.CanReplaceWithDefault))
+            return null;
+
+        if (TryGetCallerArgumentExpressionConflict(relatedMethods, removeIndex, @params.ParameterName, out _))
             return null;
 
         foreach (var usage in bodyUsages)
@@ -961,6 +969,66 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
         return parameter.Type.ToDisplayString();
     }
+
+    /// <summary>
+    /// True when a remaining parameter has <c>[CallerArgumentExpression("removed")]</c>
+    /// (string literal or <c>nameof</c>) naming the parameter at
+    /// <paramref name="removeIndex"/>. Removing it would leave CS8963 / drop the
+    /// compiler-supplied caller text at runtime (#3205).
+    /// </summary>
+    internal static bool TryGetCallerArgumentExpressionConflict(
+        IEnumerable<IMethodSymbol> methods,
+        int removeIndex,
+        string removedName,
+        out string message)
+    {
+        message = string.Empty;
+        foreach (var method in methods)
+        {
+            if (method.Parameters.Length <= removeIndex)
+                continue;
+
+            var nameAtIndex = method.Parameters[removeIndex].Name;
+            foreach (var parameter in method.Parameters)
+            {
+                if (parameter.Ordinal == removeIndex)
+                    continue;
+                if (!ParameterHasCallerArgumentExpression(parameter, nameAtIndex)
+                    && !ParameterHasCallerArgumentExpression(parameter, removedName))
+                {
+                    continue;
+                }
+
+                message =
+                    $"Cannot remove parameter '{nameAtIndex}' because parameter '{parameter.Name}' has [CallerArgumentExpression(\"{nameAtIndex}\")]; removing it would silently drop the compiler-supplied caller argument text.";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ParameterHasCallerArgumentExpression(IParameterSymbol parameter, string targetName)
+    {
+        foreach (var attribute in parameter.GetAttributes())
+        {
+            if (!IsCallerArgumentExpressionAttribute(attribute.AttributeClass))
+                continue;
+            if (attribute.ConstructorArguments is [{ Value: string name }] && name == targetName)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsCallerArgumentExpressionAttribute(INamedTypeSymbol? type) =>
+        type is
+        {
+            Name: "CallerArgumentExpressionAttribute",
+            ContainingNamespace.Name: "CompilerServices",
+            ContainingNamespace.ContainingNamespace.Name: "Runtime",
+            ContainingNamespace.ContainingNamespace.ContainingNamespace.Name: "System"
+        };
 
     private static async Task EnsureNoNewCompilationErrorsAsync(
         Solution original,
