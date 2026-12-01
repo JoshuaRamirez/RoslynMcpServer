@@ -442,6 +442,7 @@ public static class SyntaxGenerationHelper
         var returnType = SyntaxFactory.ParseTypeName(method.ReturnType.ToDisplayString());
 
         var methodDecl = SyntaxFactory.MethodDeclaration(returnType, method.Name)
+            .WithAttributeLists(UnscopedRefAttributeLists(method))
             .WithParameterList(SyntaxFactory.ParameterList(SyntaxFactory.SeparatedList(parameters)))
             .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
 
@@ -462,20 +463,28 @@ public static class SyntaxGenerationHelper
 
         if (property.GetMethod != null)
         {
-            accessors.Add(SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)));
+            accessors.Add(WithOptionalUnscopedRef(
+                SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
+                    .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)),
+                property,
+                property.GetMethod));
         }
 
         if (property.SetMethod != null)
         {
-            accessors.Add(SyntaxFactory.AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
-                .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)));
+            accessors.Add(WithOptionalUnscopedRef(
+                SyntaxFactory.AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
+                    .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)),
+                property.SetMethod));
         }
 
-        return SyntaxFactory.PropertyDeclaration(
+        var propertyDecl = SyntaxFactory.PropertyDeclaration(
                 SyntaxFactory.ParseTypeName(property.Type.ToDisplayString()),
                 property.Name)
             .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors)));
+        if (HasUnscopedRef(property))
+            propertyDecl = propertyDecl.WithAttributeLists(UnscopedRefAttributeLists(property));
+        return propertyDecl;
     }
 
     /// <summary>
@@ -492,8 +501,11 @@ public static class SyntaxGenerationHelper
 
         if (IsPublicInterfaceAccessor(indexer.GetMethod))
         {
-            accessors.Add(SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)));
+            accessors.Add(WithOptionalUnscopedRef(
+                SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
+                    .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)),
+                indexer,
+                indexer.GetMethod));
         }
 
         if (IsPublicInterfaceAccessor(indexer.SetMethod))
@@ -501,8 +513,10 @@ public static class SyntaxGenerationHelper
             var kind = indexer.SetMethod!.IsInitOnly
                 ? SyntaxKind.InitAccessorDeclaration
                 : SyntaxKind.SetAccessorDeclaration;
-            accessors.Add(SyntaxFactory.AccessorDeclaration(kind)
-                .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)));
+            accessors.Add(WithOptionalUnscopedRef(
+                SyntaxFactory.AccessorDeclaration(kind)
+                    .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)),
+                indexer.SetMethod));
         }
 
         if (accessors.Count == 0)
@@ -517,6 +531,46 @@ public static class SyntaxGenerationHelper
 
     private static bool IsPublicInterfaceAccessor(IMethodSymbol? accessor) =>
         accessor is { DeclaredAccessibility: Accessibility.Public };
+
+    /// <summary>
+    /// Copies <c>[UnscopedRef]</c> onto a generated interface member or accessor
+    /// so a struct implementation that already has the attribute does not fail
+    /// CS9102 (#3192).
+    /// </summary>
+    private static AccessorDeclarationSyntax WithOptionalUnscopedRef(
+        AccessorDeclarationSyntax accessor,
+        params ISymbol?[] sources)
+    {
+        var source = sources.FirstOrDefault(HasUnscopedRef);
+        return source == null ? accessor : accessor.WithAttributeLists(UnscopedRefAttributeLists(source));
+    }
+
+    private static SyntaxList<AttributeListSyntax> UnscopedRefAttributeLists(ISymbol symbol)
+    {
+        if (!HasUnscopedRef(symbol))
+            return default;
+
+        return SyntaxFactory.SingletonList(
+            SyntaxFactory.AttributeList(
+                SyntaxFactory.SingletonSeparatedList(
+                    SyntaxFactory.Attribute(
+                        SyntaxFactory.ParseName("System.Diagnostics.CodeAnalysis.UnscopedRef")))));
+    }
+
+    internal static bool HasUnscopedRef(ISymbol? symbol)
+    {
+        if (symbol == null)
+            return false;
+
+        return symbol.GetAttributes().Any(attribute =>
+            attribute.AttributeClass is
+            {
+                Name: "UnscopedRefAttribute",
+                ContainingNamespace.Name: "CodeAnalysis",
+                ContainingNamespace.ContainingNamespace.Name: "Diagnostics",
+                ContainingNamespace.ContainingNamespace.ContainingNamespace.Name: "System"
+            });
+    }
 
     private static EventDeclarationSyntax CreateInterfaceEvent(IEventSymbol eventSymbol)
     {
