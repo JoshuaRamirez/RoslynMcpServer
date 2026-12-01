@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
 namespace RoslynMcp.Core.Refactoring.Utilities;
@@ -53,4 +54,13 @@ internal static class SyntaxIdentifierValidation
     /// </summary>
     internal static string NormalizeIdentifier(string name) =>
         name.StartsWith('@') && name.Length > 1 ? name[1..] : name;
+
+    /// <summary>
+    /// True when <paramref name="identifier"/> matches <paramref name="typeName"/>
+    /// using <c>ValueText</c> after stripping one leading <c>@</c>, so
+    /// <c>class</c> and <c>@class</c> both find a type declared as
+    /// <c>@class</c> (#3653).
+    /// </summary>
+    internal static bool TypeNameMatches(SyntaxToken identifier, string typeName) =>
+        NormalizeIdentifier(identifier.ValueText) == NormalizeIdentifier(typeName);
 }

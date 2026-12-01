@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring;
+using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Resolution;
@@ -131,7 +132,7 @@ public sealed class TypeSymbolResolver
         var qualifiedName = isGlobalQualified ? symbolName[globalPrefix.Length..] : symbolName;
         var simpleName = qualifiedName.Contains('.') ? qualifiedName.Split('.').Last() : qualifiedName;
         var matchingDeclarations = typeDeclarations
-            .Where(t => t.Identifier.Text == simpleName)
+            .Where(t => SyntaxIdentifierValidation.TypeNameMatches(t.Identifier, simpleName))
             .ToList();
 
         // A qualified symbolName ("Shipping.Widget") must match the candidate's namespace too, either the
@@ -263,7 +264,7 @@ public sealed class TypeSymbolResolver
             .OfType<BaseNamespaceDeclarationSyntax>()
             .Reverse()
             .Select(ns => ns.Name.ToString())
-            .Append(type.Identifier.Text);
+            .Append(SyntaxIdentifierValidation.NormalizeIdentifier(type.Identifier.ValueText));
         var fullName = string.Join(".", segments);
         if (string.Equals(fullName, qualifiedName, StringComparison.Ordinal))
         {
