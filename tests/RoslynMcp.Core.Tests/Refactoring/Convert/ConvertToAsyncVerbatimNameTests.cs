@@ -29,6 +29,8 @@ public class ConvertToAsyncVerbatimNameTests
     [Theory]
     [InlineData("class")]
     [InlineData("@class")]
+    [InlineData("int")]
+    [InlineData("@int")]
     [InlineData("Process")]
     public void IsValidMethodNameLookup_AcceptsReservedVerbatimAndOrdinaryNames(string methodName)
     {
@@ -68,6 +70,132 @@ public class ConvertToAsyncVerbatimNameTests
             .Select(line => line.Trim())
             .FirstOrDefault(line => line.StartsWith("public void Run(", StringComparison.Ordinal));
         Assert.Equal("public void Run() => classAsync();", runLine);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [Theory]
+    [InlineData("int")]
+    [InlineData("@int")]
+    public async Task ConvertToAsync_MethodNameInt_FindsVerbatimMethod(string methodName)
+    {
+        const string source = """
+            using System.Threading.Tasks;
+
+            public class Worker
+            {
+                public void Run() => @int();
+
+                public void @int()
+                {
+                    Task.Delay(1);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await new ConvertToAsyncOperation(workspace.Context).ExecuteAsync(new ConvertToAsyncParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = methodName,
+            RenameToAsync = true,
+            UpdateCallers = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(
+            "public async Task intAsync()",
+            Signature(after, "async Task intAsync"));
+        var runLine = after.Split('\n')
+            .Select(line => line.Trim())
+            .FirstOrDefault(line => line.StartsWith("public void Run(", StringComparison.Ordinal));
+        Assert.Equal("public void Run() => intAsync();", runLine);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [Theory]
+    [InlineData("class", "class")]
+    [InlineData("@class", "class")]
+    [InlineData("event", "event")]
+    [InlineData("@event", "event")]
+    public async Task ConvertToAsync_RenameToAsyncFalse_EscapesReservedMethodName(
+        string methodName,
+        string bareName)
+    {
+        var source = $$"""
+            using System.Threading.Tasks;
+
+            public class Worker
+            {
+                public void Run() => @{{bareName}}();
+
+                public void @{{bareName}}()
+                {
+                    Task.Delay(1);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await new ConvertToAsyncOperation(workspace.Context).ExecuteAsync(new ConvertToAsyncParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = methodName,
+            RenameToAsync = false,
+            UpdateCallers = false
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(
+            $"public async Task @{bareName}()",
+            Signature(after, $"async Task @{bareName}"));
+        Assert.DoesNotContain($"async Task {bareName}()", after, StringComparison.Ordinal);
+        var runLine = after.Split('\n')
+            .Select(line => line.Trim())
+            .FirstOrDefault(line => line.StartsWith("public void Run(", StringComparison.Ordinal));
+        Assert.Equal($"public void Run() => @{bareName}();", runLine);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [Fact]
+    public async Task ConvertToAsync_AllFiles_RenameToAsyncFalse_EscapesReservedMethodNames()
+    {
+        const string source = """
+            using System.Threading.Tasks;
+
+            public class Worker
+            {
+                public void @class()
+                {
+                    Task.Delay(1);
+                }
+
+                public void @event()
+                {
+                    Task.Delay(2);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await new ConvertToAsyncOperation(workspace.Context).ExecuteAsync(new ConvertToAsyncParams
+        {
+            AllFiles = true,
+            RenameToAsync = false,
+            UpdateCallers = false
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(
+            "public async Task @class()",
+            Signature(after, "async Task @class"));
+        Assert.Equal(
+            "public async Task @event()",
+            Signature(after, "async Task @event"));
+        Assert.DoesNotContain("async Task class()", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("async Task event()", after, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 

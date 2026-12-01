@@ -253,7 +253,7 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
             newMethodName).Visit(methodToRewrite)!;
 
         var newMethod = methodToRewrite
-            .WithIdentifier(SyntaxFactory.Identifier(newMethodName))
+            .WithIdentifier(SyntaxGenerationHelper.EscapedIdentifier(newMethodName))
             .WithReturnType(SyntaxGenerationHelper.ToAsyncReturnType(methodSymbol.ReturnType)
                 .WithTrailingTrivia(SyntaxFactory.Space))
             .AddModifiers(SyntaxFactory.Token(SyntaxKind.AsyncKeyword).WithTrailingTrivia(SyntaxFactory.Space));
@@ -660,7 +660,7 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
                 candidate.NewMethodName).Visit(methodToRewrite)!;
 
             methodReplacements[candidate.Method] = methodToRewrite
-                .WithIdentifier(SyntaxFactory.Identifier(candidate.NewMethodName))
+                .WithIdentifier(SyntaxGenerationHelper.EscapedIdentifier(candidate.NewMethodName))
                 .WithReturnType(SyntaxGenerationHelper.ToAsyncReturnType(candidate.Symbol.ReturnType)
                     .WithTrailingTrivia(SyntaxFactory.Space))
                 .AddModifiers(SyntaxFactory.Token(SyntaxKind.AsyncKeyword).WithTrailingTrivia(SyntaxFactory.Space));
