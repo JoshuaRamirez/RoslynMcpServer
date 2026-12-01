@@ -703,6 +703,14 @@ public sealed class ExtractVariableOperation : RefactoringOperationBase<ExtractV
                 "Cannot extract void expression to variable.");
         }
 
+        // Static class types cannot be local types (CS0723). #2973
+        if (typeInfo.Type.IsStatic)
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidTargetType,
+                $"Cannot extract a variable of static type '{typeInfo.Type.ToDisplayString()}'.");
+        }
+
         var containingStatement = expression.Ancestors().OfType<StatementSyntax>().FirstOrDefault();
         if (containingStatement == null)
         {

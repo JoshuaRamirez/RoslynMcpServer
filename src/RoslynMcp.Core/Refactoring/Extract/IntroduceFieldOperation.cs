@@ -931,6 +931,14 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                 ErrorCodes.InvalidTargetType,
                 "Cannot introduce a field whose type uses a method type parameter.");
         }
+
+        // Static class types cannot be field types (CS0723). #2973
+        if (fieldType.IsStatic)
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidTargetType,
+                $"Cannot introduce a field of static type '{fieldType.ToDisplayString()}'.");
+        }
     }
 
     /// <summary>
