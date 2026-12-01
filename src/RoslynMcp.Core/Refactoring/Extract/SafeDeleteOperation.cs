@@ -843,8 +843,11 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
     /// whose operator is the target (OriginalDefinition) so a used
     /// <c>implicit operator</c> is refused as in-use (3119), like an
     /// explicit cast. Also covers <c>foreach</c> element conversions
-    /// (<c>GetForEachStatementInfo.ElementConversion</c>) and the
-    /// (possibly lifted) conversion on <c>ICoalesceOperation.ValueConversion</c>.
+    /// (<c>GetForEachStatementInfo.ElementConversion</c>), conversions
+    /// inside deconstruction <c>foreach</c> and deconstruction assignments
+    /// (<c>GetDeconstructionInfo</c>, including nested tuple elements),
+    /// and the (possibly lifted) conversion on
+    /// <c>ICoalesceOperation.ValueConversion</c>.
     /// #945
     /// </summary>
     private static async Task<IReadOnlyList<UsageLocation>> FindImplicitConversionUsagesAsync(
@@ -884,19 +887,37 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
                 TryAddUsage(document, expression, seen, usages);
             }
 
-            // foreach element conversions and ?? ValueConversion are not
-            // parent IConversionOperation nodes of the collection / left
-            // operand. #945
+            // foreach element conversions, deconstruction conversions, and
+            // ?? ValueConversion are not parent IConversionOperation nodes
+            // of the collection / left operand. #945
             foreach (var statement in root.DescendantNodes().OfType<CommonForEachStatementSyntax>())
             {
                 if (declarationSpans.Any(span => span.Contains(statement.Span)))
                     continue;
 
                 var info = model.GetForEachStatementInfo(statement);
-                if (!IsTargetConversionMethod(info.ElementConversion.MethodSymbol, target))
+                if (IsTargetConversionMethod(info.ElementConversion.MethodSymbol, target))
+                {
+                    TryAddUsage(document, statement, seen, usages);
+                    continue;
+                }
+
+                if (statement is ForEachVariableStatementSyntax variableForeach &&
+                    DeconstructionUsesTarget(model.GetDeconstructionInfo(variableForeach), target))
+                {
+                    TryAddUsage(document, statement, seen, usages);
+                }
+            }
+
+            foreach (var assignment in root.DescendantNodes().OfType<AssignmentExpressionSyntax>())
+            {
+                if (declarationSpans.Any(span => span.Contains(assignment.Span)))
                     continue;
 
-                TryAddUsage(document, statement, seen, usages);
+                if (!DeconstructionUsesTarget(model.GetDeconstructionInfo(assignment), target))
+                    continue;
+
+                TryAddUsage(document, assignment, seen, usages);
             }
         }
 
@@ -964,6 +985,27 @@ public sealed class SafeDeleteOperation : RefactoringOperationBase<SafeDeletePar
     {
         return method != null &&
                SymbolEqualityComparer.Default.Equals(method.OriginalDefinition, target);
+    }
+
+    /// <summary>
+    /// True when any conversion in a deconstruction tree (including
+    /// nested tuple elements) is the target operator.
+    /// </summary>
+    private static bool DeconstructionUsesTarget(DeconstructionInfo info, ISymbol target)
+    {
+        if (IsTargetConversionMethod(info.Conversion?.MethodSymbol, target))
+            return true;
+
+        if (info.Nested.IsDefaultOrEmpty)
+            return false;
+
+        foreach (var nested in info.Nested)
+        {
+            if (DeconstructionUsesTarget(nested, target))
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>

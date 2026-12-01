@@ -241,6 +241,83 @@ public class SafeDeleteIndexerOperatorTests
         await AssertUsedConversionRefused(ImplicitConversionUseCoalesceSource, "operator long", "RoslynMcpSafeDeleteImplCoal_");
     }
 
+    private const string ImplicitConversionUseForeachDeconstructionSource = """
+        using System.Collections.Generic;
+
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+        }
+
+        public static class Use
+        {
+            public static long Sum(IEnumerable<(Cell, int)> items)
+            {
+                long total = 0;
+                foreach ((long x, int y) in items)
+                    total += x + y;
+                return total;
+            }
+        }
+        """;
+
+    private const string ImplicitConversionUseForeachNestedDeconstructionSource = """
+        using System.Collections.Generic;
+
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+        }
+
+        public static class Use
+        {
+            public static long Sum(IEnumerable<(int, (Cell, int))> items)
+            {
+                long total = 0;
+                foreach ((int a, (long x, int y)) in items)
+                    total += a + x + y;
+                return total;
+            }
+        }
+        """;
+
+    private const string ImplicitConversionUseDeconstructionAssignmentSource = """
+        public sealed class Cell
+        {
+            public static implicit operator long(Cell c) => 0;
+        }
+
+        public static class Use
+        {
+            public static long Get((Cell, int) pair)
+            {
+                (long a, int b) = pair;
+                return a + b;
+            }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_ForeachDeconstruction_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(
+            ImplicitConversionUseForeachDeconstructionSource, "operator long", "RoslynMcpSafeDeleteImplFeDecon_");
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_ForeachNestedDeconstruction_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(
+            ImplicitConversionUseForeachNestedDeconstructionSource, "operator long", "RoslynMcpSafeDeleteImplFeNest_");
+    }
+
+    [SkippableFact]
+    public async Task SafeDelete_ImplicitConversion_DeconstructionAssignment_ThrowsMemberHasUsages()
+    {
+        await AssertUsedConversionRefused(
+            ImplicitConversionUseDeconstructionAssignmentSource, "operator long", "RoslynMcpSafeDeleteImplDeconAs_");
+    }
+
     private const string UnusedLongConversionSource = """
         public sealed class Cell
         {
