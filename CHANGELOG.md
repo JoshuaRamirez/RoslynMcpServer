@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `change_signature` single-site now refuses an `override` method with 2020 InvalidSymbolKind (#2967). Adding a parameter to `Derived.M` previously reported success and rewrote only the override (`M(int x, int y = 0)`), leaving `Base.M(int x)` unchanged, which failed to compile with CS0115. Apply and preview now refuse and write nothing. `allFiles` already skipped overrides via `IsEligible`. Adding a parameter to an ordinary (non-override) method still succeeds.
+
 ## [0.18.0] - 2026-11-29
 
 ### Changed
