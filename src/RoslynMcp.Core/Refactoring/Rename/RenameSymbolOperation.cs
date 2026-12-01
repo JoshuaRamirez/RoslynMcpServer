@@ -930,8 +930,10 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
 
     /// <summary>
     /// True when <paramref name="symbol"/> and <paramref name="existing"/> share a
-    /// declaration space or one scope encloses the other (CS0136). Sibling blocks
-    /// do not conflict.
+    /// declaration space in the same function, or one scope encloses the other
+    /// (CS0136). Names that exist only inside a nested local function or lambda
+    /// do not occupy the enclosing method (#3581). Sibling blocks do not
+    /// conflict (#3478).
     /// </summary>
     internal static bool ConflictsInLocalScope(ISymbol symbol, SyntaxNode existing)
     {
@@ -984,13 +986,41 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
             or OperatorDeclarationSyntax
             or ConversionOperatorDeclarationSyntax;
 
-    private static bool LocalScopesConflict(SyntaxNode? scopeA, SyntaxNode? scopeB)
+    /// <summary>
+    /// The function whose local declaration space contains
+    /// <paramref name="scope"/>. Locals inside a nested local function or
+    /// lambda do not occupy the enclosing method's declaration space (#3581).
+    /// </summary>
+    private static SyntaxNode? GetOwningFunction(SyntaxNode scope) =>
+        scope.AncestorsAndSelf().FirstOrDefault(static node =>
+            node is MethodDeclarationSyntax
+                or LocalFunctionStatementSyntax
+                or AnonymousFunctionExpressionSyntax
+                or AccessorDeclarationSyntax
+                or ConstructorDeclarationSyntax
+                or DestructorDeclarationSyntax
+                or OperatorDeclarationSyntax
+                or ConversionOperatorDeclarationSyntax);
+
+    private static bool LocalScopesConflict(SyntaxNode? symbolScope, SyntaxNode? existingScope)
     {
-        if (scopeA == null || scopeB == null)
+        if (symbolScope == null || existingScope == null)
             return true;
-        if (scopeA == scopeB)
+        if (symbolScope == existingScope)
             return true;
-        return scopeA.Span.Contains(scopeB.Span) || scopeB.Span.Contains(scopeA.Span);
+
+        // A name inside a nested local function or lambda lives in that
+        // function's declaration space, not the enclosing method's, so it
+        // does not conflict with a later sibling in the outer block (#3581).
+        // for / foreach / using / catch / switch / query locals do occupy
+        // the enclosing method (CS0136 / CS1931) and still conflict.
+        var symbolFunction = GetOwningFunction(symbolScope);
+        var existingFunction = GetOwningFunction(existingScope);
+        if (symbolFunction != existingFunction)
+            return false;
+
+        return symbolScope.Span.Contains(existingScope.Span)
+            || existingScope.Span.Contains(symbolScope.Span);
     }
 
     private void ValidateAllFilesChangedDocumentsAreEditable(Solution oldSolution, Solution newSolution)
