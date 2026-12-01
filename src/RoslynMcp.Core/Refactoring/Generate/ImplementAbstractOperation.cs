@@ -977,7 +977,9 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
 
     private static ParameterSyntax CreateParameter(IParameterSymbol parameter)
     {
-        var syntax = SyntaxFactory.Parameter(SyntaxFactory.Identifier(parameter.Name))
+        // EscapedIdentifier so a keyword param such as @class is emitted
+        // as @class, not class (CS1001). #1182
+        var syntax = SyntaxFactory.Parameter(SyntaxGenerationHelper.EscapedIdentifier(parameter.Name))
             .WithType(SyntaxFactory.ParseTypeName(parameter.Type.ToDisplayString()).WithTrailingTrivia(SyntaxFactory.Space));
 
         var refKeyword = parameter.RefKind switch
@@ -991,9 +993,11 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         var tokens = new List<SyntaxToken>();
         // scoped must survive or the override is CS8987 (#2404). Skip it when
         // no ref keyword is emitted for a ref parameter (scoped on a plain
-        // value would be CS9048).
+        // value would be CS9048). params spans are implicitly scoped;
+        // `scoped params` is CS1001.
         if (SyntaxGenerationHelper.EmitsScopedModifier(parameter) &&
-            (refKeyword != SyntaxKind.None || parameter.RefKind == RefKind.None))
+            (refKeyword != SyntaxKind.None || parameter.RefKind == RefKind.None) &&
+            !parameter.IsParams)
         {
             tokens.Add(SyntaxFactory.Token(SyntaxKind.ScopedKeyword).WithTrailingTrivia(SyntaxFactory.Space));
         }
@@ -1001,9 +1005,38 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         if (refKeyword != SyntaxKind.None)
             tokens.Add(SyntaxFactory.Token(refKeyword).WithTrailingTrivia(SyntaxFactory.Space));
 
+        if (parameter.IsParams)
+            tokens.Add(SyntaxFactory.Token(SyntaxKind.ParamsKeyword).WithTrailingTrivia(SyntaxFactory.Space));
+
         if (tokens.Count > 0)
             syntax = syntax.WithModifiers(SyntaxFactory.TokenList(tokens));
-        return NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
+
+        syntax = NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
+
+        if (TryCopyParameterDefault(parameter, out var defaultClause))
+            syntax = syntax.WithDefault(defaultClause);
+
+        return syntax;
+    }
+
+    private static bool TryCopyParameterDefault(
+        IParameterSymbol parameter,
+        out EqualsValueClauseSyntax defaultClause)
+    {
+        defaultClause = null!;
+        if (!parameter.HasExplicitDefaultValue)
+            return false;
+
+        foreach (var syntaxRef in parameter.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax() is ParameterSyntax { Default: { } clause })
+            {
+                defaultClause = clause.WithoutTrivia();
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
