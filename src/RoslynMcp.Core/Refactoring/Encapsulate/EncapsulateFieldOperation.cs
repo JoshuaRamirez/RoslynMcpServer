@@ -244,6 +244,18 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                 $"Cannot rewrite references to '{hit.Name}': a local, parameter or lambda parameter named '{hit.Name}' is already in scope at {Path.GetFileName(hit.FilePath)}:{hit.Line}, so the use would bind to it instead.");
         }
 
+        if (@params.UpdateReferences)
+        {
+            var unassigned = await FindUnassignedStructReceiverAsync(
+                externalReferences, fieldSymbol, cancellationToken);
+            if (unassigned is { } site)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.CompilationError,
+                    $"Cannot encapsulate field '{fieldName}': rewriting a use at {Path.GetFileName(site.FilePath)}:{site.Line} would turn field-by-field assignment of an unassigned struct local or out parameter into a property setter (CS0165 / CS0269).");
+            }
+        }
+
         var newSolution = await ApplyEncapsulateToSolutionAsync(
             document,
             root,
@@ -574,6 +586,12 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         if (shadowed != null)
             return null;
 
+        if (updateReferences &&
+            await FindUnassignedStructReceiverAsync(externalReferences, fieldSymbol, cancellationToken) != null)
+        {
+            return null;
+        }
+
         return await ApplyEncapsulateToSolutionAsync(
             document,
             root,
@@ -650,6 +668,129 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
     /// will write: external uses follow the property (or the renamed field when
     /// references are not redirected), same-type uses follow a renamed field.
     /// </summary>
+    /// <summary>
+    /// A rewritten external write or read of a struct field becomes a property
+    /// access, which requires the receiver to already be definitely assigned.
+    /// Field-by-field assignment of an unassigned struct local or <c>out</c>
+    /// parameter (<c>Pt p; p.x = 3;</c> / <c>void Make(out Pt p) { p.x = 1; }</c>)
+    /// would then fail with CS0165 / CS0269 (#3425).
+    /// </summary>
+    private static async Task<(string FilePath, int Line)?> FindUnassignedStructReceiverAsync(
+        IReadOnlyList<ReferenceLocation> references,
+        IFieldSymbol field,
+        CancellationToken cancellationToken)
+    {
+        var structType = field.ContainingType;
+        if (structType is not { TypeKind: TypeKind.Struct })
+            return null;
+
+        var models = new Dictionary<DocumentId, SemanticModel?>();
+        foreach (var reference in references)
+        {
+            if (reference.Location.Kind != LocationKind.SourceFile)
+                continue;
+
+            var document = reference.Document;
+            if (!models.TryGetValue(document.Id, out var model))
+            {
+                model = await document.GetSemanticModelAsync(cancellationToken);
+                models[document.Id] = model;
+            }
+
+            if (model == null)
+                continue;
+
+            var root = await document.GetSyntaxRootAsync(cancellationToken);
+            if (root == null)
+                continue;
+
+            var node = root.FindNode(reference.Location.SourceSpan, getInnermostNodeForTie: true);
+            var identifier = node as IdentifierNameSyntax ??
+                node.FirstAncestorOrSelf<IdentifierNameSyntax>();
+            if (identifier == null)
+                continue;
+
+            if (identifier.Parent is not MemberAccessExpressionSyntax memberAccess ||
+                memberAccess.Name != identifier)
+            {
+                continue;
+            }
+
+            var receiverSymbol = model.GetSymbolInfo(memberAccess.Expression, cancellationToken).Symbol;
+            if (receiverSymbol is not (ILocalSymbol or IParameterSymbol))
+                continue;
+
+            var receiverType = receiverSymbol switch
+            {
+                ILocalSymbol local => local.Type,
+                IParameterSymbol parameter => parameter.Type,
+                _ => null
+            };
+            if (receiverType == null ||
+                !SymbolEqualityComparer.Default.Equals(receiverType, structType))
+            {
+                continue;
+            }
+
+            if (IsDefinitelyAssignedBefore(model, receiverSymbol, identifier))
+                continue;
+
+            var line = reference.Location.GetLineSpan().StartLinePosition.Line + 1;
+            return (document.FilePath ?? string.Empty, line);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// True when <paramref name="variable"/> is definitely assigned on entry
+    /// to the statement that contains <paramref name="node"/>. Parameters
+    /// other than <c>out</c> are assigned at the start of the method.
+    /// When data flow cannot be analyzed, returns false so the encapsulate
+    /// is refused rather than emitting CS0165 / CS0269.
+    /// </summary>
+    private static bool IsDefinitelyAssignedBefore(
+        SemanticModel model,
+        ISymbol variable,
+        SyntaxNode node)
+    {
+        if (variable is IParameterSymbol { RefKind: not RefKind.Out })
+            return true;
+
+        for (var current = (SyntaxNode?)node; current != null; current = current.Parent)
+        {
+            if (current is StatementSyntax statement && current.Parent is BlockSyntax block)
+            {
+                var index = block.Statements.IndexOf(statement);
+                if (index <= 0)
+                    return false;
+
+                var dataFlow = model.AnalyzeDataFlow(block.Statements[0], block.Statements[index - 1]);
+                return dataFlow is { Succeeded: true, AlwaysAssigned: { } assigned } &&
+                       assigned.Any(symbol =>
+                           SymbolEqualityComparer.Default.Equals(symbol, variable));
+            }
+
+            if (current is GlobalStatementSyntax global &&
+                current.Parent is CompilationUnitSyntax unit)
+            {
+                var globals = unit.Members.OfType<GlobalStatementSyntax>().ToList();
+                var index = globals.IndexOf(global);
+                if (index <= 0)
+                    return false;
+
+                var dataFlow = model.AnalyzeDataFlow(
+                    globals[0].Statement,
+                    globals[index - 1].Statement);
+                return dataFlow is { Succeeded: true, AlwaysAssigned: { } assigned } &&
+                       assigned.Any(symbol =>
+                           SymbolEqualityComparer.Default.Equals(symbol, variable));
+            }
+        }
+
+        return false;
+    }
+
     private static IEnumerable<(ReferenceLocation Reference, string Replacement)> PlannedReferenceRewrites(
         IReadOnlyList<ReferenceLocation> externalReferences,
         IReadOnlyList<ReferenceLocation> internalReferences,
