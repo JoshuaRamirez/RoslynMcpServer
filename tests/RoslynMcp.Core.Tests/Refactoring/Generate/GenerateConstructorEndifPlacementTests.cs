@@ -87,21 +87,143 @@ public class GenerateConstructorEndifPlacementTests
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
-    private static void AssertConstructorAfterLastEndif(string after)
+    private static void AssertConstructorAfterLastEndif(
+        string after,
+        string constructorNeedle = "public Logger(string name)")
     {
         var endif = after.LastIndexOf("#endif", StringComparison.Ordinal);
-        var ctor = after.IndexOf("public Logger(", StringComparison.Ordinal);
+        var ctor = after.IndexOf(constructorNeedle, StringComparison.Ordinal);
         Assert.True(endif >= 0 && ctor > endif, after);
     }
 
     private static string Normalize(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);
 
-    private static Task<RefactoringResult> Generate(TempWorkspace workspace) =>
+    private const string NestedUnusedIf = """
+        public class Logger
+        {
+            private readonly string _name;
+        #if DEBUG
+            private readonly string _debugTag;
+        #if UNUSED_SYMBOL
+        #endif
+        #endif
+        }
+        """;
+
+    [SkippableFact]
+    public async Task GenerateConstructor_NestedUnusedIf_InsertsAfterOuterEndif()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedUnusedIf);
+        var result = await Generate(workspace);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertConstructorAfterLastEndif(after);
+        Assert.Contains("#if UNUSED_SYMBOL", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    private const string RegionInsideIf = """
+        public class Logger
+        {
+            private readonly string _name;
+        #if DEBUG
+            private readonly string _debugTag;
+        #region x
+        #endregion
+        #endif
+        }
+        """;
+
+    [SkippableFact]
+    public async Task GenerateConstructor_RegionInsideIf_InsertsAfterEndif()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(RegionInsideIf);
+        var result = await Generate(workspace);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertConstructorAfterLastEndif(after);
+        Assert.Contains("#region x", after, StringComparison.Ordinal);
+        Assert.Contains("#endregion", after, StringComparison.Ordinal);
+        var ctor = after.IndexOf("public Logger(string name)", StringComparison.Ordinal);
+        var region = after.IndexOf("#region x", StringComparison.Ordinal);
+        Assert.True(ctor > region, after);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    private const string LaterMemberInSameIf = """
+        public class Logger
+        {
+            private readonly string _name;
+        #if DEBUG
+            private readonly string _debugTag;
+            public string DebugName => _debugTag;
+        #endif
+        }
+        """;
+
+    [SkippableFact]
+    public async Task GenerateConstructor_LaterMemberInSameIf_InsertsAfterEndif()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(LaterMemberInSameIf);
+        var result = await Generate(workspace);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertConstructorAfterLastEndif(after);
+        var debugName = after.IndexOf("public string DebugName", StringComparison.Ordinal);
+        var endif = after.LastIndexOf("#endif", StringComparison.Ordinal);
+        var ctor = after.IndexOf("public Logger(string name)", StringComparison.Ordinal);
+        Assert.True(debugName >= 0 && debugName < endif && endif < ctor, after);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    private const string LastCtorUnderIf = """
+        public class Logger
+        {
+            private readonly string _name;
+        #if DEBUG
+            public Logger() { }
+        #endif
+        }
+        """;
+
+    [SkippableFact]
+    public async Task GenerateConstructor_LastConstructorUnderIf_InsertsAfterEndif()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(LastCtorUnderIf);
+        var result = await Generate(workspace);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertConstructorAfterLastEndif(after);
+        Assert.Contains("public Logger(string name)", after, StringComparison.Ordinal);
+        Assert.Contains("public Logger() { }", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_CopyConstructor_LastConstructorUnderIf_InsertsAfterEndif()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(LastCtorUnderIf);
+        var result = await Generate(workspace, copyConstructor: true);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertConstructorAfterLastEndif(after, "public Logger(Logger ");
+        Assert.Contains("public Logger(Logger ", after, StringComparison.Ordinal);
+        Assert.Contains("public Logger() { }", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    private static Task<RefactoringResult> Generate(TempWorkspace workspace, bool copyConstructor = false) =>
         new GenerateConstructorOperation(workspace.Context).ExecuteAsync(new GenerateConstructorParams
         {
             SourceFile = workspace.SourcePath,
             TypeName = "Logger",
-            Members = new[] { "_name" }
+            Members = new[] { "_name" },
+            CopyConstructor = copyConstructor
         });
 
     private sealed class TempWorkspace : IAsyncDisposable

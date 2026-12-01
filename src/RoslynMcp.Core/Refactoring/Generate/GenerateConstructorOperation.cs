@@ -866,10 +866,10 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
     /// Origin for <see cref="IsInsideConditionalDirectiveRegion"/>: the
     /// start of the type body, so <c>#if</c> wrappers around the type,
     /// namespace, or an outer type are shared with the constructor, while
-    /// directives that open after the opening brace are not. This is not
-    /// the last-field insertion index — that position can sit inside a
-    /// member-level <c>#if</c> (pre-existing <see cref="InsertConstructor"/>
-    /// placement).
+    /// directives that open after the opening brace are not. Constructor
+    /// insertion itself is placed after the closing <c>#endif</c> of any
+    /// member-level region that contains the last field or constructor
+    /// (<see cref="InsertConstructor"/>, #2585).
     /// </summary>
     private static int GetConditionalOrigin(TypeDeclarationSyntax typeDeclaration)
     {
@@ -1867,11 +1867,12 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         TypeDeclarationSyntax typeDeclaration,
         ConstructorDeclarationSyntax constructor)
     {
-        // Find insertion point: after fields, before methods
+        // After the last field or existing constructor, then (if that
+        // point is still inside a member-level #if) after the #endif
+        // that closes every open conditional, so the new constructor
+        // is never left inside the region (#2585).
         var members = typeDeclaration.Members.ToList();
         var insertIndex = 0;
-
-        // Find last field or existing constructor
         for (int i = 0; i < members.Count; i++)
         {
             if (members[i] is FieldDeclarationSyntax ||
@@ -1881,13 +1882,10 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             }
         }
 
-        // Closing #else / #elif / #endif of that last field or constructor
-        // lives on the next member (or the type's close brace), so a raw
-        // insert would land the constructor inside the open #if (#2585).
-        if (insertIndex == members.Count)
-            (typeDeclaration, members) = MoveClosingConditionalTriviaFromCloseBrace(typeDeclaration);
-        else
-            members = MoveClosingConditionalTriviaFromNextMember(members, insertIndex);
+        (typeDeclaration, members, insertIndex) = PlaceConstructorOutsideConditionals(
+            typeDeclaration,
+            members,
+            insertIndex);
 
         members.Insert(insertIndex, constructor
             .WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed, SyntaxFactory.CarriageReturnLineFeed)
@@ -1897,88 +1895,124 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
     }
 
     /// <summary>
-    /// Moves a prefix of the close-brace leading trivia that closes an
-    /// open conditional (#else / #elif / #endif) onto the last member's
-    /// trailing trivia so a constructor inserted at the end of the
-    /// members list sits after the region (#2585).
+    /// If the insertion point after the last field or constructor is
+    /// still inside a member-level <c>#if</c>, move the trivia that
+    /// closes that region (including nested <c>#if</c> / <c>#region</c>
+    /// / <c>#pragma</c> / <c>#nullable</c>) onto the last member inside
+    /// it and return an index after the <c>#endif</c>. Throws rather
+    /// than emit a constructor that would stay inside an open
+    /// conditional (#2585).
     /// </summary>
-    private static (TypeDeclarationSyntax Type, List<MemberDeclarationSyntax> Members)
-        MoveClosingConditionalTriviaFromCloseBrace(TypeDeclarationSyntax typeDeclaration)
+    private static (TypeDeclarationSyntax Type, List<MemberDeclarationSyntax> Members, int InsertIndex)
+        PlaceConstructorOutsideConditionals(
+            TypeDeclarationSyntax typeDeclaration,
+            List<MemberDeclarationSyntax> members,
+            int insertIndex)
     {
-        var members = typeDeclaration.Members.ToList();
-        if (members.Count == 0)
-            return (typeDeclaration, members);
+        var depth = ApplyDirectiveDepth(0, typeDeclaration.OpenBraceToken.TrailingTrivia);
+        var lastHostIndex = insertIndex - 1;
+        for (var i = 0; i < insertIndex && i < members.Count; i++)
+        {
+            depth = ApplyDirectiveDepth(depth, members[i].GetLeadingTrivia());
+            depth = ApplyDirectiveDepth(depth, members[i].GetTrailingTrivia());
+        }
 
-        var (closing, remainder) = SplitClosingConditionalPrefix(
-            typeDeclaration.CloseBraceToken.LeadingTrivia);
-        if (closing.Count == 0)
-            return (typeDeclaration, members);
+        if (depth == 0)
+            return (typeDeclaration, members, insertIndex);
 
-        members[^1] = members[^1].WithTrailingTrivia(
-            members[^1].GetTrailingTrivia().AddRange(closing));
+        var lastInsideIndex = lastHostIndex;
+        for (var i = insertIndex; i < members.Count; i++)
+        {
+            var leading = members[i].GetLeadingTrivia();
+            var depthAfterLeading = ApplyDirectiveDepth(depth, leading);
+            if (depthAfterLeading == 0)
+            {
+                var (closing, remainder) = SplitUntilConditionalClosed(leading, depth);
+                if (closing.Count == 0)
+                    throw CannotPlaceConstructorOutsideConditional();
+
+                if (i == 0)
+                    throw CannotPlaceConstructorOutsideConditional();
+
+                members[i - 1] = members[i - 1].WithTrailingTrivia(
+                    members[i - 1].GetTrailingTrivia().AddRange(closing));
+                members[i] = members[i].WithLeadingTrivia(remainder);
+                return (typeDeclaration, members, i);
+            }
+
+            depth = ApplyDirectiveDepth(depthAfterLeading, members[i].GetTrailingTrivia());
+            lastInsideIndex = i;
+            if (depth == 0)
+                return (typeDeclaration, members, i + 1);
+        }
+
+        var closeLeading = typeDeclaration.CloseBraceToken.LeadingTrivia;
+        var (closeClosing, closeRemainder) = SplitUntilConditionalClosed(closeLeading, depth);
+        if (closeClosing.Count == 0 || lastInsideIndex < 0)
+            throw CannotPlaceConstructorOutsideConditional();
+
+        members[lastInsideIndex] = members[lastInsideIndex].WithTrailingTrivia(
+            members[lastInsideIndex].GetTrailingTrivia().AddRange(closeClosing));
         typeDeclaration = typeDeclaration
             .WithMembers(SyntaxFactory.List(members))
-            .WithCloseBraceToken(typeDeclaration.CloseBraceToken.WithLeadingTrivia(remainder));
-        return (typeDeclaration, typeDeclaration.Members.ToList());
+            .WithCloseBraceToken(typeDeclaration.CloseBraceToken.WithLeadingTrivia(closeRemainder));
+        return (typeDeclaration, typeDeclaration.Members.ToList(), lastInsideIndex + 1);
+    }
+
+    private static RefactoringException CannotPlaceConstructorOutsideConditional() =>
+        new(
+            ErrorCodes.CompilationError,
+            "Cannot insert the constructor outside a preprocessor region that starts after the last field or constructor; the closing #endif could not be placed so the constructor would remain inside the region.");
+
+    private static int ApplyDirectiveDepth(int depth, SyntaxTriviaList trivia)
+    {
+        foreach (var item in trivia)
+            depth = ApplyDirectiveDepth(depth, item);
+        return depth;
+    }
+
+    private static int ApplyDirectiveDepth(int depth, SyntaxTrivia trivia)
+    {
+        if (!trivia.IsDirective || trivia.GetStructure() is not DirectiveTriviaSyntax directive)
+            return depth;
+
+        return directive.Kind() switch
+        {
+            SyntaxKind.IfDirectiveTrivia => depth + 1,
+            SyntaxKind.EndIfDirectiveTrivia => depth > 0 ? depth - 1 : 0,
+            _ => depth
+        };
     }
 
     /// <summary>
-    /// Moves a closing-conditional prefix from the next member's leading
-    /// trivia onto the previous member's trailing trivia (#2585).
+    /// Prefix of <paramref name="leading"/> that brings <paramref name="startingDepth"/>
+    /// back to 0, walking through nested <c>#if</c>, <c>#else</c> / <c>#elif</c>,
+    /// <c>#region</c>, <c>#pragma</c>, <c>#nullable</c>, comments, and
+    /// disabled text (#2585).
     /// </summary>
-    private static List<MemberDeclarationSyntax> MoveClosingConditionalTriviaFromNextMember(
-        List<MemberDeclarationSyntax> members,
-        int nextIndex)
+    private static (SyntaxTriviaList Closing, SyntaxTriviaList Remainder) SplitUntilConditionalClosed(
+        SyntaxTriviaList leading,
+        int startingDepth)
     {
-        if (nextIndex <= 0 || nextIndex >= members.Count)
-            return members;
-
-        var (closing, remainder) = SplitClosingConditionalPrefix(
-            members[nextIndex].GetLeadingTrivia());
-        if (closing.Count == 0)
-            return members;
-
-        members[nextIndex - 1] = members[nextIndex - 1].WithTrailingTrivia(
-            members[nextIndex - 1].GetTrailingTrivia().AddRange(closing));
-        members[nextIndex] = members[nextIndex].WithLeadingTrivia(remainder);
-        return members;
-    }
-
-    private static (SyntaxTriviaList Closing, SyntaxTriviaList Remainder) SplitClosingConditionalPrefix(
-        SyntaxTriviaList leading)
-    {
-        var lastClosing = -1;
-        for (var i = 0; i < leading.Count; i++)
-        {
-            var trivia = leading[i];
-            if (trivia.IsKind(SyntaxKind.WhitespaceTrivia)
-                || trivia.IsKind(SyntaxKind.EndOfLineTrivia)
-                || trivia.IsKind(SyntaxKind.SingleLineCommentTrivia)
-                || trivia.IsKind(SyntaxKind.MultiLineCommentTrivia)
-                || trivia.IsKind(SyntaxKind.DisabledTextTrivia))
-            {
-                // Disabled text is the inactive #else / #elif body and
-                // sits between those directives and #endif.
-                continue;
-            }
-
-            if (trivia.IsDirective
-                && trivia.GetStructure() is DirectiveTriviaSyntax directive
-                && directive.Kind() is SyntaxKind.EndIfDirectiveTrivia
-                    or SyntaxKind.ElseDirectiveTrivia
-                    or SyntaxKind.ElifDirectiveTrivia)
-            {
-                lastClosing = i;
-                continue;
-            }
-
-            break;
-        }
-
-        if (lastClosing < 0)
+        if (startingDepth <= 0)
             return (SyntaxFactory.TriviaList(), leading);
 
-        var end = lastClosing + 1;
+        var depth = startingDepth;
+        var lastZero = -1;
+        for (var i = 0; i < leading.Count; i++)
+        {
+            depth = ApplyDirectiveDepth(depth, leading[i]);
+            if (depth == 0)
+            {
+                lastZero = i;
+                break;
+            }
+        }
+
+        if (lastZero < 0)
+            return (SyntaxFactory.TriviaList(), leading);
+
+        var end = lastZero + 1;
         while (end < leading.Count
             && (leading[end].IsKind(SyntaxKind.WhitespaceTrivia)
                 || leading[end].IsKind(SyntaxKind.EndOfLineTrivia)))
