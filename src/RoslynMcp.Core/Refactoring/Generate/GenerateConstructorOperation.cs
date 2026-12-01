@@ -1881,11 +1881,114 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             }
         }
 
+        // Closing #else / #elif / #endif of that last field or constructor
+        // lives on the next member (or the type's close brace), so a raw
+        // insert would land the constructor inside the open #if (#2585).
+        if (insertIndex == members.Count)
+            (typeDeclaration, members) = MoveClosingConditionalTriviaFromCloseBrace(typeDeclaration);
+        else
+            members = MoveClosingConditionalTriviaFromNextMember(members, insertIndex);
+
         members.Insert(insertIndex, constructor
             .WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed, SyntaxFactory.CarriageReturnLineFeed)
             .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed));
 
         return typeDeclaration.WithMembers(SyntaxFactory.List(members));
+    }
+
+    /// <summary>
+    /// Moves a prefix of the close-brace leading trivia that closes an
+    /// open conditional (#else / #elif / #endif) onto the last member's
+    /// trailing trivia so a constructor inserted at the end of the
+    /// members list sits after the region (#2585).
+    /// </summary>
+    private static (TypeDeclarationSyntax Type, List<MemberDeclarationSyntax> Members)
+        MoveClosingConditionalTriviaFromCloseBrace(TypeDeclarationSyntax typeDeclaration)
+    {
+        var members = typeDeclaration.Members.ToList();
+        if (members.Count == 0)
+            return (typeDeclaration, members);
+
+        var (closing, remainder) = SplitClosingConditionalPrefix(
+            typeDeclaration.CloseBraceToken.LeadingTrivia);
+        if (closing.Count == 0)
+            return (typeDeclaration, members);
+
+        members[^1] = members[^1].WithTrailingTrivia(
+            members[^1].GetTrailingTrivia().AddRange(closing));
+        typeDeclaration = typeDeclaration
+            .WithMembers(SyntaxFactory.List(members))
+            .WithCloseBraceToken(typeDeclaration.CloseBraceToken.WithLeadingTrivia(remainder));
+        return (typeDeclaration, typeDeclaration.Members.ToList());
+    }
+
+    /// <summary>
+    /// Moves a closing-conditional prefix from the next member's leading
+    /// trivia onto the previous member's trailing trivia (#2585).
+    /// </summary>
+    private static List<MemberDeclarationSyntax> MoveClosingConditionalTriviaFromNextMember(
+        List<MemberDeclarationSyntax> members,
+        int nextIndex)
+    {
+        if (nextIndex <= 0 || nextIndex >= members.Count)
+            return members;
+
+        var (closing, remainder) = SplitClosingConditionalPrefix(
+            members[nextIndex].GetLeadingTrivia());
+        if (closing.Count == 0)
+            return members;
+
+        members[nextIndex - 1] = members[nextIndex - 1].WithTrailingTrivia(
+            members[nextIndex - 1].GetTrailingTrivia().AddRange(closing));
+        members[nextIndex] = members[nextIndex].WithLeadingTrivia(remainder);
+        return members;
+    }
+
+    private static (SyntaxTriviaList Closing, SyntaxTriviaList Remainder) SplitClosingConditionalPrefix(
+        SyntaxTriviaList leading)
+    {
+        var lastClosing = -1;
+        for (var i = 0; i < leading.Count; i++)
+        {
+            var trivia = leading[i];
+            if (trivia.IsKind(SyntaxKind.WhitespaceTrivia)
+                || trivia.IsKind(SyntaxKind.EndOfLineTrivia)
+                || trivia.IsKind(SyntaxKind.SingleLineCommentTrivia)
+                || trivia.IsKind(SyntaxKind.MultiLineCommentTrivia)
+                || trivia.IsKind(SyntaxKind.DisabledTextTrivia))
+            {
+                // Disabled text is the inactive #else / #elif body and
+                // sits between those directives and #endif.
+                continue;
+            }
+
+            if (trivia.IsDirective
+                && trivia.GetStructure() is DirectiveTriviaSyntax directive
+                && directive.Kind() is SyntaxKind.EndIfDirectiveTrivia
+                    or SyntaxKind.ElseDirectiveTrivia
+                    or SyntaxKind.ElifDirectiveTrivia)
+            {
+                lastClosing = i;
+                continue;
+            }
+
+            break;
+        }
+
+        if (lastClosing < 0)
+            return (SyntaxFactory.TriviaList(), leading);
+
+        var end = lastClosing + 1;
+        while (end < leading.Count
+            && (leading[end].IsKind(SyntaxKind.WhitespaceTrivia)
+                || leading[end].IsKind(SyntaxKind.EndOfLineTrivia)))
+        {
+            end++;
+        }
+
+        return (
+            SyntaxFactory.TriviaList(leading.Take(end)),
+            SyntaxFactory.TriviaList(leading.Skip(end)));
     }
 
     /// <summary>
