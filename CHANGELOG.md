@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `introduce_parameter` single-site now refuses a local declared inside a local function or lambda, with 3020 CannotConvert (#2972). Promoting `int factor = 2;` from `static void Inner()` previously reported success and added the parameter to the outer `Outer()`, which failed to compile with CS8421 (a non-static local function built but silently changed `Outer`'s arity and callers). Apply and preview now refuse and write nothing, matching the `allFiles` skip that already treated promoting onto the outer method as incorrect. A local declared directly in a method still promotes onto that method.
+
 ## [0.18.0] - 2026-11-29
 
 ### Changed
