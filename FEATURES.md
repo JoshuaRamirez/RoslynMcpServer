@@ -1,8 +1,8 @@
-# Roslyn MCP Server — Feature Catalog (`v0.16.0`)
+# Roslyn MCP Server — Feature Catalog (`v0.18.0`)
 
 Authoritative catalog of every user-facing capability in `RoslynMcpServer` (`roslyn-mcp` and `roslyn-cli`).
 
-## 1. 5-Layer Action Algebra (`v0.16.0`)
+## 1. 5-Layer Action Algebra (`v0.18.0`)
 
 | Layer | Feature | Contract / Engine Types | MCP / CLI Surface |Since |
 |---|---|---|---|---|
