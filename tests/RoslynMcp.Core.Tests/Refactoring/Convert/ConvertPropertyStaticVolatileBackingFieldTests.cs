@@ -32,6 +32,19 @@ public class ConvertPropertyStaticVolatileBackingFieldTests
             public static int Ticks { get { return _ticks; } set { _ticks = value; } }
 
             public static int Shared { get { return _total; } set { _total = value; } }
+
+            public int ThisTotal { get { return this._total; } set { this._total = value; } }
+
+            public int ThisTotalExpr { get => this._total; set => this._total = value; }
+
+            public int SetOnlyStatic { set { _total = value; } }
+
+            public bool SetOnlyVolatile { set { _stop = value; } }
+
+            [System.ThreadStatic]
+            private static int _t;
+
+            public static int T { get { return _t; } set { _t = value; } }
         }
         """;
 
@@ -162,8 +175,113 @@ public class ConvertPropertyStaticVolatileBackingFieldTests
         Assert.Contains("get { return _total; }", after, StringComparison.Ordinal);
         Assert.Contains("get { return _stop; }", after, StringComparison.Ordinal);
         Assert.Contains("get { return _ticks; }", after, StringComparison.Ordinal);
+        Assert.Contains("get { return this._total; }", after, StringComparison.Ordinal);
+        Assert.Contains("get => this._total;", after, StringComparison.Ordinal);
+        Assert.Contains("public int SetOnlyStatic { set { _total = value; } }", after, StringComparison.Ordinal);
+        Assert.Contains("public bool SetOnlyVolatile { set { _stop = value; } }", after, StringComparison.Ordinal);
+        Assert.Contains("get { return _t; }", after, StringComparison.Ordinal);
         Assert.Contains("public int Count { get; set; }", after, StringComparison.Ordinal);
         Assert.Contains("public static int Shared { get; set; }", after, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task ToAutoProperty_ThisQualifiedStaticField_Block_ThrowsCannotConvert()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(Source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+            {
+                SourceFile = workspace.SourcePath,
+                PropertyName = "ThisTotal",
+                Direction = "ToAutoProperty"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotConvert, ex.ErrorCode);
+        Assert.Contains("_total", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("static", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ToAutoProperty_ThisQualifiedStaticField_ExpressionBodied_ThrowsCannotConvert()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(Source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+            {
+                SourceFile = workspace.SourcePath,
+                PropertyName = "ThisTotalExpr",
+                Direction = "ToAutoProperty"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotConvert, ex.ErrorCode);
+        Assert.Contains("_total", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("static", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ToAutoProperty_SetOnlyStaticBackingField_ThrowsCannotConvert()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(Source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+            {
+                SourceFile = workspace.SourcePath,
+                PropertyName = "SetOnlyStatic",
+                Direction = "ToAutoProperty"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotConvert, ex.ErrorCode);
+        Assert.Contains("_total", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("static", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ToAutoProperty_SetOnlyVolatileBackingField_ThrowsCannotConvert()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(Source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+            {
+                SourceFile = workspace.SourcePath,
+                PropertyName = "SetOnlyVolatile",
+                Direction = "ToAutoProperty"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotConvert, ex.ErrorCode);
+        Assert.Contains("_stop", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("volatile", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ToAutoProperty_ThreadStaticBackingField_ThrowsCannotConvert()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(Source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+            {
+                SourceFile = workspace.SourcePath,
+                PropertyName = "T",
+                Direction = "ToAutoProperty"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotConvert, ex.ErrorCode);
+        Assert.Contains("_t", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("ThreadStatic", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
     private sealed class TempWorkspace : IAsyncDisposable
@@ -213,26 +331,6 @@ public class ConvertPropertyStaticVolatileBackingFieldTests
             }
         }
 
-        public async Task<IReadOnlyList<string>> GetErrorDiagnosticsAsync()
-        {
-            var errors = new List<string>();
-            foreach (var path in Directory.GetFiles(DirectoryPath, "*.cs"))
-            {
-                var document = Context.GetDocumentByPath(path);
-                if (document == null)
-                    continue;
-                var text = Microsoft.CodeAnalysis.Text.SourceText.From(await File.ReadAllTextAsync(path));
-                var compilation = await document.WithText(text).Project.GetCompilationAsync();
-                Assert.NotNull(compilation);
-                errors.AddRange(compilation.GetDiagnostics()
-                    .Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
-                    .Select(d => d.ToString()));
-                break;
-            }
-
-            return errors;
-        }
-
         public async ValueTask DisposeAsync()
         {
             Context.Dispose();
@@ -243,47 +341,4 @@ public class ConvertPropertyStaticVolatileBackingFieldTests
         }
     }
 
-    private static int FindLine(string source, string snippet)
-    {
-        var index = source.IndexOf(snippet, StringComparison.Ordinal);
-        if (index < 0)
-            throw new InvalidOperationException($"Snippet not found: {snippet}");
-        var line = 1;
-        for (var i = 0; i < index; i++)
-        {
-            if (source[i] == '\n')
-                line++;
-        }
-        return line;
-    }
-
-    private static (int StartLine, int StartColumn, int EndLine, int EndColumn) FindSpan(string source, string snippet)
-    {
-        var index = source.IndexOf(snippet, StringComparison.Ordinal);
-        if (index < 0)
-            throw new InvalidOperationException($"Snippet not found: {snippet}");
-
-        return (GetLineColumn(source, index).Line, GetLineColumn(source, index).Column,
-            GetLineColumn(source, index + snippet.Length).Line, GetLineColumn(source, index + snippet.Length).Column);
-    }
-
-    private static (int Line, int Column) GetLineColumn(string source, int index)
-    {
-        var line = 1;
-        var column = 1;
-        for (var i = 0; i < index; i++)
-        {
-            if (source[i] == '\n')
-            {
-                line++;
-                column = 1;
-            }
-            else
-            {
-                column++;
-            }
-        }
-
-        return (line, column);
-    }
 }

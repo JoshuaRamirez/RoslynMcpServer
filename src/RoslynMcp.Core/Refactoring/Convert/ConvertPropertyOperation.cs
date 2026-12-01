@@ -389,8 +389,9 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
 
     /// <summary>
     /// True when ToAutoProperty would change storage or memory semantics of the
-    /// field the getter returns: a static/instance mismatch (#3199) or a
-    /// <c>volatile</c> field. Requires a semantic model bound to the property's tree.
+    /// field the getter returns or the setter assigns: a static/instance mismatch
+    /// (#3199), a <c>volatile</c> field, or a <c>[ThreadStatic]</c> field.
+    /// Requires a semantic model bound to the property's tree.
     /// </summary>
     internal static bool TryGetIncompatibleAutoPropertyBackingField(
         PropertyDeclarationSyntax property,
@@ -398,7 +399,7 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
         out string message)
     {
         message = string.Empty;
-        if (semanticModel == null || !TryGetReturnedBackingField(property, semanticModel, out var field))
+        if (semanticModel == null || !TryGetBackingField(property, semanticModel, out var field))
             return false;
         if (semanticModel.GetDeclaredSymbol(property) is not IPropertySymbol propertySymbol)
             return false;
@@ -417,27 +418,85 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             return true;
         }
 
+        if (HasThreadStaticAttribute(field))
+        {
+            message = $"Backing field '{field.Name}' is [ThreadStatic]; converting to an auto-property would drop thread-local storage.";
+            return true;
+        }
+
         return false;
     }
 
     /// <summary>
-    /// Resolves the field returned by a trivial getter (<c>return _f;</c>,
-    /// <c>=> this._f</c>, parentheses and <c>!</c> allowed).
+    /// Resolves the field returned by a trivial getter or assigned by a trivial
+    /// setter (<c>return _f;</c>, <c>=> this._f</c>, <c>set { _f = value; }</c>,
+    /// parentheses and <c>!</c> allowed). <c>this._f</c> on a static field binds
+    /// as CS0176 (Symbol is null), so CandidateSymbols and the member-access name
+    /// are consulted as well.
     /// </summary>
-    internal static bool TryGetReturnedBackingField(
+    internal static bool TryGetBackingField(
         PropertyDeclarationSyntax property,
         SemanticModel semanticModel,
         out IFieldSymbol field)
     {
         field = null!;
-        var returned = GetTrivialGetterExpression(property);
-        if (returned == null || property.SyntaxTree != semanticModel.SyntaxTree)
+        if (property.SyntaxTree != semanticModel.SyntaxTree)
             return false;
-        if (semanticModel.GetSymbolInfo(returned).Symbol is not IFieldSymbol resolved)
-            return false;
-        field = resolved;
-        return true;
+
+        return TryResolveFieldExpression(GetTrivialGetterExpression(property), property, semanticModel, out field)
+            || TryResolveFieldExpression(GetTrivialSetterAssignmentTarget(property), property, semanticModel, out field);
     }
+
+    private static bool TryResolveFieldExpression(
+        ExpressionSyntax? expression,
+        PropertyDeclarationSyntax property,
+        SemanticModel semanticModel,
+        out IFieldSymbol field)
+    {
+        field = null!;
+        if (expression == null)
+            return false;
+
+        var info = semanticModel.GetSymbolInfo(expression);
+        if (info.Symbol is IFieldSymbol resolved)
+        {
+            field = resolved;
+            return true;
+        }
+
+        // this._total on a static field: CS0176 leaves Symbol null.
+        foreach (var candidate in info.CandidateSymbols)
+        {
+            if (candidate is IFieldSymbol candidateField)
+            {
+                field = candidateField;
+                return true;
+            }
+        }
+
+        var name = expression switch
+        {
+            IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
+            MemberAccessExpressionSyntax { Name: IdentifierNameSyntax member } => member.Identifier.ValueText,
+            _ => null
+        };
+        if (name == null)
+            return false;
+
+        var containing = semanticModel.GetDeclaredSymbol(property)?.ContainingType;
+        var matches = containing?.GetMembers(name).OfType<IFieldSymbol>().ToList();
+        if (matches is { Count: 1 })
+        {
+            field = matches[0];
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasThreadStaticAttribute(IFieldSymbol field) =>
+        field.GetAttributes().Any(attribute =>
+            attribute.AttributeClass is { Name: "ThreadStaticAttribute", ContainingNamespace.Name: "System" });
 
     private static ExpressionSyntax? GetTrivialGetterExpression(PropertyDeclarationSyntax property)
     {
@@ -456,6 +515,32 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
         }
 
         return returned;
+    }
+
+    private static ExpressionSyntax? GetTrivialSetterAssignmentTarget(PropertyDeclarationSyntax property)
+    {
+        if (property.AccessorList == null)
+            return null;
+
+        var setter = property.AccessorList.Accessors.FirstOrDefault(a =>
+            a.IsKind(SyntaxKind.SetAccessorDeclaration) || a.IsKind(SyntaxKind.InitAccessorDeclaration));
+        var assigned = setter?.ExpressionBody?.Expression
+            ?? (setter?.Body?.Statements is [ExpressionStatementSyntax { Expression: { } expression }] ? expression : null);
+
+        if (assigned is not AssignmentExpressionSyntax { RawKind: (int)SyntaxKind.SimpleAssignmentExpression } assignment)
+            return null;
+        if (assignment.Right is not IdentifierNameSyntax { Identifier.ValueText: "value" })
+            return null;
+
+        var left = assignment.Left;
+        while (left is ParenthesizedExpressionSyntax or PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression })
+        {
+            left = left is ParenthesizedExpressionSyntax parenthesized
+                ? parenthesized.Expression
+                : ((PostfixUnaryExpressionSyntax)left).Operand;
+        }
+
+        return left;
     }
 
     /// <summary>
