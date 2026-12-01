@@ -629,8 +629,10 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             return false;
 
         // Generate backing field name (culture-invariant, like every other backing-field name generator:
-        // under tr-TR / az, char.ToLower turns "Index" into "_\u0131ndex" with a dotless i, #3068)
-        var fieldName = "_" + char.ToLowerInvariant(property.Identifier.Text[0]) + property.Identifier.Text.Substring(1);
+        // under tr-TR / az, char.ToLower turns "Index" into "_\u0131ndex" with a dotless i, #3068).
+        // Use ValueText so a verbatim property `@class` becomes `_class`, not `_@class` (#1295).
+        var logicalName = property.Identifier.ValueText;
+        var fieldName = "_" + char.ToLowerInvariant(logicalName[0]) + logicalName.Substring(1);
 
         var declarator = SyntaxFactory.VariableDeclarator(fieldName);
         if (property.Initializer != null)

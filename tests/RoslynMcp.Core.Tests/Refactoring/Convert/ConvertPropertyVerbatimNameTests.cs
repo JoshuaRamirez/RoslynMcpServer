@@ -93,6 +93,49 @@ public class ConvertPropertyVerbatimNameTests
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
+    private const string VerbatimAutoPropertySource = """
+        public class Widget
+        {
+            public int @class { get; set; }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task ToFullProperty_VerbatimAutoProperty_EmitsLegalBackingField()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(VerbatimAutoPropertySource);
+        var result = await new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+        {
+            SourceFile = workspace.SourcePath,
+            PropertyName = "class",
+            Direction = "ToFullProperty"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("private int _class;", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("_@class", text, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task ToFullProperty_PropertyNameAtClass_EmitsLegalBackingField()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(VerbatimAutoPropertySource);
+        var result = await new ConvertPropertyOperation(workspace.Context).ExecuteAsync(new ConvertPropertyParams
+        {
+            SourceFile = workspace.SourcePath,
+            PropertyName = "@class",
+            Direction = "ToFullProperty"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("private int _class;", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("_@class", text, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
     private sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }
