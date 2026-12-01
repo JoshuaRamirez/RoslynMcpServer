@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `introduce_field` and `extract_variable` refuse a static class type used as a field or local type, with 3116 InvalidTargetType (#2973). Selecting a type-name receiver such as `Console` in `Console.WriteLine("hi")` (or a user-defined `static class Util`) previously reported success and emitted `private System.Console _console = Console;` / `var console = Console;`, which failed to compile with CS0723. Apply and preview now refuse and write nothing. An instance expression such as `new StringBuilder()` still promotes or extracts cleanly.
+
 ## [0.18.0] - 2026-11-29
 
 ### Changed
