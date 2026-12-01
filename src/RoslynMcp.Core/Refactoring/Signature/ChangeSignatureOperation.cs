@@ -209,6 +209,16 @@ public sealed class ChangeSignatureOperation : RefactoringOperationBase<ChangeSi
                 $"Method '{methodName}' is an override and cannot be changed with single-site change_signature.");
         }
 
+        // Same ImplementsAnyInterfaceMember gate as allFiles IsEligible:
+        // rewriting only the implementation leaves the interface with the
+        // old arity (CS0535). #2968
+        if (AllFilesMethodEligibilityHelpers.ImplementsAnyInterfaceMember(methodSymbol))
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSymbolKind,
+                $"Method '{methodName}' implements an interface member and cannot be changed with single-site change_signature.");
+        }
+
         // Same FindOverridesAsync gate as allFiles TryChangeOneAsync: rewriting
         // only the virtual/abstract base leaves overrides with the old arity
         // (CS0115). #3573
