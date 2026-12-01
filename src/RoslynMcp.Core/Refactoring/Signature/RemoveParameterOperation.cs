@@ -650,6 +650,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         InvocationExpressionSyntax invocation => invocation.ArgumentList,
         BaseObjectCreationExpressionSyntax creation => creation.ArgumentList,
         ConstructorInitializerSyntax initializer => initializer.ArgumentList,
+        PrimaryConstructorBaseTypeSyntax primaryBase => primaryBase.ArgumentList,
         _ => null
     };
 
@@ -787,6 +788,35 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         TypeDeclarationSyntax { ParameterList: not null } type => type,
         _ => null
     };
+
+    private static bool IsPrimaryConstructor(IMethodSymbol method) =>
+        method.MethodKind == MethodKind.Constructor &&
+        method.DeclaringSyntaxReferences.Any(reference =>
+            reference.GetSyntax() is TypeDeclarationSyntax { ParameterList: not null });
+
+    /// <summary>
+    /// Syntax references to search for primary-constructor captures.
+    /// All partial type parts are included; DeclaringSyntaxReferences on
+    /// the constructor is only the part with the <c>ParameterList</c> (#3607).
+    /// </summary>
+    private static IEnumerable<SyntaxReference> GetBodyUsageSyntaxReferences(IMethodSymbol method)
+    {
+        if (IsPrimaryConstructor(method) && method.ContainingType != null)
+            return method.ContainingType.DeclaringSyntaxReferences;
+
+        return method.DeclaringSyntaxReferences;
+    }
+
+    private static SyntaxNode? GetBodyUsageRoot(IMethodSymbol method, SyntaxNode syntax)
+    {
+        if (IsPrimaryConstructor(method) && syntax is TypeDeclarationSyntax type)
+            return type;
+
+        if (!IsParameterHostDeclaration(syntax))
+            return null;
+
+        return GetBody(syntax);
+    }
 
     /// <summary>
     /// The method, constructor, local function, or primary constructor
@@ -943,6 +973,16 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                         continue;
                     }
 
+                    var primaryBase = node.AncestorsAndSelf().OfType<PrimaryConstructorBaseTypeSyntax>().FirstOrDefault();
+                    if (primaryBase?.ArgumentList != null)
+                    {
+                        if (!seen.Add((document.Id, primaryBase.Span)))
+                            continue;
+
+                        callSites.Add(new CallSite(document, primaryBase.Span, IsReducedExtension: false));
+                        continue;
+                    }
+
                     if (SignatureReferenceHelpers.IsNameOfArgument(node))
                         continue;
 
@@ -971,12 +1011,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 continue;
 
             var parameter = method.Parameters[parameterIndex];
-            foreach (var syntaxRef in method.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in GetBodyUsageSyntaxReferences(method))
             {
                 var syntax = await syntaxRef.GetSyntaxAsync(cancellationToken);
-                if (!IsParameterHostDeclaration(syntax))
-                    continue;
-
                 var document = solution.GetDocument(syntaxRef.SyntaxTree);
                 if (document == null)
                     continue;
@@ -985,12 +1022,18 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 if (model == null)
                     continue;
 
-                var body = GetBody(syntax);
+                var body = GetBodyUsageRoot(method, syntax);
                 if (body == null)
                     continue;
 
                 foreach (var identifier in body.DescendantNodes().OfType<IdentifierNameSyntax>())
                 {
+                    // NameColon labels in new C(unused: 2) / : this(unused: 0)
+                    // bind to the parameter but are call-site argument names,
+                    // not captures (#3607).
+                    if (identifier.Parent is NameColonSyntax)
+                        continue;
+
                     var symbol = model.GetSymbolInfo(identifier, cancellationToken).Symbol;
                     if (!SymbolEqualityComparer.Default.Equals(symbol, parameter))
                         continue;
@@ -1064,6 +1107,10 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 .OfType<ConstructorInitializerSyntax>()
                 .Where(c => invocationSpans.Contains(c.Span))
                 .ToList();
+            var primaryBaseTypes = root.DescendantNodes()
+                .OfType<PrimaryConstructorBaseTypeSyntax>()
+                .Where(c => invocationSpans.Contains(c.Span))
+                .ToList();
             var identifiers = root.DescendantNodes()
                 .OfType<IdentifierNameSyntax>()
                 .Where(i => usageSpans.Contains(i.Span))
@@ -1074,6 +1121,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 invocations,
                 creations,
                 initializers,
+                primaryBaseTypes,
                 identifiers,
                 identifierTypes,
                 reducedSpans,
@@ -1449,6 +1497,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         private readonly HashSet<InvocationExpressionSyntax> _invocations;
         private readonly HashSet<BaseObjectCreationExpressionSyntax> _creations;
         private readonly HashSet<ConstructorInitializerSyntax> _initializers;
+        private readonly HashSet<PrimaryConstructorBaseTypeSyntax> _primaryBaseTypes;
         private readonly HashSet<IdentifierNameSyntax> _identifiers;
         private readonly Dictionary<TextSpan, string> _identifierTypes;
         private readonly HashSet<TextSpan> _reducedSpans;
@@ -1461,6 +1510,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             IReadOnlyList<InvocationExpressionSyntax> invocations,
             IReadOnlyList<BaseObjectCreationExpressionSyntax> creations,
             IReadOnlyList<ConstructorInitializerSyntax> initializers,
+            IReadOnlyList<PrimaryConstructorBaseTypeSyntax> primaryBaseTypes,
             IReadOnlyList<IdentifierNameSyntax> identifiers,
             Dictionary<TextSpan, string> identifierTypes,
             HashSet<TextSpan> reducedSpans,
@@ -1472,6 +1522,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             _invocations = new HashSet<InvocationExpressionSyntax>(invocations);
             _creations = new HashSet<BaseObjectCreationExpressionSyntax>(creations);
             _initializers = new HashSet<ConstructorInitializerSyntax>(initializers);
+            _primaryBaseTypes = new HashSet<PrimaryConstructorBaseTypeSyntax>(primaryBaseTypes);
             _identifiers = new HashSet<IdentifierNameSyntax>(identifiers);
             _identifierTypes = identifierTypes;
             _reducedSpans = reducedSpans;
@@ -1546,6 +1597,19 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         {
             var visited = (ConstructorInitializerSyntax)base.VisitConstructorInitializer(node)!;
             if (!_initializers.Contains(node) && !_initializers.Any(i => i.Span == node.Span))
+                return visited;
+
+            if (visited.ArgumentList == null)
+                return visited;
+
+            return visited.WithArgumentList(
+                RemoveArgument(visited.ArgumentList, _removeIndex, _originalParams, _namesAtIndex));
+        }
+
+        public override SyntaxNode? VisitPrimaryConstructorBaseType(PrimaryConstructorBaseTypeSyntax node)
+        {
+            var visited = (PrimaryConstructorBaseTypeSyntax)base.VisitPrimaryConstructorBaseType(node)!;
+            if (!_primaryBaseTypes.Contains(node) && !_primaryBaseTypes.Any(b => b.Span == node.Span))
                 return visited;
 
             if (visited.ArgumentList == null)
