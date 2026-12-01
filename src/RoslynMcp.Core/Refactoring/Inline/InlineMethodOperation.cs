@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Operations;
 using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
@@ -978,13 +979,17 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 var invocation = FindInvokedCall(node, location.Location.SourceSpan);
                 if (invocation == null)
                 {
-                    // nameof(Ping) in a sibling overload binds to the name, not
-                    // to a method-group use of this overload. Skip it when
-                    // another same-named member will remain after this method
-                    // is removed; otherwise still refuse so nameof does not
-                    // become CS0103. #3579
-                    if (SignatureReferenceHelpers.IsNameOfArgument(node) &&
-                        HasRemainingSameNameMember(methodSymbol))
+                    // nameof(Ping) as the nameof *operator* binds to the name,
+                    // not to a method-group use of this overload. Skip it when
+                    // another same-named member remains and is accessible at
+                    // this nameof site; otherwise still refuse so nameof does
+                    // not become CS0103 / CS0122. A user-defined nameof(...)
+                    // method is a real method-group argument and must not be
+                    // skipped. #3579
+                    var nameofModel = await document.GetSemanticModelAsync(cancellationToken)
+                        ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not get semantic model.");
+                    if (IsNameOfOperatorArgument(node, nameofModel, cancellationToken) &&
+                        HasRemainingSameNameMember(methodSymbol, nameofModel, node))
                     {
                         continue;
                     }
@@ -1045,11 +1050,33 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
 
     /// <summary>
-    /// True when <paramref name="method"/>'s containing type still has another
-    /// member of the same name, so a <c>nameof</c> of that name stays valid
-    /// after this method is removed.
+    /// True when <paramref name="node"/> sits in a <c>nameof(...)</c>
+    /// operator argument. Binds with the semantic model so a user-defined
+    /// <c>nameof</c> method is not treated as the operator.
     /// </summary>
-    private static bool HasRemainingSameNameMember(IMethodSymbol method)
+    private static bool IsNameOfOperatorArgument(
+        SyntaxNode node,
+        SemanticModel model,
+        CancellationToken cancellationToken)
+    {
+        foreach (var invocation in node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>())
+        {
+            if (model.GetOperation(invocation, cancellationToken) is INameOfOperation)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="method"/>'s containing type still has another
+    /// member of the same name that is accessible at <paramref name="nameofSite"/>,
+    /// so a <c>nameof</c> of that name stays valid after this method is removed.
+    /// </summary>
+    private static bool HasRemainingSameNameMember(
+        IMethodSymbol method,
+        SemanticModel model,
+        SyntaxNode nameofSite)
     {
         var containingType = method.ContainingType;
         if (containingType == null)
@@ -1065,7 +1092,8 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 continue;
             }
 
-            return true;
+            if (model.IsAccessible(nameofSite.Span.Start, member))
+                return true;
         }
 
         return false;

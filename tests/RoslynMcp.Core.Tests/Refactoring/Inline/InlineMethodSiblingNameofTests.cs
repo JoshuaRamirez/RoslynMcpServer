@@ -10,8 +10,10 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 
 /// <summary>
 /// Regression tests for #3579: inline_method refused <c>Ping(int)</c> with
-/// 3030 because a sibling <c>Ping()</c> contained <c>nameof(Ping)</c>, which
-/// binds to the name, not to a method-group use of that overload.
+/// 3030 because a sibling <c>Ping()</c> contained the <c>nameof</c> operator
+/// on <c>Ping</c>, which binds to the name, not to a method-group use of
+/// that overload. A user-defined <c>nameof</c> method and an inaccessible
+/// remaining sibling must still be refused.
 /// </summary>
 public class InlineMethodSiblingNameofTests
 {
@@ -89,6 +91,63 @@ public class InlineMethodSiblingNameofTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    private const string UserDefinedNameofSource = """
+        using System;
+        public static class Program
+        {
+            static void nameof(Action<int> f) { }
+            static void Ping() { Console.WriteLine("hi"); }
+            static void Ping(int x) { Console.WriteLine(x); }
+            static void Main() { Ping(1); nameof(Ping); }
+        }
+        """;
+
+    private const string InaccessibleSiblingNameofSource = """
+        using System;
+        public class C
+        {
+            public void Ping(int x) { Console.WriteLine(x); }
+            private void Ping() { }
+            public void Use() { Ping(1); }
+        }
+
+        public class Other
+        {
+            public void Run()
+            {
+                Console.WriteLine(nameof(C.Ping));
+            }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task InlineMethod_UserDefinedNameof_StillRefuses()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(UserDefinedNameofSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Inline(workspace, "Ping", line: FindLine(UserDefinedNameofSource, "static void Ping(int x)")));
+
+        Assert.Equal(ErrorCodes.InvalidSelection, ex.ErrorCode);
+        Assert.Contains("method group", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_InaccessibleSiblingNameof_StillRefuses()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(InaccessibleSiblingNameofSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Inline(workspace, "Ping", line: FindLine(InaccessibleSiblingNameofSource, "public void Ping(int x)")));
+
+        Assert.Equal(ErrorCodes.InvalidSelection, ex.ErrorCode);
+        Assert.Contains("method group", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     [SkippableFact]
     public async Task InlineMethod_SiblingNameof_Preview_DoesNotWrite()
     {
@@ -110,6 +169,20 @@ public class InlineMethodSiblingNameofTests
             Line = line,
             Preview = preview
         });
+
+    private static int FindLine(string source, string snippet)
+    {
+        var index = source.IndexOf(snippet, StringComparison.Ordinal);
+        if (index < 0)
+            throw new InvalidOperationException($"Snippet not found: {snippet}");
+        var line = 1;
+        for (var i = 0; i < index; i++)
+        {
+            if (source[i] == '\n')
+                line++;
+        }
+        return line;
+    }
 
     private sealed class TempWorkspace : IAsyncDisposable
     {
