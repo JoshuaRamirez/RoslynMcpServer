@@ -1552,6 +1552,15 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             if (IsNameOfOperatorArgument(identifier, model, cancellationToken))
                 continue;
 
+            // NameColon labels (Other(x: 1) / Other(x: x)) are argument
+            // names, not values, and ParameterSubstituter leaves them
+            // in place. Counting them as uses lets Use(Get()) drop Get()
+            // when the body is Other(x: 1), and refuses Other(x: x) at
+            // Use(Get()) with 3093 because the label and value look like
+            // two uses. #3650
+            if (identifier.Parent is NameColonSyntax)
+                continue;
+
             var key = SyntaxIdentifierValidation.NormalizeIdentifier(identifier.Identifier.ValueText);
             if (counts.ContainsKey(key))
                 counts[key]++;
@@ -1993,6 +2002,12 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         public override SyntaxNode? VisitIdentifierName(IdentifierNameSyntax node)
         {
+            // NameColon labels (Other(x: x)) are argument names, not
+            // values. Substituting them produces an illegal name node
+            // and surfaces as 4003 RoslynError. #3650
+            if (node.Parent is NameColonSyntax)
+                return node;
+
             if (!_parameterMap.TryGetValue(
                     SyntaxIdentifierValidation.NormalizeIdentifier(node.Identifier.ValueText),
                     out var replacement))
