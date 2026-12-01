@@ -79,7 +79,7 @@ public class InlineMethodSelfReferenceTests
             }));
 
         Assert.Equal(ErrorCodes.MethodIsRecursive, ex.ErrorCode);
-        Assert.Contains("Ping", ex.Message, StringComparison.Ordinal);
+        Assert.Equal("Method 'Ping' refers to itself (method group or nameof) and cannot be removed after inlining.", ex.Message);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
@@ -97,7 +97,7 @@ public class InlineMethodSelfReferenceTests
             }));
 
         Assert.Equal(ErrorCodes.MethodIsRecursive, ex.ErrorCode);
-        Assert.Contains("Describe", ex.Message, StringComparison.Ordinal);
+        Assert.Equal("Method 'Describe' refers to itself (method group or nameof) and cannot be removed after inlining.", ex.Message);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
@@ -189,6 +189,152 @@ public class InlineMethodSelfReferenceTests
             }));
 
         Assert.Equal(ErrorCodes.MethodIsRecursive, ex.ErrorCode);
+        Assert.Equal("Method 'Ping' refers to itself (method group or nameof) and cannot be removed after inlining.", ex.Message);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_AttributeNameof_StillInlinesAndRemoves()
+    {
+        const string source = """
+            using System;
+
+            class Program
+            {
+                [Obsolete(nameof(Ping))]
+                static void Ping()
+                {
+                    Console.WriteLine("ping");
+                }
+
+                static void Main()
+                {
+                    Ping();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Ping"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.DoesNotContain("static void Ping()", after, StringComparison.Ordinal);
+        Assert.Contains("Console.WriteLine(\"ping\")", after, StringComparison.Ordinal);
+        var errors = await workspace.GetErrorDiagnosticsAsync();
+        Assert.True(errors.Count == 0, string.Join(Environment.NewLine, errors));
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_QualifiedNameofOtherType_StillInlinesAndRemoves()
+    {
+        const string source = """
+            using System;
+
+            class Other
+            {
+                public static string Describe { get; } = "other";
+            }
+
+            class Program
+            {
+                static string Describe(int x) => nameof(Other.Describe) + "(" + x + ")";
+
+                static void Main()
+                {
+                    Console.WriteLine(Describe(7));
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Describe"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.DoesNotContain("static string Describe(int x)", after, StringComparison.Ordinal);
+        Assert.Contains("nameof(Other.Describe)", after, StringComparison.Ordinal);
+        var errors = await workspace.GetErrorDiagnosticsAsync();
+        Assert.True(errors.Count == 0, string.Join(Environment.NewLine, errors));
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ShadowedLocalNameof_StillInlinesAndRemoves()
+    {
+        const string source = """
+            using System;
+
+            class Program
+            {
+                static void Ping()
+                {
+                    int Ping = 1;
+                    Console.WriteLine(nameof(Ping));
+                }
+
+                static void Main()
+                {
+                    Ping();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+
+        var result = await new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Ping"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.DoesNotContain("static void Ping()", after, StringComparison.Ordinal);
+        Assert.Contains("int Ping = 1;", after, StringComparison.Ordinal);
+        Assert.Contains("nameof(Ping)", after, StringComparison.Ordinal);
+        var errors = await workspace.GetErrorDiagnosticsAsync();
+        Assert.True(errors.Count == 0, string.Join(Environment.NewLine, errors));
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_DefaultParameterNameof_ThrowsMethodIsRecursive()
+    {
+        const string source = """
+            using System;
+
+            class Program
+            {
+                static string Ping(string s = nameof(Ping)) => s;
+
+                static void Main()
+                {
+                    Console.WriteLine(Ping());
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new InlineMethodOperation(workspace.Context).ExecuteAsync(new InlineMethodParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Ping"
+            }));
+
+        Assert.Equal(ErrorCodes.MethodIsRecursive, ex.ErrorCode);
+        Assert.Equal("Method 'Ping' refers to itself (method group or nameof) and cannot be removed after inlining.", ex.Message);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 

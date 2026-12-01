@@ -792,10 +792,15 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     }
 
     /// <summary>
-    /// True when the body names the method without calling it (method group,
+    /// True when the body, expression body, or a default parameter that would
+    /// be substituted names the method without calling it (method group,
     /// <c>nameof</c>, delegate creation, address-of). Pasting that reference
-    /// and then deleting the method leaves CS0103 (#2983).
-    /// The declaration identifier is a token, not a DescendantNode.
+    /// and then deleting the method leaves CS0103 (#2983). Attributes on the
+    /// declaration are not walked — they are removed with the method. A name
+    /// is a self-reference only when it binds to this method (Symbol or, when
+    /// that is null, CandidateSymbols); a qualified <c>nameof(Other.M)</c> or
+    /// a shadowed local is not. The declaration identifier is a token, not a
+    /// DescendantNode.
     /// </summary>
     private static bool HasNonInvocationSelfReference(
         MethodDeclarationSyntax methodSyntax,
@@ -803,25 +808,39 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         SemanticModel semanticModel,
         CancellationToken cancellationToken)
     {
-        foreach (var name in methodSyntax.DescendantNodes().OfType<NameSyntax>())
+        foreach (var root in GetNonInvocationSelfReferenceRoots(methodSyntax))
         {
-            if (IsInvokedName(name))
-                continue;
-
-            // nameof(M) often leaves the argument in CandidateSymbols rather than Symbol.
-            var info = semanticModel.GetSymbolInfo(name, cancellationToken);
-            var candidates = info.Symbol is null ? info.CandidateSymbols : [info.Symbol];
-            if (candidates.OfType<IMethodSymbol>().Any(referenced =>
-                    SymbolEqualityComparer.Default.Equals(referenced.OriginalDefinition, methodSymbol.OriginalDefinition)))
+            foreach (var name in root.DescendantNodesAndSelf().OfType<NameSyntax>())
             {
-                return true;
-            }
+                if (IsInvokedName(name))
+                    continue;
 
-            if (IsNameOfArgument(name) && name.ToString() == methodSymbol.Name)
-                return true;
+                // nameof(M) often leaves the argument in CandidateSymbols rather than Symbol.
+                var info = semanticModel.GetSymbolInfo(name, cancellationToken);
+                var candidates = info.Symbol is null ? info.CandidateSymbols : [info.Symbol];
+                if (candidates.OfType<IMethodSymbol>().Any(referenced =>
+                        SymbolEqualityComparer.Default.Equals(referenced.OriginalDefinition, methodSymbol.OriginalDefinition)))
+                {
+                    return true;
+                }
+            }
         }
 
         return false;
+    }
+
+    private static IEnumerable<SyntaxNode> GetNonInvocationSelfReferenceRoots(MethodDeclarationSyntax methodSyntax)
+    {
+        if (methodSyntax.Body != null)
+            yield return methodSyntax.Body;
+        if (methodSyntax.ExpressionBody != null)
+            yield return methodSyntax.ExpressionBody;
+
+        foreach (var parameter in methodSyntax.ParameterList.Parameters)
+        {
+            if (parameter.Default?.Value != null)
+                yield return parameter.Default.Value;
+        }
     }
 
     private static bool IsInvokedName(NameSyntax name) =>
@@ -830,13 +849,6 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             && memberAccess.Name == name
         || name.Parent is MemberBindingExpressionSyntax { Parent: InvocationExpressionSyntax } memberBinding
             && memberBinding.Name == name;
-
-    private static bool IsNameOfArgument(NameSyntax name)
-    {
-        var argument = name.Parent as ArgumentSyntax ?? name.Parent?.Parent as ArgumentSyntax;
-        return argument?.Parent is ArgumentListSyntax { Parent: InvocationExpressionSyntax invocation }
-            && invocation.Expression is IdentifierNameSyntax { Identifier.ValueText: "nameof" };
-    }
 
     private async Task<List<CallSite>> FindCallSitesAsync(
         IMethodSymbol methodSymbol,
