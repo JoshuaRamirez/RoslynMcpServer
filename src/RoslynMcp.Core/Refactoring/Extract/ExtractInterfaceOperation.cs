@@ -92,7 +92,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         if (!File.Exists(@params.SourceFile!))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
 
-        if (!IdentifierValidation.IsValidIdentifier(@params.InterfaceName!))
+        if (!SyntaxIdentifierValidation.IsValidIdentifier(@params.InterfaceName!))
             throw new RefactoringException(ErrorCodes.InvalidSymbolName, $"Invalid interface name: {@params.InterfaceName}");
 
         if (@params.TargetFile != null)
@@ -203,7 +203,8 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         var interfaceDecl = SyntaxGenerationHelper.CreateInterfaceDeclaration(
             @params.InterfaceName!,
             membersToExtract,
-            typeDeclaration);
+            typeDeclaration,
+            typeSymbol);
         var interfaceImplementationName = SyntaxGenerationHelper.CreateInterfaceImplementationName(
             @params.InterfaceName!,
             typeSymbol);
@@ -219,7 +220,15 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         // If preview mode, return without applying
         if (@params.Preview)
         {
-            return CreatePreviewResult(operationId, @params, membersToExtract, interfaceDecl, namespaceName, targetFile, interfaceImplementationName);
+            return CreatePreviewResult(
+                operationId,
+                @params,
+                membersToExtract,
+                interfaceDecl,
+                namespaceName,
+                targetFile,
+                interfaceImplementationName,
+                FormatTypePreviewName(typeDeclaration, typeSymbol));
         }
 
         // Fresh instance per execution. A static annotation is shared
@@ -744,7 +753,8 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         var interfaceDecl = SyntaxGenerationHelper.CreateInterfaceDeclaration(
             @params.InterfaceName!,
             allExtractable,
-            typeDeclaration);
+            typeDeclaration,
+            typeSymbol);
         var interfaceImplementationName = SyntaxGenerationHelper.CreateInterfaceImplementationName(
             @params.InterfaceName!,
             typeSymbol);
@@ -1000,7 +1010,8 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         InterfaceDeclarationSyntax interfaceDecl,
         string? namespaceName,
         string targetFile,
-        string interfaceImplementationName)
+        string interfaceImplementationName,
+        string typePreviewName)
     {
         var memberNames = string.Join(", ", members.Select(m => m.Name));
         var interfaceCode = interfaceDecl.NormalizeWhitespace().ToFullString();
@@ -1026,12 +1037,33 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                 File = @params.SourceFile!,
                 ChangeType = ChangeKind.Modify,
                 Description = $"Add {@params.InterfaceName} to base list of {@params.TypeName}",
-                BeforeSnippet = $"class {@params.TypeName}",
-                AfterSnippet = $"class {@params.TypeName} : {interfaceImplementationName}"
+                BeforeSnippet = typePreviewName,
+                AfterSnippet = $"{typePreviewName} : {interfaceImplementationName}"
             });
         }
 
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
+    }
+
+    /// <summary>
+    /// Type name in preview snippets, including arity and escaped
+    /// identifiers (<c>class Box&lt;T&gt;</c>, <c>class @Item</c>, #3648).
+    /// </summary>
+    internal static string FormatTypePreviewName(
+        TypeDeclarationSyntax typeDeclaration,
+        INamedTypeSymbol sourceType)
+    {
+        var name = SyntaxGenerationHelper.EscapedIdentifierText(sourceType.Name);
+        if (sourceType.TypeParameters.Length > 0)
+        {
+            var arguments = string.Join(
+                ", ",
+                sourceType.TypeParameters.Select(typeParameter =>
+                    SyntaxGenerationHelper.EscapedIdentifierText(typeParameter.Name)));
+            name = $"{name}<{arguments}>";
+        }
+
+        return $"{typeDeclaration.Keyword.ValueText} {name}";
     }
 
     /// <summary>
