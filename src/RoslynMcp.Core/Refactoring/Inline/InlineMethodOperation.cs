@@ -1806,6 +1806,11 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 if (TryGetNameOfParameterLiteral(node, nameOf, out var literal))
                     return literal.WithTriviaFrom(node);
 
+                // nameof(T) on a generic method type parameter would be
+                // CS0103 at the call site after the method is removed. #3649
+                if (TryGetNameOfMethodTypeParameterLiteral(nameOf, out var typeLiteral))
+                    return typeLiteral.WithTriviaFrom(node);
+
                 // nameof(Widget.x) still binds after inlining when x is
                 // also a parameter. Do not visit its identifiers: replacing
                 // the member name throws InvalidCastException. #3629
@@ -1837,6 +1842,45 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             }
 
             return replacement.WithoutTrivia().WithTriviaFrom(node);
+        }
+
+        private bool TryGetNameOfMethodTypeParameterLiteral(
+            INameOfOperation nameOf,
+            out LiteralExpressionSyntax literal)
+        {
+            literal = null!;
+
+            // Walk the nameof argument's syntax rather than ITypeParameter*
+            // operations: a type-parameter name binds as ITypeParameterSymbol
+            // via GetSymbolInfo.
+            ITypeParameterSymbol? typeParameter = null;
+            if (nameOf.Argument.Syntax is { } argumentSyntax)
+            {
+                foreach (var node in argumentSyntax.DescendantNodesAndSelf())
+                {
+                    if (_model.GetSymbolInfo(node, _cancellationToken).Symbol is ITypeParameterSymbol symbol)
+                    {
+                        typeParameter = symbol;
+                        break;
+                    }
+                }
+            }
+
+            // Only method type parameters leave scope when the method is
+            // inlined. Class-level T stays valid at the call site.
+            if (typeParameter?.ContainingSymbol is not IMethodSymbol)
+                return false;
+
+            var name = nameOf.ConstantValue.HasValue
+                ? nameOf.ConstantValue.Value as string
+                : typeParameter.Name;
+            if (string.IsNullOrEmpty(name))
+                return false;
+
+            literal = SyntaxFactory.LiteralExpression(
+                SyntaxKind.StringLiteralExpression,
+                SyntaxFactory.Literal(name));
+            return true;
         }
 
         private bool TryGetNameOfParameterLiteral(
