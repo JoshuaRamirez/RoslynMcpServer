@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 - `introduce_field` and `extract_variable` refuse a static class type used as a field or local type, with 3116 InvalidTargetType (#2973). Selecting a type-name receiver such as `Console` in `Console.WriteLine("hi")` (or a user-defined `static class Util`) previously reported success and emitted `private System.Console _console = Console;` / `var console = Console;`, which failed to compile with CS0723. Apply and preview now refuse and write nothing. An instance expression such as `new StringBuilder()` still promotes or extracts cleanly.
+- `generate_property` and `introduce_field` refuse to add a second instance field to an `[InlineArray]` struct, with 3116 InvalidTargetType (#3204). Adding `public int Count { get; set; }` or promoting `int factor = 3;` to `private int _factor` previously reported success and failed to compile with CS9169. Apply and preview now refuse and write nothing; `allFiles` skips those types and still generates or promotes on an ordinary sibling type. Wrapping the existing element field, and introducing a `static` field, still succeed.
 
 ## [0.18.0] - 2026-11-29
 

@@ -880,6 +880,14 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                 ErrorCodes.InvalidTargetType,
                 "Cannot introduce an instance field into a static type.");
         }
+
+        // Inline array structs must have exactly one instance field (CS9169). #3204
+        if (!isStaticField && NamedTypeHelpers.IsInlineArray(symbol))
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidTargetType,
+                $"Cannot add an instance field to [InlineArray] struct '{symbol.Name}'.");
+        }
     }
 
     private static void ValidateNameAvailable(
