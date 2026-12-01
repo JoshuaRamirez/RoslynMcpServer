@@ -752,7 +752,13 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             .OfType<PropertyDeclarationSyntax>();
 
         if (!string.IsNullOrWhiteSpace(propertyName))
-            properties = properties.Where(p => p.Identifier.Text == propertyName);
+        {
+            // Match Identifier.ValueText so PropertyName "class" finds
+            // `public int @class`. Normalize a leading @ on the argument
+            // as well (`"@class"`). #3575
+            var requested = SyntaxIdentifierValidation.NormalizeIdentifier(propertyName);
+            properties = properties.Where(p => p.Identifier.ValueText == requested);
+        }
 
         // Column without line is not a source position: substituting each
         // candidate's own start line would match every equally-aligned
