@@ -320,23 +320,9 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                 ErrorCodes.TypeNotFound,
                 $"Class '{@params.TypeName}' not found in file.");
 
-        // Add base class to type
-        var baseType = SyntaxFactory.SimpleBaseType(SyntaxFactory.ParseTypeName(@params.BaseClassName!));
-
-        ClassDeclarationSyntax newTypeDecl;
-        if (updatedTypeDecl.BaseList == null)
-        {
-            newTypeDecl = updatedTypeDecl.WithBaseList(
-                SyntaxFactory.BaseList(SyntaxFactory.SingletonSeparatedList<BaseTypeSyntax>(baseType)));
-        }
-        else
-        {
-            // Insert base class before interfaces
-            var newBaseList = SyntaxFactory.BaseList(
-                SyntaxFactory.SeparatedList(
-                    new[] { baseType }.Concat(updatedTypeDecl.BaseList.Types)));
-            newTypeDecl = updatedTypeDecl.WithBaseList(newBaseList);
-        }
+        // Add base class to type (insert first, with space before `where`).
+        var newTypeDecl = TypeBaseListHelpers.WithAddedBaseType(
+            updatedTypeDecl, @params.BaseClassName!, insertFirst: true);
 
         // Remove extracted members from derived class. Multi-variable
         // event fields drop only the selected declarators. Indexers
@@ -918,21 +904,8 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                 ErrorCodes.TypeNotFound,
                 $"Class '{@params.TypeName}' not found in file.");
 
-        var baseType = SyntaxFactory.SimpleBaseType(SyntaxFactory.ParseTypeName(@params.BaseClassName!));
-
-        ClassDeclarationSyntax newTypeDecl;
-        if (updatedTypeDecl.BaseList == null)
-        {
-            newTypeDecl = updatedTypeDecl.WithBaseList(
-                SyntaxFactory.BaseList(SyntaxFactory.SingletonSeparatedList<BaseTypeSyntax>(baseType)));
-        }
-        else
-        {
-            var newBaseList = SyntaxFactory.BaseList(
-                SyntaxFactory.SeparatedList(
-                    new[] { baseType }.Concat(updatedTypeDecl.BaseList.Types)));
-            newTypeDecl = updatedTypeDecl.WithBaseList(newBaseList);
-        }
+        var newTypeDecl = TypeBaseListHelpers.WithAddedBaseType(
+            updatedTypeDecl, @params.BaseClassName!, insertFirst: true);
 
         var removalNames = memberNames.ToHashSet();
         foreach (var extracted in membersToExtract)
