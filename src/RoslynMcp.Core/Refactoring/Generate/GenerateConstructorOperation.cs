@@ -226,7 +226,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         {
             throw new RefactoringException(
                 ErrorCodes.CompilationError,
-                $"Cannot generate a constructor that assigns '{conditional.Name}' because it is declared under a preprocessor directive; the assignment would sit outside the directive (CS0117).");
+                $"Cannot generate a constructor that assigns '{conditional.Name}' because it is declared under a preprocessor directive; the assignment would sit outside the directive (CS0117 / CS1061).");
         }
 
         // callBase prefix-matching uses generated parameter order. Inherited
@@ -756,27 +756,35 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
     }
 
     /// <summary>
-    /// A member (or leftover struct field / field-like event) declared under
-    /// <c>#if</c> / <c>#elif</c> / <c>#else</c> cannot safely be assigned by a
-    /// constructor that sits outside that directive (CS0117 in other
-    /// configurations). #3481
+    /// A member (or leftover struct field / field-like event that must be
+    /// assigned by name) declared under <c>#if</c> / <c>#elif</c> /
+    /// <c>#else</c> cannot safely be assigned by a constructor that sits
+    /// outside that directive (CS0117 / CS1061 in other configurations).
+    /// A leftover is only a problem when the struct would emit
+    /// <c>this.M = default;</c> rather than <c>: this()</c> — i.e. when it
+    /// has a member initializer or a user-declared parameterless constructor.
+    /// #3481
     /// </summary>
     private static ISymbol? FindConditionallyDeclaredAssignedMember(
         INamedTypeSymbol typeSymbol,
         IReadOnlyList<ISymbol> members,
         TypeDeclarationSyntax typeDeclaration)
     {
+        var originStart = GetConditionalOrigin(typeDeclaration);
         foreach (var member in members)
         {
-            if (IsDeclaredUnderConditionalDirective(member))
+            if (IsDeclaredUnderConditionalDirective(member, typeDeclaration, originStart))
                 return member;
         }
 
-        if (RequiresStructDefiniteAssignment(typeSymbol, typeDeclaration.SyntaxTree))
+        // : this() zero-initializes leftovers without naming them, so a
+        // leftover under #if is safe unless that path is not used.
+        if (RequiresStructDefiniteAssignment(typeSymbol, typeDeclaration.SyntaxTree)
+            && MustAssignStructLeftoversByName(typeSymbol))
         {
             foreach (var leftover in GetUnassignedStructMembers(typeSymbol, members))
             {
-                if (IsDeclaredUnderConditionalDirective(leftover))
+                if (IsDeclaredUnderConditionalDirective(leftover, typeDeclaration, originStart))
                     return leftover;
             }
         }
@@ -784,45 +792,91 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         return null;
     }
 
-    private static bool IsDeclaredUnderConditionalDirective(ISymbol member)
+    private static bool MustAssignStructLeftoversByName(INamedTypeSymbol typeSymbol) =>
+        HasUserDeclaredParameterlessInstanceConstructor(typeSymbol)
+        || HasInstanceMemberInitializers(typeSymbol);
+
+    private static bool IsDeclaredUnderConditionalDirective(
+        ISymbol member,
+        TypeDeclarationSyntax typeDeclaration,
+        int originStart)
     {
         foreach (var syntaxRef in member.DeclaringSyntaxReferences)
         {
             var node = syntaxRef.GetSyntax();
-            if (IsInsideConditionalDirectiveRegion(node))
+            if (IsInsideConditionalDirectiveRegion(
+                    node, typeDeclaration.SyntaxTree, originStart))
+            {
                 return true;
+            }
         }
 
         return false;
     }
 
     /// <summary>
-    /// True when <paramref name="node"/> sits after an unmatched
-    /// <c>#if</c> (or <c>#elif</c> / <c>#else</c> branch) in its syntax
-    /// tree. <c>#region</c> is ignored.
+    /// True when <paramref name="node"/> is inside a conditional directive
+    /// region that does not also wrap the constructor insertion point.
+    /// <c>#if</c> blocks that wrap the whole type, namespace, or an outer
+    /// type are ignored when the constructor would be inserted in the same
+    /// region. A member in a different syntax tree is refused whenever any
+    /// <c>#if</c> wraps it. <c>#region</c> is ignored.
     /// </summary>
-    internal static bool IsInsideConditionalDirectiveRegion(SyntaxNode node)
+    internal static bool IsInsideConditionalDirectiveRegion(
+        SyntaxNode node,
+        SyntaxTree originTree,
+        int originStart)
     {
-        var root = node.SyntaxTree.GetRoot();
-        var start = node.SpanStart;
-        var depth = 0;
-        for (var directive = root.GetFirstDirective();
-             directive != null && directive.SpanStart <= start;
+        var openAtMember = GetOpenConditionalDirectives(node.SyntaxTree, node.SpanStart);
+        if (openAtMember.Count == 0)
+            return false;
+
+        if (node.SyntaxTree != originTree)
+            return true;
+
+        var openAtOrigin = GetOpenConditionalDirectives(originTree, originStart);
+        return openAtMember.Any(directive =>
+            openAtOrigin.All(origin => !ReferenceEquals(origin, directive)));
+    }
+
+    private static List<DirectiveTriviaSyntax> GetOpenConditionalDirectives(
+        SyntaxTree tree, int position)
+    {
+        var open = new List<DirectiveTriviaSyntax>();
+        for (var directive = tree.GetRoot().GetFirstDirective();
+             directive != null && directive.SpanStart <= position;
              directive = directive.GetNextDirective())
         {
             switch (directive.Kind())
             {
                 case SyntaxKind.IfDirectiveTrivia:
-                    depth++;
+                    open.Add(directive);
                     break;
                 case SyntaxKind.EndIfDirectiveTrivia:
-                    if (depth > 0)
-                        depth--;
+                    if (open.Count > 0)
+                        open.RemoveAt(open.Count - 1);
                     break;
             }
         }
 
-        return depth > 0;
+        return open;
+    }
+
+    /// <summary>
+    /// Origin for <see cref="IsInsideConditionalDirectiveRegion"/>: the
+    /// start of the type body, so <c>#if</c> wrappers around the type,
+    /// namespace, or an outer type are shared with the constructor, while
+    /// directives that open after the opening brace are not. This is not
+    /// the last-field insertion index — that position can sit inside a
+    /// member-level <c>#if</c> (pre-existing <see cref="InsertConstructor"/>
+    /// placement).
+    /// </summary>
+    private static int GetConditionalOrigin(TypeDeclarationSyntax typeDeclaration)
+    {
+        if (!typeDeclaration.OpenBraceToken.IsMissing)
+            return typeDeclaration.OpenBraceToken.Span.End;
+
+        return typeDeclaration.SpanStart;
     }
 
     private static List<ISymbol> GetMembersToInitialize(

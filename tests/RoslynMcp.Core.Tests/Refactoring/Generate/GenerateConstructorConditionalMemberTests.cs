@@ -11,7 +11,7 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 /// <summary>
 /// Regression tests for #3481: generate_constructor assigned members
 /// declared under #if from a constructor that sits outside the directive
-/// (CS0117 in other configurations).
+/// (CS0117 / CS1061 in other configurations).
 /// </summary>
 public class GenerateConstructorConditionalMemberTests
 {
@@ -45,6 +45,48 @@ public class GenerateConstructorConditionalMemberTests
         }
         """;
 
+    private const string IfWrappedClassSource = """
+        #if FOO
+        public class C
+        {
+            public int x;
+            public int y;
+        }
+        #endif
+        """;
+
+    private const string IfLeftoverWithInitializerSource = """
+        using System;
+
+        public struct Cell
+        {
+            public int x;
+            public int y = 1;
+        #if NET9_0
+            public event Action D;
+        #endif
+        }
+        """;
+
+    private const string IfLeftoverWithParameterlessCtorSource = """
+        using System;
+
+        public struct Cell
+        {
+            public Cell() { }
+            public int x;
+        #if NET9_0
+            public event Action D;
+        #endif
+        }
+        """;
+
+    private const string ExpectedIfFieldMessage =
+        "Cannot generate a constructor that assigns 'extra' because it is declared under a preprocessor directive; the assignment would sit outside the directive (CS0117 / CS1061).";
+
+    private const string ExpectedIfLeftoverMessage =
+        "Cannot generate a constructor that assigns 'D' because it is declared under a preprocessor directive; the assignment would sit outside the directive (CS0117 / CS1061).";
+
     [SkippableFact]
     public async Task GenerateConstructor_IfField_ThrowsCompilationError()
     {
@@ -55,21 +97,52 @@ public class GenerateConstructorConditionalMemberTests
             Generate(workspace, "C"));
 
         Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
-        Assert.Contains("preprocessor", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(ExpectedIfFieldMessage, ex.Message);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
     [SkippableFact]
-    public async Task GenerateConstructor_IfEventOnStruct_ThrowsCompilationError()
+    public async Task GenerateConstructor_IfEventOnStruct_UsesThisInitializer()
     {
         await using var workspace = await TempWorkspace.CreateAsync(IfEventStructSource, langVersion: "10");
+        var result = await Generate(workspace, "Cell");
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("public Cell(int x)", after, StringComparison.Ordinal);
+        Assert.Contains(": this()", after, StringComparison.Ordinal);
+        Assert.Contains("this.x = x", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("this.D", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_IfLeftoverOnStructWithInitializer_ThrowsCompilationError()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            IfLeftoverWithInitializerSource, langVersion: "10");
         var before = await File.ReadAllTextAsync(workspace.SourcePath);
 
         var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
             Generate(workspace, "Cell"));
 
         Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
-        Assert.Contains("preprocessor", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(ExpectedIfLeftoverMessage, ex.Message);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_IfLeftoverOnStructWithParameterlessCtor_ThrowsCompilationError()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            IfLeftoverWithParameterlessCtorSource, langVersion: "10");
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Generate(workspace, "Cell"));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Equal(ExpectedIfLeftoverMessage, ex.Message);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
@@ -83,6 +156,7 @@ public class GenerateConstructorConditionalMemberTests
             Generate(workspace, "C", preview: true));
 
         Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Equal(ExpectedIfFieldMessage, ex.Message);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
@@ -97,6 +171,53 @@ public class GenerateConstructorConditionalMemberTests
         Assert.Contains("public C(int x, int y)", after, StringComparison.Ordinal);
         Assert.Contains("this.x = x", after, StringComparison.Ordinal);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_ClassWrappedInIfDef_StillGenerates()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(IfWrappedClassSource);
+        var result = await Generate(workspace, "C");
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("public C(int x, int y)", after, StringComparison.Ordinal);
+        Assert.Contains("this.x = x", after, StringComparison.Ordinal);
+        Assert.Contains("this.y = y", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_ClassWrappedInIfDef_AllFiles_StillGenerates()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(IfWrappedClassSource);
+        var result = await new GenerateConstructorOperation(workspace.Context).ExecuteAsync(
+            new GenerateConstructorParams
+            {
+                AllFiles = true,
+                SourceFile = workspace.SourcePath
+            });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("public C(int x, int y)", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_IfField_AllFiles_SkipsAndDoesNotWrite()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(IfFieldSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var result = await new GenerateConstructorOperation(workspace.Context).ExecuteAsync(
+            new GenerateConstructorParams
+            {
+                AllFiles = true,
+                SourceFile = workspace.SourcePath
+            });
+
+        Assert.True(result.Success, result.Error?.Message);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
     private static Task<RefactoringResult> Generate(
@@ -128,6 +249,7 @@ public class GenerateConstructorConditionalMemberTests
                     <TargetFramework>net9.0</TargetFramework>
                     <Nullable>enable</Nullable>
                     <LangVersion>{langVersion}</LangVersion>
+                    <DefineConstants>$(DefineConstants);FOO</DefineConstants>
                     <ImplicitUsings>disable</ImplicitUsings>
                     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
                     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
