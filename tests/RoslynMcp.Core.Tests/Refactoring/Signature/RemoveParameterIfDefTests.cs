@@ -186,6 +186,128 @@ public class RemoveParameterIfDefTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    private const string CtorIfBetweenParameters = """
+        public class C
+        {
+            public C(int first,
+        #if EXTRA
+                int mid,
+        #endif
+                int last)
+            {
+                System.Console.WriteLine(last);
+            }
+        }
+        """;
+
+    private const string CtorRegionBetweenParameters = """
+        public class C
+        {
+            public C(int first,
+        #region unused
+                int last)
+        #endregion
+            {
+                System.Console.WriteLine(last);
+            }
+        }
+        """;
+
+    private const string LocalFunctionIfBetweenParameters = """
+        public class C
+        {
+            public void Host()
+            {
+                void Inner(int first,
+        #if EXTRA
+                    int mid,
+        #endif
+                    int last)
+                {
+                    System.Console.WriteLine(last);
+                }
+
+                Inner(1, 2);
+            }
+        }
+        """;
+
+    private const string LocalFunctionRegionBetweenParameters = """
+        public class C
+        {
+            public void Host()
+            {
+                void Inner(int first,
+        #region unused
+                    int last)
+        #endregion
+                {
+                    System.Console.WriteLine(last);
+                }
+
+                Inner(1, 2);
+            }
+        }
+        """;
+
+    private const string CtorInitializerAndCreationIf = """
+        public class C
+        {
+            public C(int first, int last)
+            {
+                System.Console.WriteLine(last);
+            }
+
+            public C(bool marker) : this(1,
+        #if true
+                2
+        #endif
+                )
+            {
+            }
+
+            public static C Make() => new C(1,
+        #if true
+                2
+        #endif
+                );
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(nameof(CtorIfBetweenParameters), CtorIfBetweenParameters, "C")]
+    [InlineData(nameof(CtorRegionBetweenParameters), CtorRegionBetweenParameters, "C")]
+    [InlineData(nameof(LocalFunctionIfBetweenParameters), LocalFunctionIfBetweenParameters, "Inner")]
+    [InlineData(nameof(LocalFunctionRegionBetweenParameters), LocalFunctionRegionBetweenParameters, "Inner")]
+    public async Task RemoveParameter_DirectiveInCtorOrLocalFunctionParameterList_ThrowsCompilationError(
+        string name, string source, string method)
+    {
+        _ = name;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Remove(workspace, method, "first"));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Contains("preprocessor", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task RemoveParameter_CtorInitializerAndObjectCreationIf_ThrowsCompilationError()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(CtorInitializerAndCreationIf);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Remove(workspace, "C", "first", line: FindLine(CtorInitializerAndCreationIf, "public C(int first, int last)")));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Contains("preprocessor", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     [SkippableFact]
     public async Task RemoveParameter_OrdinaryParameterList_StillRemoves()
     {
