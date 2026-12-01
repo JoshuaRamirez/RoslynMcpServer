@@ -926,8 +926,12 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
         var (sameLine, afterLine) = SplitTrailingTrivia(trailing);
         var (directiveLeading, memberLeading) = SplitLeadingTrivia(original.GetLeadingTrivia());
 
+        // Indent the field like sibling members; directives stay on their
+        // own preceding lines. #3643
+        var indent = MemberIndentTrivia(original.GetLeadingTrivia())
+            .Last(t => t.IsKind(SyntaxKind.WhitespaceTrivia));
         var field = backingField
-            .WithLeadingTrivia(EnsureEndsWithEndOfLine(directiveLeading))
+            .WithLeadingTrivia(EnsureEndsWithEndOfLine(directiveLeading).Add(indent))
             .WithSemicolonToken(
                 backingField.SemicolonToken.WithTrailingTrivia(
                     EnsureEndsWithEndOfLine(sameLine)));
