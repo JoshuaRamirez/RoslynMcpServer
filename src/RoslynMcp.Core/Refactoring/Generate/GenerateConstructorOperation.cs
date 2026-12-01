@@ -222,6 +222,13 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                 "No members found to initialize in constructor.");
         }
 
+        if (FindConditionallyDeclaredAssignedMember(typeSymbol, members, typeDeclaration) is { } conditional)
+        {
+            throw new RefactoringException(
+                ErrorCodes.CompilationError,
+                $"Cannot generate a constructor that assigns '{conditional.Name}' because it is declared under a preprocessor directive; the assignment would sit outside the directive (CS0117).");
+        }
+
         // callBase prefix-matching uses generated parameter order. Inherited
         // members are typically the ones passed to the base constructor, so
         // they come first when includeInheritedMembers collected any.
@@ -611,6 +618,9 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         if (members.Count == 0)
             return null;
 
+        if (FindConditionallyDeclaredAssignedMember(typeSymbol, members, typeDeclaration) != null)
+            return null;
+
         if (@params.CallBase && !@params.CopyConstructor && IsEligibleForCallBase(typeSymbol))
             members = OrderMembersForCallBase(members, typeSymbol);
 
@@ -743,6 +753,76 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             newTypeDeclaration = (TypeDeclarationSyntax)newTypeDeclaration.WithoutAnnotations(targetTypeAnnotation);
         var newRoot = root.ReplaceNode(typeDeclaration, newTypeDeclaration);
         return document.WithSyntaxRoot(newRoot).Project.Solution;
+    }
+
+    /// <summary>
+    /// A member (or leftover struct field / field-like event) declared under
+    /// <c>#if</c> / <c>#elif</c> / <c>#else</c> cannot safely be assigned by a
+    /// constructor that sits outside that directive (CS0117 in other
+    /// configurations). #3481
+    /// </summary>
+    private static ISymbol? FindConditionallyDeclaredAssignedMember(
+        INamedTypeSymbol typeSymbol,
+        IReadOnlyList<ISymbol> members,
+        TypeDeclarationSyntax typeDeclaration)
+    {
+        foreach (var member in members)
+        {
+            if (IsDeclaredUnderConditionalDirective(member))
+                return member;
+        }
+
+        if (RequiresStructDefiniteAssignment(typeSymbol, typeDeclaration.SyntaxTree))
+        {
+            foreach (var leftover in GetUnassignedStructMembers(typeSymbol, members))
+            {
+                if (IsDeclaredUnderConditionalDirective(leftover))
+                    return leftover;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsDeclaredUnderConditionalDirective(ISymbol member)
+    {
+        foreach (var syntaxRef in member.DeclaringSyntaxReferences)
+        {
+            var node = syntaxRef.GetSyntax();
+            if (IsInsideConditionalDirectiveRegion(node))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="node"/> sits after an unmatched
+    /// <c>#if</c> (or <c>#elif</c> / <c>#else</c> branch) in its syntax
+    /// tree. <c>#region</c> is ignored.
+    /// </summary>
+    internal static bool IsInsideConditionalDirectiveRegion(SyntaxNode node)
+    {
+        var root = node.SyntaxTree.GetRoot();
+        var start = node.SpanStart;
+        var depth = 0;
+        for (var directive = root.GetFirstDirective();
+             directive != null && directive.SpanStart <= start;
+             directive = directive.GetNextDirective())
+        {
+            switch (directive.Kind())
+            {
+                case SyntaxKind.IfDirectiveTrivia:
+                    depth++;
+                    break;
+                case SyntaxKind.EndIfDirectiveTrivia:
+                    if (depth > 0)
+                        depth--;
+                    break;
+            }
+        }
+
+        return depth > 0;
     }
 
     private static List<ISymbol> GetMembersToInitialize(
