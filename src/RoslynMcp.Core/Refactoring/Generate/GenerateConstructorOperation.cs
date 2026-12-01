@@ -331,7 +331,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         if (@params.Preview)
         {
             return await CreatePreviewResultAsync(
-                operationId, @params, bodyMembers, constructor, exactMatch, document.Project.Solution, copyParameterName, addClassBaseCopy, callBase, cancellationToken);
+                operationId, @params, bodyMembers, constructor, exactMatch, document.Project.Solution, copyParameterName, addClassBaseCopy, callBase, typeDeclaration, cancellationToken);
         }
 
         var solution = document.Project.Solution;
@@ -2156,6 +2156,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         string? copyParameterName,
         bool addClassBaseCopy,
         CallBaseResolution callBase,
+        TypeDeclarationSyntax typeDeclaration,
         CancellationToken cancellationToken)
     {
         var replacing = exactMatch != null;
@@ -2177,8 +2178,10 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                 ? $" with callBase : base({FormatCallBaseArguments(callBase)}) initializer ({FormatBaseConstructor(callBase.BaseConstructor)})"
                 : " (no callBase initializer was added)";
 
-        // Show the generated constructor as the "after" snippet
-        var afterSnippet = constructor.NormalizeWhitespace().ToFullString();
+        // Run the same InsertConstructor / PlaceConstructorOutsideConditionals
+        // path as apply so the snippet is indented and, when the last field
+        // sits under #if, appears after the closing #endif (#3628).
+        var afterSnippet = BuildConstructorPreviewSnippet(typeDeclaration, constructor);
 
         var pendingChanges = new List<PendingChange>
         {
@@ -2222,6 +2225,125 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         }
 
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
+    }
+
+    /// <summary>
+    /// After-snippet for preview: the constructor as it would be inserted,
+    /// including trailing <c>#endif</c> trivia moved by
+    /// <see cref="PlaceConstructorOutsideConditionals"/> and indented to
+    /// match existing members. The file is not written.
+    /// </summary>
+    private static string BuildConstructorPreviewSnippet(
+        TypeDeclarationSyntax typeDeclaration,
+        ConstructorDeclarationSyntax constructor)
+    {
+        var previewType = InsertConstructor(typeDeclaration, constructor);
+        var inserted = FindInsertedConstructor(previewType, constructor)
+            ?? constructor;
+        var indent = GetMemberIndent(typeDeclaration);
+
+        var prefix = "";
+        var members = previewType.Members;
+        var index = members.IndexOf(inserted);
+        if (index > 0)
+        {
+            var trailing = members[index - 1].GetTrailingTrivia().ToFullString()
+                .Replace("\r\n", "\n", StringComparison.Ordinal);
+            if (trailing.Contains("#endif", StringComparison.Ordinal) ||
+                trailing.Contains("#else", StringComparison.Ordinal) ||
+                trailing.Contains("#endregion", StringComparison.Ordinal))
+            {
+                prefix = trailing;
+            }
+        }
+
+        var ctorText = inserted.NormalizeWhitespace().ToFullString()
+            .Replace("\r\n", "\n", StringComparison.Ordinal);
+        return prefix + IndentPreviewLines(ctorText, indent);
+    }
+
+    private static ConstructorDeclarationSyntax? FindInsertedConstructor(
+        TypeDeclarationSyntax typeDeclaration,
+        ConstructorDeclarationSyntax template)
+    {
+        var templateParams = NormalizeParameterList(template.ParameterList);
+        ConstructorDeclarationSyntax? last = null;
+        foreach (var ctor in typeDeclaration.Members.OfType<ConstructorDeclarationSyntax>())
+        {
+            if (NormalizeParameterList(ctor.ParameterList) == templateParams)
+                last = ctor;
+        }
+
+        return last ?? typeDeclaration.Members.OfType<ConstructorDeclarationSyntax>().LastOrDefault();
+    }
+
+    private static string NormalizeParameterList(ParameterListSyntax list) =>
+        string.Join(",", list.Parameters.Select(p => p.Identifier.ValueText));
+
+    private static string GetMemberIndent(TypeDeclarationSyntax typeDeclaration)
+    {
+        foreach (var member in typeDeclaration.Members)
+        {
+            var text = member.GetLeadingTrivia().ToFullString()
+                .Replace("\r\n", "\n", StringComparison.Ordinal);
+            var newline = text.LastIndexOf('\n');
+            var suffix = newline >= 0 ? text[(newline + 1)..] : text;
+            if (suffix.Length > 0 && suffix.All(ch => ch is ' ' or '\t'))
+                return suffix;
+        }
+
+        return "    ";
+    }
+
+    private static string IndentPreviewLines(string text, string indent)
+    {
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var minIndent = int.MaxValue;
+        foreach (var line in lines)
+        {
+            var leading = LeadingWhitespaceLength(line);
+            if (leading == line.Length)
+                continue;
+
+            if (line[leading] == '#')
+                continue;
+
+            if (leading < minIndent)
+                minIndent = leading;
+        }
+
+        if (minIndent == int.MaxValue)
+            minIndent = 0;
+
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            var leading = LeadingWhitespaceLength(line);
+            if (leading == line.Length)
+            {
+                lines[i] = "";
+                continue;
+            }
+
+            var content = line[leading..];
+            if (content.StartsWith('#'))
+            {
+                lines[i] = content;
+                continue;
+            }
+
+            lines[i] = indent + line[minIndent..];
+        }
+
+        return string.Join("\n", lines);
+    }
+
+    private static int LeadingWhitespaceLength(string line)
+    {
+        var i = 0;
+        while (i < line.Length && line[i] is ' ' or '\t')
+            i++;
+        return i;
     }
 
     private static string FormatCallBaseArguments(CallBaseResolution callBase)
