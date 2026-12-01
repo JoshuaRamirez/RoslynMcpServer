@@ -9,9 +9,10 @@ using Xunit;
 namespace RoslynMcp.Core.Tests.Refactoring;
 
 /// <summary>
-/// Regression tests for #3577: remove_parameter of the first parameter
-/// when a <c>#if</c> sits between parameters left the directive mid-line
-/// after <c>(</c> (CS1040 / CS1028).
+/// Regression tests for #3577: remove_parameter left preprocessor
+/// directives mid-line (CS1040 / CS1028) when rewriting a parameter
+/// list or call-site argument list. The gate covers any directive
+/// trivia, plus related override / implementation declarations.
 /// </summary>
 public class RemoveParameterIfDefTests
 {
@@ -61,6 +62,130 @@ public class RemoveParameterIfDefTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    private const string RegionBetweenParameters = """
+        public class C
+        {
+            public void M(int first,
+        #region unused
+                int last)
+        #endregion
+            {
+                System.Console.WriteLine(last);
+            }
+        }
+        """;
+
+    private const string PragmaBetweenParameters = """
+        public class C
+        {
+            public void M(int first,
+        #pragma warning disable IDE0060
+                int last)
+            {
+                System.Console.WriteLine(last);
+            }
+        }
+        """;
+
+    private const string NullableBetweenParameters = """
+        public class C
+        {
+            public void M(int first,
+        #nullable disable
+                int last)
+            {
+                System.Console.WriteLine(last);
+            }
+        }
+        """;
+
+    private const string OverrideWithIf = """
+        public class Base
+        {
+            public virtual void M(int first, int last)
+            {
+                System.Console.WriteLine(last);
+            }
+        }
+
+        public class Derived : Base
+        {
+            public override void M(int first,
+        #if true
+                int last
+        #endif
+                )
+            {
+                System.Console.WriteLine(last);
+            }
+        }
+        """;
+
+    private const string CallSiteWithIf = """
+        public class C
+        {
+            public void M(int first, int last)
+            {
+                System.Console.WriteLine(last);
+            }
+
+            public void Run()
+            {
+                M(1,
+        #if true
+                    2
+        #endif
+                    );
+            }
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(nameof(RegionBetweenParameters), RegionBetweenParameters)]
+    [InlineData(nameof(PragmaBetweenParameters), PragmaBetweenParameters)]
+    [InlineData(nameof(NullableBetweenParameters), NullableBetweenParameters)]
+    public async Task RemoveParameter_NonIfDirectiveInTargetList_ThrowsCompilationError(string name, string source)
+    {
+        _ = name;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Remove(workspace, "M", "first"));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Contains("preprocessor", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task RemoveParameter_OverrideParameterListHasIf_ThrowsCompilationError()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(OverrideWithIf);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Remove(workspace, "M", "first", line: FindLine(OverrideWithIf, "public virtual void M")));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Contains("preprocessor", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task RemoveParameter_CallSiteArgumentListHasIf_ThrowsCompilationError()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(CallSiteWithIf);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Remove(workspace, "M", "first"));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Contains("preprocessor", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     [SkippableFact]
     public async Task RemoveParameter_OrdinaryParameterList_StillRemoves()
     {
@@ -75,15 +200,30 @@ public class RemoveParameterIfDefTests
     }
 
     private static Task<RefactoringResult> Remove(
-        TempWorkspace workspace, string method, string parameter, bool preview = false, bool force = true) =>
+        TempWorkspace workspace, string method, string parameter, bool preview = false, bool force = true, int? line = null) =>
         new RemoveParameterOperation(workspace.Context).ExecuteAsync(new RemoveParameterParams
         {
             SourceFile = workspace.SourcePath,
             MethodName = method,
             ParameterName = parameter,
             Force = force,
-            Preview = preview
+            Preview = preview,
+            Line = line
         });
+
+    private static int FindLine(string source, string snippet)
+    {
+        var index = source.IndexOf(snippet, StringComparison.Ordinal);
+        if (index < 0)
+            throw new InvalidOperationException($"Snippet not found: {snippet}");
+        var line = 1;
+        for (var i = 0; i < index; i++)
+        {
+            if (source[i] == '\n')
+                line++;
+        }
+        return line;
+    }
 
     private sealed class TempWorkspace : IAsyncDisposable
     {
