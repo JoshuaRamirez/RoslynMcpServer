@@ -441,7 +441,9 @@ public static class SyntaxGenerationHelper
 
         var returnType = SyntaxFactory.ParseTypeName(method.ReturnType.ToDisplayString());
 
-        var methodDecl = SyntaxFactory.MethodDeclaration(returnType, method.Name)
+        // EscapedIdentifier so a member named `class` is emitted as `@class`
+        // (bare `int class();` is CS1519 / CS1001). #1297
+        var methodDecl = SyntaxFactory.MethodDeclaration(returnType, EscapedIdentifier(method.Name))
             .WithAttributeLists(UnscopedRefAttributeLists(method))
             .WithParameterList(SyntaxFactory.ParameterList(SyntaxFactory.SeparatedList(parameters)))
             .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
@@ -480,7 +482,7 @@ public static class SyntaxGenerationHelper
 
         var propertyDecl = SyntaxFactory.PropertyDeclaration(
                 SyntaxFactory.ParseTypeName(property.Type.ToDisplayString()),
-                property.Name)
+                EscapedIdentifier(property.Name))
             .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors)));
         if (HasUnscopedRef(property))
             propertyDecl = propertyDecl.WithAttributeLists(UnscopedRefAttributeLists(property));
@@ -577,7 +579,7 @@ public static class SyntaxGenerationHelper
         // Interface events use field syntax
         return SyntaxFactory.EventDeclaration(
                 SyntaxFactory.ParseTypeName(eventSymbol.Type.ToDisplayString()),
-                eventSymbol.Name)
+                EscapedIdentifier(eventSymbol.Name))
             .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
     }
 
