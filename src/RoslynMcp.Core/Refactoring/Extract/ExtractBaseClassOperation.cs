@@ -215,7 +215,7 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
             @params.MakeAbstract);
 
         // Get namespace
-        var namespaceName = typeSymbol.ContainingNamespace?.ToDisplayString();
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
 
         // Explicit targetFile always wins. separateFile=true with no targetFile
         // writes {BaseClassName}.cs next to the source.
@@ -746,6 +746,23 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
     /// Namespace-qualified metadata name for a derived base class
     /// (<c>Ns.TypeBase</c> / <c>TypeBase</c> in the global namespace).
     /// </summary>
+    /// <summary>
+    /// The source type's namespace, or <see langword="null"/> when it is
+    /// the global namespace. <c>ToDisplayString()</c> on the global
+    /// namespace is <c>"&lt;global namespace&gt;"</c>, which is not a
+    /// legal namespace identifier (CS1001). #1394
+    /// </summary>
+    internal static string? GetContainingNamespaceName(INamedTypeSymbol typeSymbol)
+    {
+        if (typeSymbol.ContainingNamespace is null
+            || typeSymbol.ContainingNamespace.IsGlobalNamespace)
+        {
+            return null;
+        }
+
+        return typeSymbol.ContainingNamespace.ToDisplayString();
+    }
+
     internal static string BuildBaseClassKey(INamedTypeSymbol typeSymbol, string baseClassName)
     {
         if (typeSymbol.ContainingNamespace == null || typeSymbol.ContainingNamespace.IsGlobalNamespace)
@@ -853,7 +870,7 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
             membersToExtract,
             @params.MakeAbstract);
 
-        var namespaceName = typeSymbol.ContainingNamespace?.ToDisplayString();
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
 
         var targetTypeAnnotation = new SyntaxAnnotation("extract-base-class-target-type");
         var previousTree = root.SyntaxTree;
