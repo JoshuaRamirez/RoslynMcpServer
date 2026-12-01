@@ -290,7 +290,8 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
             // still in the semantic model's tree; the rewriter then skips them (#3281).
             var blocked = root.DescendantNodes()
                 .OfType<PropertyDeclarationSyntax>()
-                .Where(p => TryGetInitializedBackingField(p, semanticModel, out _))
+                .Where(p => TryGetInitializedBackingField(p, semanticModel, out _)
+                    || TryGetIncompatibleAutoPropertyBackingField(p, semanticModel, out _))
                 .ToList();
             if (blocked.Count > 0)
                 root = root.ReplaceNodes(blocked, (_, rewritten) => rewritten.WithAdditionalAnnotations(InitializedBackingFieldAnnotation));
@@ -378,7 +379,168 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
                 $"Backing field '{fieldName}' has an initializer; the auto-property would start at its default value instead.");
         }
 
+        if (TryGetIncompatibleAutoPropertyBackingField(property, semanticModel, out var incompatibleMessage))
+        {
+            throw new RefactoringException(ErrorCodes.CannotConvert, incompatibleMessage);
+        }
+
         return (root.ReplaceNode(property, newProperty), before, after);
+    }
+
+    /// <summary>
+    /// True when ToAutoProperty would change storage or memory semantics of the
+    /// field the getter returns or the setter assigns: a static/instance mismatch
+    /// (#3199), a <c>volatile</c> field, or a <c>[ThreadStatic]</c> field.
+    /// Requires a semantic model bound to the property's tree.
+    /// </summary>
+    internal static bool TryGetIncompatibleAutoPropertyBackingField(
+        PropertyDeclarationSyntax property,
+        SemanticModel? semanticModel,
+        out string message)
+    {
+        message = string.Empty;
+        if (semanticModel == null || !TryGetBackingField(property, semanticModel, out var field))
+            return false;
+        if (semanticModel.GetDeclaredSymbol(property) is not IPropertySymbol propertySymbol)
+            return false;
+
+        if (field.IsStatic != propertySymbol.IsStatic)
+        {
+            message = field.IsStatic
+                ? $"Backing field '{field.Name}' is static but property '{propertySymbol.Name}' is instance; converting to an auto-property would change shared storage to per-instance storage."
+                : $"Backing field '{field.Name}' is instance but property '{propertySymbol.Name}' is static; converting to an auto-property would change per-instance storage to shared storage.";
+            return true;
+        }
+
+        if (field.IsVolatile)
+        {
+            message = $"Backing field '{field.Name}' is volatile; converting to an auto-property would drop volatile memory semantics.";
+            return true;
+        }
+
+        if (HasThreadStaticAttribute(field))
+        {
+            message = $"Backing field '{field.Name}' is [ThreadStatic]; converting to an auto-property would drop thread-local storage.";
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves the field returned by a trivial getter or assigned by a trivial
+    /// setter (<c>return _f;</c>, <c>=> this._f</c>, <c>set { _f = value; }</c>,
+    /// parentheses and <c>!</c> allowed). <c>this._f</c> on a static field binds
+    /// as CS0176 (Symbol is null), so CandidateSymbols and the member-access name
+    /// are consulted as well.
+    /// </summary>
+    internal static bool TryGetBackingField(
+        PropertyDeclarationSyntax property,
+        SemanticModel semanticModel,
+        out IFieldSymbol field)
+    {
+        field = null!;
+        if (property.SyntaxTree != semanticModel.SyntaxTree)
+            return false;
+
+        return TryResolveFieldExpression(GetTrivialGetterExpression(property), property, semanticModel, out field)
+            || TryResolveFieldExpression(GetTrivialSetterAssignmentTarget(property), property, semanticModel, out field);
+    }
+
+    private static bool TryResolveFieldExpression(
+        ExpressionSyntax? expression,
+        PropertyDeclarationSyntax property,
+        SemanticModel semanticModel,
+        out IFieldSymbol field)
+    {
+        field = null!;
+        if (expression == null)
+            return false;
+
+        var info = semanticModel.GetSymbolInfo(expression);
+        if (info.Symbol is IFieldSymbol resolved)
+        {
+            field = resolved;
+            return true;
+        }
+
+        // this._total on a static field: CS0176 leaves Symbol null.
+        foreach (var candidate in info.CandidateSymbols)
+        {
+            if (candidate is IFieldSymbol candidateField)
+            {
+                field = candidateField;
+                return true;
+            }
+        }
+
+        var name = expression switch
+        {
+            IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
+            MemberAccessExpressionSyntax { Name: IdentifierNameSyntax member } => member.Identifier.ValueText,
+            _ => null
+        };
+        if (name == null)
+            return false;
+
+        var containing = semanticModel.GetDeclaredSymbol(property)?.ContainingType;
+        var matches = containing?.GetMembers(name).OfType<IFieldSymbol>().ToList();
+        if (matches is { Count: 1 })
+        {
+            field = matches[0];
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasThreadStaticAttribute(IFieldSymbol field) =>
+        field.GetAttributes().Any(attribute =>
+            attribute.AttributeClass is { Name: "ThreadStaticAttribute", ContainingNamespace.Name: "System" });
+
+    private static ExpressionSyntax? GetTrivialGetterExpression(PropertyDeclarationSyntax property)
+    {
+        if (property.AccessorList == null)
+            return null;
+
+        var getter = property.AccessorList.Accessors.FirstOrDefault(a => a.IsKind(SyntaxKind.GetAccessorDeclaration));
+        var returned = getter?.ExpressionBody?.Expression
+            ?? (getter?.Body?.Statements is [ReturnStatementSyntax { Expression: { } expression }] ? expression : null);
+        // Look past parentheses and the null-forgiving operator: (_p), _n!, (S._s)!.
+        while (returned is ParenthesizedExpressionSyntax or PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression })
+        {
+            returned = returned is ParenthesizedExpressionSyntax parenthesized
+                ? parenthesized.Expression
+                : ((PostfixUnaryExpressionSyntax)returned).Operand;
+        }
+
+        return returned;
+    }
+
+    private static ExpressionSyntax? GetTrivialSetterAssignmentTarget(PropertyDeclarationSyntax property)
+    {
+        if (property.AccessorList == null)
+            return null;
+
+        var setter = property.AccessorList.Accessors.FirstOrDefault(a =>
+            a.IsKind(SyntaxKind.SetAccessorDeclaration) || a.IsKind(SyntaxKind.InitAccessorDeclaration));
+        var assigned = setter?.ExpressionBody?.Expression
+            ?? (setter?.Body?.Statements is [ExpressionStatementSyntax { Expression: { } expression }] ? expression : null);
+
+        if (assigned is not AssignmentExpressionSyntax { RawKind: (int)SyntaxKind.SimpleAssignmentExpression } assignment)
+            return null;
+        if (assignment.Right is not IdentifierNameSyntax { Identifier.ValueText: "value" })
+            return null;
+
+        var left = assignment.Left;
+        while (left is ParenthesizedExpressionSyntax or PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression })
+        {
+            left = left is ParenthesizedExpressionSyntax parenthesized
+                ? parenthesized.Expression
+                : ((PostfixUnaryExpressionSyntax)left).Operand;
+        }
+
+        return left;
     }
 
     /// <summary>
