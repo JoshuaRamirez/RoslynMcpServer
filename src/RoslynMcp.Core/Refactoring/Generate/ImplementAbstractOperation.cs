@@ -798,7 +798,8 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         {
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(
-                    SyntaxFactory.SeparatedList(method.TypeParameters.Select(tp => SyntaxFactory.TypeParameter(tp.Name)))));
+                    SyntaxFactory.SeparatedList(method.TypeParameters.Select(tp =>
+                        SyntaxFactory.TypeParameter(SyntaxGenerationHelper.EscapedIdentifier(tp.Name))))));
         }
 
         methodDecl = NullableFlowAttributeHelpers.WithNullableFlowAttributes(methodDecl, method, emittingType);
