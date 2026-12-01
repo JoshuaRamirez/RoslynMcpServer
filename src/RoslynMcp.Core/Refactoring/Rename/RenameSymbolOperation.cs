@@ -1209,7 +1209,7 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
 
     /// <summary>
     /// 2004 candidate label with kind and 1-based line:column, e.g.
-    /// <c>Enum Color @ 1:14</c> or <c>Local Color @ 7:15</c> (#3654).
+    /// <c>Enum Color @ 1:13</c> or <c>Local Color @ 7:15</c> (#3654).
     /// </summary>
     internal static string FormatAmbiguousCandidate(ISymbol symbol) =>
         FormatAmbiguousCandidate(symbol, symbol.Locations.FirstOrDefault(candidate => candidate.IsInSource));
@@ -1285,11 +1285,12 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
             _ => symbol.Kind.ToString()
         };
 
+        var name = GetRestoreName(symbol);
         if (occurrence is null)
-            return $"{kind} {symbol.Name}";
+            return $"{kind} {name}";
 
         var position = occurrence.GetLineSpan().StartLinePosition;
-        return $"{kind} {symbol.Name} @ {position.Line + 1}:{position.Character + 1}";
+        return $"{kind} {name} @ {position.Line + 1}:{position.Character + 1}";
     }
 
     private static List<ISymbol> FindDistinctSymbolsOnLine(

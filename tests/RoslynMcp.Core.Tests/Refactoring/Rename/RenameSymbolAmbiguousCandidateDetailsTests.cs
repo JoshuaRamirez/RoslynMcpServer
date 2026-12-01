@@ -26,14 +26,25 @@ public class RenameSymbolAmbiguousCandidateDetailsTests
         }
         """;
 
+    private const string ClassSource = """
+        public class @class { }
+
+        public class Painter
+        {
+            public string Paint()
+            {
+                @class @class = new @class();
+                return @class.ToString();
+            }
+        }
+        """;
+
     [SkippableFact]
     public async Task RenameSymbol_LineWithoutColumn_CandidatesIncludeKindAndPosition()
     {
         await using var workspace = await TempWorkspace.CreateAsync(ColorSource, "RoslynMcpRenameAmbiguousLine_");
         var before = await File.ReadAllTextAsync(workspace.SourcePath);
         var line = LineOf(ColorSource, "Color Color = Color.Green;");
-        var lineText = ColorSource.Replace("\r\n", "\n").Split('\n')
-            .First(l => l.Contains("Color Color = Color.Green;", StringComparison.Ordinal));
 
         var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
             new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
@@ -47,18 +58,8 @@ public class RenameSymbolAmbiguousCandidateDetailsTests
         Assert.Equal(ErrorCodes.SymbolAmbiguous, ex.ErrorCode);
         Assert.NotNull(ex.Details);
         var candidates = ((IEnumerable<object>)ex.Details!["candidates"]!).Select(c => c.ToString()!).ToList();
-        Assert.True(candidates.Count >= 2, string.Join(" | ", candidates));
-        foreach (var candidate in candidates)
-        {
-            Assert.Matches(@"^(Enum|Local|NamedType|Class) Color @ \d+:\d+$", candidate);
-            Assert.Contains($"@ {line}:", candidate, StringComparison.Ordinal);
-        }
-
-        Assert.Contains(candidates, c => c.StartsWith("Enum Color @", StringComparison.Ordinal)
-            || c.StartsWith("NamedType Color @", StringComparison.Ordinal));
-        Assert.Contains(candidates, c => c.StartsWith("Local Color @", StringComparison.Ordinal));
+        Assert.Equal(["Enum Color @ 7:9", "Local Color @ 7:15"], candidates);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
-        _ = lineText;
     }
 
     [SkippableFact]
@@ -78,16 +79,32 @@ public class RenameSymbolAmbiguousCandidateDetailsTests
         Assert.Equal(ErrorCodes.SymbolAmbiguous, ex.ErrorCode);
         Assert.NotNull(ex.Details);
         var candidates = ((IEnumerable<object>)ex.Details!["candidates"]!).Select(c => c.ToString()!).ToList();
-        Assert.True(candidates.Count >= 2, string.Join(" | ", candidates));
-        foreach (var candidate in candidates)
-            Assert.Matches(@"^(Enum|Local|NamedType|Class) Color @ \d+:\d+$", candidate);
-        Assert.Contains(candidates, c => c.StartsWith("Enum Color @", StringComparison.Ordinal)
-            || c.StartsWith("NamedType Color @", StringComparison.Ordinal));
-        Assert.Contains(candidates, c => c.StartsWith("Local Color @", StringComparison.Ordinal));
+        Assert.Equal(["Enum Color @ 1:13", "Local Color @ 7:15"], candidates);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
-    private static string Normalize(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);
+    [SkippableFact]
+    public async Task RenameSymbol_LineWithoutColumn_ReservedNameCandidatesUseAtEscape()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ClassSource, "RoslynMcpRenameAmbiguousClass_");
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var line = LineOf(ClassSource, "@class @class = new @class();");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+            {
+                SourceFile = workspace.SourcePath,
+                SymbolName = "@class",
+                NewName = "Widget",
+                Line = line
+            }));
+
+        Assert.Equal(ErrorCodes.SymbolAmbiguous, ex.ErrorCode);
+        Assert.NotNull(ex.Details);
+        var candidates = ((IEnumerable<object>)ex.Details!["candidates"]!).Select(c => c.ToString()!).ToList();
+        Assert.Equal(["Class @class @ 7:9", "Local @class @ 7:16"], candidates);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
 
     private static int LineOf(string source, string fragment)
     {
@@ -144,29 +161,6 @@ public class RenameSymbolAmbiguousCandidateDetailsTests
                 Skip.If(true, $"Workspace load failed: {ex.Message}");
                 throw;
             }
-        }
-
-        public async Task<IReadOnlyList<string>> GetProjectErrorDiagnosticsAsync()
-        {
-            var document = Context.GetDocumentByPath(SourcePath);
-            Assert.NotNull(document);
-            var project = document.Project;
-            foreach (var path in Directory.GetFiles(DirectoryPath, "*.cs"))
-            {
-                var text = Microsoft.CodeAnalysis.Text.SourceText.From(await File.ReadAllTextAsync(path));
-                var existing = project.Documents.FirstOrDefault(d =>
-                    string.Equals(d.FilePath, path, StringComparison.OrdinalIgnoreCase));
-                project = existing != null
-                    ? existing.WithText(text).Project
-                    : project.AddDocument(Path.GetFileName(path), text, filePath: path).Project;
-            }
-
-            var compilation = await project.GetCompilationAsync();
-            Assert.NotNull(compilation);
-            return compilation.GetDiagnostics()
-                .Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
-                .Select(d => d.ToString())
-                .ToList();
         }
 
         public async ValueTask DisposeAsync()
