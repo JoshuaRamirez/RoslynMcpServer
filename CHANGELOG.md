@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Fixed
+- `introduce_field` and `extract_variable` refuse a static class type used as a field or local type, with 3116 InvalidTargetType (#2973). Selecting a type-name receiver such as `Console` in `Console.WriteLine("hi")` (or a user-defined `static class Util`) previously reported success and emitted `private System.Console _console = Console;` / `var console = Console;`, which failed to compile with CS0723. Apply and preview now refuse and write nothing. An instance expression such as `new StringBuilder()` still promotes or extracts cleanly.
 - `change_signature` single-site now refuses an `override` method with 2020 InvalidSymbolKind (#2967). Adding a parameter to `Derived.M` previously reported success and rewrote only the override (`M(int x, int y = 0)`), leaving `Base.M(int x)` unchanged, which failed to compile with CS0115. Apply and preview now refuse and write nothing. `allFiles` already skipped overrides via `IsEligible`. Adding a parameter to an ordinary (non-override) method still succeeds.
 
 ## [0.18.0] - 2026-11-29
