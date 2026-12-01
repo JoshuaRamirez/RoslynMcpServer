@@ -134,6 +134,42 @@ public class InlineMethodSiblingNameofTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    private const string ProtectedSiblingTypeQualifiedNameofSource = """
+        using System;
+        public class C
+        {
+            public void Ping(int x) { Console.WriteLine(x); }
+            protected void Ping() { }
+            public void Use() { Ping(1); }
+        }
+
+        public class Derived : C
+        {
+            public void Run()
+            {
+                Console.WriteLine(nameof(C.Ping));
+            }
+        }
+        """;
+
+    private const string ProtectedSiblingInstanceQualifiedNameofSource = """
+        using System;
+        public class C
+        {
+            public void Ping(int x) { Console.WriteLine(x); }
+            protected void Ping() { }
+            public void Use() { Ping(1); }
+        }
+
+        public class Derived : C
+        {
+            public void Run(C b)
+            {
+                Console.WriteLine(nameof(b.Ping));
+            }
+        }
+        """;
+
     [SkippableFact]
     public async Task InlineMethod_InaccessibleSiblingNameof_StillRefuses()
     {
@@ -142,6 +178,34 @@ public class InlineMethodSiblingNameofTests
 
         var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
             Inline(workspace, "Ping", line: FindLine(InaccessibleSiblingNameofSource, "public void Ping(int x)")));
+
+        Assert.Equal(ErrorCodes.InvalidSelection, ex.ErrorCode);
+        Assert.Contains("method group", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ProtectedSibling_NameofTypeQualified_StillRefuses()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ProtectedSiblingTypeQualifiedNameofSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Inline(workspace, "Ping", line: FindLine(ProtectedSiblingTypeQualifiedNameofSource, "public void Ping(int x)")));
+
+        Assert.Equal(ErrorCodes.InvalidSelection, ex.ErrorCode);
+        Assert.Contains("method group", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task InlineMethod_ProtectedSibling_NameofInstanceQualified_StillRefuses()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ProtectedSiblingInstanceQualifiedNameofSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            Inline(workspace, "Ping", line: FindLine(ProtectedSiblingInstanceQualifiedNameofSource, "public void Ping(int x)")));
 
         Assert.Equal(ErrorCodes.InvalidSelection, ex.ErrorCode);
         Assert.Contains("method group", ex.Message, StringComparison.OrdinalIgnoreCase);
