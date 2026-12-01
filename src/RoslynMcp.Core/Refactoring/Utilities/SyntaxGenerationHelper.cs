@@ -105,8 +105,10 @@ public static class SyntaxGenerationHelper
         // Add type parameters if generic
         if (method.TypeParameters.Length > 0)
         {
+            // EscapedIdentifier so M<@class> is emitted as M<@class>, not M<class>
+            // (CS1001). #1307 / #1309
             var typeParams = method.TypeParameters.Select(tp =>
-                SyntaxFactory.TypeParameter(tp.Name));
+                SyntaxFactory.TypeParameter(EscapedIdentifier(tp.Name)));
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(SyntaxFactory.SeparatedList(typeParams)));
         }
