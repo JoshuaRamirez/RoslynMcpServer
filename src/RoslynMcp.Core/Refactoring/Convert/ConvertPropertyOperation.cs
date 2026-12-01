@@ -330,6 +330,18 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
     private static (SyntaxNode newRoot, string before, string after) ConvertToFullProperty(
         SyntaxNode root, PropertyDeclarationSyntax property)
     {
+        // Collision must be reported as itself, not as "already a full property" (#1125).
+        if (property.Parent is TypeDeclarationSyntax owner)
+        {
+            var colliding = GeneratedBackingFieldName(property);
+            if (TypeDeclaresMemberName(owner, colliding))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.CannotConvert,
+                    $"Cannot convert to a full property: a member named '{colliding}' already exists.");
+            }
+        }
+
         if (!TryBuildFullProperty(property, out var backingField, out var newProperty, out var before, out var after))
         {
             if (property.AccessorList == null)
@@ -613,7 +625,64 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
     /// Builds a full-property rewrite without throwing. Used by allFiles so
     /// missing-accessors and already-full properties stay no-ops.
     /// </summary>
+
+    /// <summary>
+    /// The backing-field identifier ToFullProperty would emit for
+    /// <paramref name="property"/> (<c>_</c> + camelCase of the logical name).
+    /// </summary>
+    internal static string GeneratedBackingFieldName(PropertyDeclarationSyntax property)
+    {
+        var logicalName = property.Identifier.ValueText;
+        return "_" + char.ToLowerInvariant(logicalName[0]) + logicalName.Substring(1);
+    }
+
+    /// <summary>
+    /// True when a sibling member of <paramref name="type"/> already declares
+    /// <paramref name="name"/> (fields, events, properties, methods, nested
+    /// types). Used to refuse a colliding <c>_age</c> backing field (#1125).
+    /// </summary>
+    internal static bool TypeDeclaresMemberName(TypeDeclarationSyntax type, string name)
+    {
+        foreach (var member in type.Members)
+        {
+            switch (member)
+            {
+                case FieldDeclarationSyntax field:
+                    if (field.Declaration.Variables.Any(v => v.Identifier.ValueText == name))
+                        return true;
+                    break;
+                case EventFieldDeclarationSyntax eventField:
+                    if (eventField.Declaration.Variables.Any(v => v.Identifier.ValueText == name))
+                        return true;
+                    break;
+                case PropertyDeclarationSyntax prop:
+                    if (prop.Identifier.ValueText == name)
+                        return true;
+                    break;
+                case EventDeclarationSyntax ev:
+                    if (ev.Identifier.ValueText == name)
+                        return true;
+                    break;
+                case MethodDeclarationSyntax method:
+                    if (method.Identifier.ValueText == name)
+                        return true;
+                    break;
+                case DelegateDeclarationSyntax del:
+                    if (del.Identifier.ValueText == name)
+                        return true;
+                    break;
+                case BaseTypeDeclarationSyntax nested:
+                    if (nested.Identifier.ValueText == name)
+                        return true;
+                    break;
+            }
+        }
+
+        return false;
+    }
+
     internal static bool TryBuildFullProperty(
+
         PropertyDeclarationSyntax property,
         out FieldDeclarationSyntax backingField,
         out PropertyDeclarationSyntax newProperty,
@@ -631,8 +700,13 @@ public sealed class ConvertPropertyOperation : RefactoringOperationBase<ConvertP
         // Generate backing field name (culture-invariant, like every other backing-field name generator:
         // under tr-TR / az, char.ToLower turns "Index" into "_\u0131ndex" with a dotless i, #3068).
         // Use ValueText so a verbatim property `@class` becomes `_class`, not `_@class` (#1295).
-        var logicalName = property.Identifier.ValueText;
-        var fieldName = "_" + char.ToLowerInvariant(logicalName[0]) + logicalName.Substring(1);
+        var fieldName = GeneratedBackingFieldName(property);
+        // allFiles skips a colliding backing-field name rather than emit CS0102 (#1125).
+        if (property.Parent is TypeDeclarationSyntax owningType &&
+            TypeDeclaresMemberName(owningType, fieldName))
+        {
+            return false;
+        }
 
         var declarator = SyntaxFactory.VariableDeclarator(fieldName);
         if (property.Initializer != null)
