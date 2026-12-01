@@ -9,6 +9,7 @@ using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Signature;
 using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
@@ -977,6 +978,17 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 var invocation = FindInvokedCall(node, location.Location.SourceSpan);
                 if (invocation == null)
                 {
+                    // nameof(Ping) in a sibling overload binds to the name, not
+                    // to a method-group use of this overload. Skip it when
+                    // another same-named member will remain after this method
+                    // is removed; otherwise still refuse so nameof does not
+                    // become CS0103. #3579
+                    if (SignatureReferenceHelpers.IsNameOfArgument(node) &&
+                        HasRemainingSameNameMember(methodSymbol))
+                    {
+                        continue;
+                    }
+
                     throw new RefactoringException(
                         ErrorCodes.InvalidSelection,
                         $"Method '{methodSymbol.Name}' is used as a method group or non-invocation reference and cannot be inlined.");
@@ -1032,10 +1044,37 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     }
 
 
+    /// <summary>
+    /// True when <paramref name="method"/>'s containing type still has another
+    /// member of the same name, so a <c>nameof</c> of that name stays valid
+    /// after this method is removed.
+    /// </summary>
+    private static bool HasRemainingSameNameMember(IMethodSymbol method)
+    {
+        var containingType = method.ContainingType;
+        if (containingType == null)
+            return false;
+
+        foreach (var member in containingType.GetMembers(method.Name))
+        {
+            if (SymbolEqualityComparer.Default.Equals(member, method))
+                continue;
+            if (member.OriginalDefinition is IMethodSymbol other &&
+                SymbolEqualityComparer.Default.Equals(other.OriginalDefinition, method.OriginalDefinition))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
     private static bool IsMethodDeclarationIdentifierReference(
-        SyntaxNode node,
-        Location location,
-        string methodName)
+    SyntaxNode node,
+    Location location,
+    string methodName)
     {
         var methodDecl = node.AncestorsAndSelf().OfType<MethodDeclarationSyntax>().FirstOrDefault();
         if (methodDecl == null || methodDecl.Identifier.Text != methodName)
