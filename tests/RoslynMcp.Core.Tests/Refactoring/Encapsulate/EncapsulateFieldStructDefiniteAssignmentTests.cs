@@ -283,6 +283,147 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
         }
         """;
 
+    private const string LocalFunctionCalledBeforeAssignmentSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+            public int y;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                Pt p;
+                L();
+                p = default;
+                Console.WriteLine(p.y);
+                void L() { p.x = 5; }
+            }
+        }
+        """;
+
+    private const string LocalFunctionExpressionBodiedCalledBeforeAssignmentSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+            public int y;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                Pt p;
+                L();
+                p = default;
+                Console.WriteLine(p.y);
+                void L() => p.x = 5;
+            }
+        }
+        """;
+
+    private const string LocalFunctionDeclaredBeforeCalledAfterSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                Pt p;
+                void L() { p.x = 5; }
+                p = default;
+                L();
+            }
+        }
+        """;
+
+    private const string ForHeaderSource = """
+        using System;
+
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                for (Pt p = default; p.x < 3; p.x++) { }
+            }
+        }
+        """;
+
+    private const string StructCtorThisSource = """
+        public struct Pt
+        {
+            public int x;
+            public int y;
+        }
+
+        public struct Other
+        {
+            public Pt p;
+
+            public Other(int a)
+            {
+                this.p.x = a;
+                this.p.y = a;
+            }
+        }
+        """;
+
+    private const string ClassTypedHopSource = """
+        public struct Pt
+        {
+            public int x;
+        }
+
+        public class Holder
+        {
+            public Pt pt;
+        }
+
+        public struct S
+        {
+            public Holder h;
+            public int z;
+        }
+
+        public static class Geo
+        {
+            public static void Run()
+            {
+                S s;
+                s.h = new Holder();
+                s.h.pt.x = 1;
+            }
+        }
+        """;
+
+    private const string AssignedEarlierInExpressionBodySource = """
+        public struct Pt
+        {
+            public int x;
+            public int y;
+        }
+
+        public static class Geo
+        {
+            public static int Mk(out Pt p) => (p = default).y + p.x;
+        }
+        """;
+
     private const string GenericUnassignedSource = """
         public struct Pg<T>
         {
@@ -411,13 +552,61 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
-    private static async Task AssertRefused(
-        string source, string field, string useSnippet, bool preview = false)
+    [SkippableFact]
+    public async Task EncapsulateField_LocalFunctionCalledBeforeAssignment_ThrowsCompilationError()
     {
-        await using var workspace = await TempWorkspace.CreateAsync(source);
+        await AssertRefused(LocalFunctionCalledBeforeAssignmentSource, "x", "p.x = 5");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_LocalFunctionExpressionBodiedCalledBeforeAssignment_ThrowsCompilationError()
+    {
+        await AssertRefused(LocalFunctionExpressionBodiedCalledBeforeAssignmentSource, "x", "p.x = 5");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_LocalFunctionDeclaredBeforeCalledAfter_StillEncapsulates()
+    {
+        await AssertEncapsulates(LocalFunctionDeclaredBeforeCalledAfterSource, "x", "p.X = 5", "p.x = 5");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_ForHeader_StillEncapsulates()
+    {
+        await AssertEncapsulates(ForHeaderSource, "x", "p.X < 3", "p.x < 3");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_ThisInStructCtor_CSharp11_StillEncapsulates()
+    {
+        await AssertEncapsulates(StructCtorThisSource, "x", "this.p.X = a", "this.p.x = a");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_ThisInStructCtor_CSharp10_ThrowsCompilationError()
+    {
+        await AssertRefused(StructCtorThisSource, "x", "this.p.x = a", langVersion: "10");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_ClassTypedHop_StillEncapsulates()
+    {
+        await AssertEncapsulates(ClassTypedHopSource, "x", "s.h.pt.X = 1", "s.h.pt.x = 1");
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_AssignedEarlierInExpressionBody_StillEncapsulates()
+    {
+        await AssertEncapsulates(AssignedEarlierInExpressionBodySource, "x", "p.X", "p.x");
+    }
+
+    private static async Task AssertRefused(
+        string source, string field, string useSnippet, bool preview = false, string langVersion = "latest")
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source, langVersion);
         var before = await File.ReadAllTextAsync(workspace.SourcePath);
         var expected =
-            $"Cannot encapsulate field '{field}': rewriting a use at Program.cs:{FindLine(source, useSnippet)} would turn field-by-field assignment of an unassigned struct local or out parameter into a property setter (CS0165 / CS0269 / CS0170).";
+            $"Cannot encapsulate field '{field}': rewriting a use at Program.cs:{FindLine(source, useSnippet)} would turn field-by-field assignment of an unassigned struct local or out parameter into a property setter (CS0165 / CS0269 / CS0170 / CS9015).";
 
         var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
             Encapsulate(workspace, field, preview));
@@ -428,9 +617,9 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
     }
 
     private static async Task AssertEncapsulates(
-        string source, string field, string afterSnippet, string beforeSnippet)
+        string source, string field, string afterSnippet, string beforeSnippet, string langVersion = "latest")
     {
-        await using var workspace = await TempWorkspace.CreateAsync(source);
+        await using var workspace = await TempWorkspace.CreateAsync(source, langVersion);
         var result = await Encapsulate(workspace, field);
 
         Assert.True(result.Success, result.Error?.Message);
@@ -470,7 +659,7 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
         public required string SourcePath { get; init; }
         public required WorkspaceContext Context { get; init; }
 
-        public static async Task<TempWorkspace> CreateAsync(string source)
+        public static async Task<TempWorkspace> CreateAsync(string source, string langVersion = "latest")
         {
             Skip.IfNot(ModuleInitializer.MsBuildAvailable, ModuleInitializer.MsBuildError ?? "MSBuild not available");
 
@@ -478,12 +667,12 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
             Directory.CreateDirectory(directory);
             var projectPath = Path.Combine(directory, "TestApp.csproj");
             var sourcePath = Path.Combine(directory, "Program.cs");
-            await File.WriteAllTextAsync(projectPath, """
+            await File.WriteAllTextAsync(projectPath, $"""
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
                     <TargetFramework>net9.0</TargetFramework>
                     <Nullable>enable</Nullable>
-                    <LangVersion>latest</LangVersion>
+                    <LangVersion>{langVersion}</LangVersion>
                     <ImplicitUsings>disable</ImplicitUsings>
                     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
                     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
