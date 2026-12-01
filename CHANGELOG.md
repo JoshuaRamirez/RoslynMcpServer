@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+- `convert_to_async` `WithMethodName` now uses `EscapedIdentifier` as defensive hardening (#3642). A reserved `newName` such as `class` is written as `@class` rather than a bare `class`. This is not a user-visible compile fix: `needsRename` is only true when the name becomes `*Async`, which is never a reserved keyword, and with `renameToAsync` false the original `@class()` token is left unchanged. Ordinary names, and `renameToAsync` names such as `classAsync`, stay unescaped.
+
 ### Fixed
 - `introduce_field` and `extract_variable` refuse a static class type used as a field or local type, with 3116 InvalidTargetType (#2973). Selecting a type-name receiver such as `Console` in `Console.WriteLine("hi")` (or a user-defined `static class Util`) previously reported success and emitted `private System.Console _console = Console;` / `var console = Console;`, which failed to compile with CS0723. Apply and preview now refuse and write nothing. An instance expression such as `new StringBuilder()` still promotes or extracts cleanly.
 - `inline_variable` now inlines locals declared in a property, indexer or event accessor, in top-level statements, and in a field-initializer lambda (#2982). Usage search used only a `BaseMethodDeclarationSyntax` ancestor, so `int doubled = _w * 2;` in a getter (and the same shape in a setter, event accessor, indexer, `int doubled = w * 2;` at top level, or `int half = Seed / 2;` in `public static Func<int> Make = () => …`) was refused with 4003 RoslynError "Variable must be inside a method.", and `allFiles` skipped those locals silently. Uses are now searched in the enclosing accessor, lambda, method, or compilation unit, giving `return (_w * 2) + 1;` and the equivalent rewrites. Locals in ordinary methods and constructors still inline as before.
