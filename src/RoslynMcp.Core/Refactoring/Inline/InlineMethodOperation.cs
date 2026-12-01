@@ -1298,7 +1298,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         SemanticModel model,
         IReadOnlyDictionary<string, int> usageCounts)
     {
-        var arguments = MapArguments(methodSyntax, methodSymbol, invocation);
+        var arguments = MapArguments(methodSyntax, methodSymbol, invocation, model, CancellationToken.None);
         foreach (var (parameterName, expression) in arguments)
         {
             usageCounts.TryGetValue(parameterName, out var uses);
@@ -1318,7 +1318,9 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     private static Dictionary<string, ExpressionSyntax> MapArguments(
         MethodDeclarationSyntax methodSyntax,
         IMethodSymbol methodSymbol,
-        InvocationExpressionSyntax invocation)
+        InvocationExpressionSyntax invocation,
+        SemanticModel model,
+        CancellationToken cancellationToken)
     {
         var map = new Dictionary<string, ExpressionSyntax>(StringComparer.Ordinal);
         var arguments = invocation.ArgumentList.Arguments;
@@ -1338,6 +1340,32 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 }
             }
 
+            if (parameter.IsParams && argument == null)
+            {
+                var rest = arguments
+                    .Skip(i)
+                    .Where(candidate => candidate.NameColon == null)
+                    .ToList();
+                if (rest.Count == 1 &&
+                    IsParamsArrayArgument(rest[0], parameter, model, cancellationToken))
+                {
+                    map[parameter.Name] = rest[0].Expression;
+                }
+                else if (rest.Count > 0)
+                {
+                    map[parameter.Name] = CreateParamsArrayExpression(parameter, rest);
+                }
+                else
+                {
+                    var defaultSyntax = methodSyntax.ParameterList.Parameters
+                        .FirstOrDefault(p => ParameterIdentifierMatches(p.Identifier, parameter.Name))?
+                        .Default?.Value;
+                    map[parameter.Name] = defaultSyntax ?? CreateParamsArrayExpression(parameter, []);
+                }
+
+                continue;
+            }
+
             if (argument == null && i < arguments.Count && arguments[i].NameColon == null)
                 argument = arguments[i];
 
@@ -1347,15 +1375,54 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 continue;
             }
 
-            var defaultSyntax = methodSyntax.ParameterList.Parameters
+            var defaultSyntaxFallback = methodSyntax.ParameterList.Parameters
                 .FirstOrDefault(p => ParameterIdentifierMatches(p.Identifier, parameter.Name))?
                 .Default?.Value;
 
-            if (defaultSyntax != null)
-                map[parameter.Name] = defaultSyntax;
+            if (defaultSyntaxFallback != null)
+                map[parameter.Name] = defaultSyntaxFallback;
         }
 
         return map;
+    }
+
+    private static bool IsParamsArrayArgument(
+        ArgumentSyntax argument,
+        IParameterSymbol parameter,
+        SemanticModel model,
+        CancellationToken cancellationToken)
+    {
+        if (argument.Expression is ArrayCreationExpressionSyntax or ImplicitArrayCreationExpressionSyntax)
+            return true;
+
+        // The rewriter may visit a rematched tree that is not the one
+        // this SemanticModel is bound to. Only call GetTypeInfo on the
+        // original tree; otherwise treat a lone non-array expression as
+        // an expanded element (the expanded-args path wraps it).
+        if (argument.SyntaxTree != model.SyntaxTree)
+            return false;
+
+        var type = model.GetTypeInfo(argument.Expression, cancellationToken).Type;
+        return type != null && SymbolEqualityComparer.Default.Equals(type, parameter.Type);
+    }
+
+    private static readonly SymbolDisplayFormat ParamsElementDisplayFormat = new(
+        globalNamespaceStyle: SymbolDisplayGlobalNamespaceStyle.Omitted,
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
+        miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
+
+    private static ExpressionSyntax CreateParamsArrayExpression(
+        IParameterSymbol parameter,
+        IReadOnlyList<ArgumentSyntax> arguments)
+    {
+        var elementType = parameter.Type is IArrayTypeSymbol array
+            ? array.ElementType
+            : parameter.Type;
+        var typeText = elementType.ToDisplayString(ParamsElementDisplayFormat);
+        var items = string.Join(", ", arguments.Select(argument => argument.Expression.ToFullString().Trim()));
+        var parsed = SyntaxFactory.ParseExpression($"new {typeText}[] {{ {items} }}");
+        return parsed.WithoutTrivia();
     }
 
 
@@ -1425,7 +1492,10 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
             var invocations = RematchInvocations(root, group.Select(s => s.Span));
-            var rewriter = new InlineCallSiteRewriter(invocations, methodSyntax, methodSymbol, methodModel, cancellationToken);
+            var siteModel = await document.GetSemanticModelAsync(cancellationToken)
+                ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+            var rewriter = new InlineCallSiteRewriter(
+                invocations, methodSyntax, methodSymbol, methodModel, siteModel, cancellationToken);
             var newRoot = rewriter.Visit(root)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Failed to rewrite call sites.");
 
@@ -1570,6 +1640,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         private readonly MethodDeclarationSyntax _methodSyntax;
         private readonly IMethodSymbol _methodSymbol;
         private readonly SemanticModel _methodModel;
+        private readonly SemanticModel _callSiteModel;
         private readonly CancellationToken _cancellationToken;
 
         public InlineCallSiteRewriter(
@@ -1577,12 +1648,14 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             MethodDeclarationSyntax methodSyntax,
             IMethodSymbol methodSymbol,
             SemanticModel methodModel,
+            SemanticModel callSiteModel,
             CancellationToken cancellationToken)
         {
             _targets = new HashSet<InvocationExpressionSyntax>(targets);
             _methodSyntax = methodSyntax;
             _methodSymbol = methodSymbol;
             _methodModel = methodModel;
+            _callSiteModel = callSiteModel;
             _cancellationToken = cancellationToken;
         }
 
@@ -1659,7 +1732,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             InvocationExpressionSyntax invocation,
             ExpressionStatementSyntax originalStatement)
         {
-            var parameterMap = MapArguments(_methodSyntax, _methodSymbol, invocation);
+            var parameterMap = MapArguments(_methodSyntax, _methodSymbol, invocation, _callSiteModel, _cancellationToken);
             var statements = TransformToStatements(parameterMap);
 
             if (statements.Count == 0)
@@ -1688,7 +1761,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         private ExpressionSyntax CreateInlinedExpression(InvocationExpressionSyntax invocation)
         {
-            var parameterMap = MapArguments(_methodSyntax, _methodSymbol, invocation);
+            var parameterMap = MapArguments(_methodSyntax, _methodSymbol, invocation, _callSiteModel, _cancellationToken);
             return TransformToExpression(parameterMap);
         }
 
