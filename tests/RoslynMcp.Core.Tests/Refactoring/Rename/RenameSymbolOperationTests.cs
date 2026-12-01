@@ -1603,8 +1603,8 @@ public class RenameSymbolOperationTests
             public int Run()
             {
                 int F() => 1;
-                Func<int, int> a = x => x;
-                Func<int, int> b = delegate (int y) { return y; };
+                Func<int, int> a = x => F() + x;
+                Func<int, int> b = delegate (int y) { return F() + y; };
                 return F() + a(1) + b(2);
             }
         }

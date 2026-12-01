@@ -935,8 +935,11 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
 
     /// <summary>
     /// True when <paramref name="symbol"/> and <paramref name="existing"/> share a
-    /// declaration space or one scope encloses the other (CS0136). Sibling blocks
-    /// do not conflict.
+    /// declaration space in the same function, or one scope encloses the other
+    /// (CS0136). Names that exist only inside a nested local function or lambda
+    /// do not occupy the enclosing method (#3581), unless that nested function's
+    /// body or parameter list references or declares the symbol being renamed
+    /// (#2962). Sibling blocks do not conflict (#3478).
     /// </summary>
     internal static bool ConflictsInLocalScope(ISymbol symbol, SyntaxNode existing)
     {
@@ -947,7 +950,7 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
 
         foreach (var syntaxRef in refs)
         {
-            if (LocalScopesConflict(GetLocalDeclarationScope(syntaxRef.GetSyntax()), existingScope))
+            if (LocalScopesConflict(symbol, GetLocalDeclarationScope(syntaxRef.GetSyntax()), existingScope))
                 return true;
         }
 
@@ -989,13 +992,80 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
             or OperatorDeclarationSyntax
             or ConversionOperatorDeclarationSyntax;
 
-    private static bool LocalScopesConflict(SyntaxNode? scopeA, SyntaxNode? scopeB)
+    /// <summary>
+    /// The function whose local declaration space contains
+    /// <paramref name="scope"/>. Locals inside a nested local function or
+    /// lambda do not occupy the enclosing method's declaration space (#3581).
+    /// </summary>
+    private static SyntaxNode? GetOwningFunction(SyntaxNode scope) =>
+        scope.AncestorsAndSelf().FirstOrDefault(static node =>
+            node is MethodDeclarationSyntax
+                or LocalFunctionStatementSyntax
+                or AnonymousFunctionExpressionSyntax
+                or AccessorDeclarationSyntax
+                or ConstructorDeclarationSyntax
+                or DestructorDeclarationSyntax
+                or OperatorDeclarationSyntax
+                or ConversionOperatorDeclarationSyntax);
+
+    private static bool LocalScopesConflict(
+        ISymbol symbol,
+        SyntaxNode? symbolScope,
+        SyntaxNode? existingScope)
     {
-        if (scopeA == null || scopeB == null)
+        if (symbolScope == null || existingScope == null)
             return true;
-        if (scopeA == scopeB)
+        if (symbolScope == existingScope)
             return true;
-        return scopeA.Span.Contains(scopeB.Span) || scopeB.Span.Contains(scopeA.Span);
+
+        // A name inside a nested local function or lambda lives in that
+        // function's declaration space, not the enclosing method's, so it
+        // does not conflict with a later sibling in the outer block (#3581).
+        // for / foreach / using / catch / switch / query locals do occupy
+        // the enclosing method (CS0136 / CS1931) and still conflict.
+        // Still conflict when the existing name's declaring function/lambda
+        // (body + parameter list) references or declares the symbol being
+        // renamed: Note → Log (#2962), F → x with `x => F() + x` (CS0149),
+        // or y → x when Inner(int x) captures y.
+        var symbolFunction = GetOwningFunction(symbolScope);
+        var existingFunction = GetOwningFunction(existingScope);
+        if (symbolFunction != existingFunction)
+        {
+            return existingFunction != null
+                && ExistingFunctionDeclaresOrReferencesSymbol(existingFunction, symbol);
+        }
+
+        return symbolScope.Span.Contains(existingScope.Span)
+            || existingScope.Span.Contains(symbolScope.Span);
+    }
+
+    /// <summary>
+    /// True when <paramref name="existingFunction"/>'s body or parameter list
+    /// contains a declaration of, or an identifier referring to,
+    /// <paramref name="symbol"/>.
+    /// </summary>
+    private static bool ExistingFunctionDeclaresOrReferencesSymbol(
+        SyntaxNode existingFunction,
+        ISymbol symbol)
+    {
+        foreach (var syntaxRef in symbol.DeclaringSyntaxReferences)
+        {
+            var syntax = syntaxRef.GetSyntax();
+            if (syntax.SyntaxTree == existingFunction.SyntaxTree &&
+                existingFunction.FullSpan.Contains(syntax.Span))
+            {
+                return true;
+            }
+        }
+
+        var name = symbol.Name;
+        foreach (var token in existingFunction.DescendantTokens())
+        {
+            if (token.IsKind(SyntaxKind.IdentifierToken) && token.ValueText == name)
+                return true;
+        }
+
+        return false;
     }
 
     private void ValidateAllFilesChangedDocumentsAreEditable(Solution oldSolution, Solution newSolution)
