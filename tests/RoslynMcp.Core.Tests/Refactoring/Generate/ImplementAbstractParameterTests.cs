@@ -53,6 +53,73 @@ public class ImplementAbstractParameterTests
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
+    [SkippableFact]
+    public async Task ImplementAbstract_PrivateBaseConstDefault_EmitsLiteral()
+    {
+        const string source = """
+            using System;
+
+            public abstract class Base
+            {
+                private const int K = 3;
+
+                public abstract void M(int n = K);
+            }
+
+            public class Derived : Base
+            {
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await new ImplementAbstractOperation(workspace.Context).ExecuteAsync(new ImplementAbstractParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Derived",
+            ThrowNotImplemented = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = (await File.ReadAllTextAsync(workspace.SourcePath)).Replace("\r\n", "\n");
+        var derived = after[after.IndexOf("class Derived", StringComparison.Ordinal)..];
+        Assert.Equal(
+            "public override void M(int n = 3)",
+            MethodSignature(derived, "M("));
+        Assert.DoesNotContain("n = K", derived, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task ImplementAbstract_RefReadonlyParameter_KeepsModifier()
+    {
+        const string source = """
+            public abstract class Base
+            {
+                public abstract void M(ref readonly int value);
+            }
+
+            public class Derived : Base
+            {
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await new ImplementAbstractOperation(workspace.Context).ExecuteAsync(new ImplementAbstractParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Derived",
+            ThrowNotImplemented = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = (await File.ReadAllTextAsync(workspace.SourcePath)).Replace("\r\n", "\n");
+        var derived = after[after.IndexOf("class Derived", StringComparison.Ordinal)..];
+        Assert.Equal(
+            "public override void M(ref readonly int value)",
+            MethodSignature(derived, "M("));
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
     private static string MethodSignature(string text, string methodNeedle)
     {
         var start = text.IndexOf("void " + methodNeedle, StringComparison.Ordinal);

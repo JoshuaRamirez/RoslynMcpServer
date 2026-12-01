@@ -982,61 +982,25 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         var syntax = SyntaxFactory.Parameter(SyntaxGenerationHelper.EscapedIdentifier(parameter.Name))
             .WithType(SyntaxFactory.ParseTypeName(parameter.Type.ToDisplayString()).WithTrailingTrivia(SyntaxFactory.Space));
 
-        var refKeyword = parameter.RefKind switch
-        {
-            RefKind.Ref => SyntaxKind.RefKeyword,
-            RefKind.Out => SyntaxKind.OutKeyword,
-            RefKind.In => SyntaxKind.InKeyword,
-            _ => SyntaxKind.None
-        };
-
-        var tokens = new List<SyntaxToken>();
-        // scoped must survive or the override is CS8987 (#2404). Skip it when
-        // no ref keyword is emitted for a ref parameter (scoped on a plain
-        // value would be CS9048). params spans are implicitly scoped;
-        // `scoped params` is CS1001.
-        if (SyntaxGenerationHelper.EmitsScopedModifier(parameter) &&
-            (refKeyword != SyntaxKind.None || parameter.RefKind == RefKind.None) &&
-            !parameter.IsParams)
-        {
-            tokens.Add(SyntaxFactory.Token(SyntaxKind.ScopedKeyword).WithTrailingTrivia(SyntaxFactory.Space));
-        }
-
-        if (refKeyword != SyntaxKind.None)
-            tokens.Add(SyntaxFactory.Token(refKeyword).WithTrailingTrivia(SyntaxFactory.Space));
-
+        var modifiers = SyntaxGenerationHelper.RefKindParameterModifiers(parameter.RefKind);
+        // scoped must survive or the override is CS8987 (#2404). params
+        // spans are implicitly scoped; `scoped params` is CS1001.
+        if (SyntaxGenerationHelper.EmitsScopedModifier(parameter) && !parameter.IsParams)
+            modifiers = modifiers.Insert(0, SyntaxFactory.Token(SyntaxKind.ScopedKeyword));
         if (parameter.IsParams)
-            tokens.Add(SyntaxFactory.Token(SyntaxKind.ParamsKeyword).WithTrailingTrivia(SyntaxFactory.Space));
-
-        if (tokens.Count > 0)
-            syntax = syntax.WithModifiers(SyntaxFactory.TokenList(tokens));
+            modifiers = modifiers.Add(SyntaxFactory.Token(SyntaxKind.ParamsKeyword));
+        if (modifiers.Count > 0)
+            syntax = syntax.WithModifiers(modifiers);
 
         syntax = NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
 
-        if (TryCopyParameterDefault(parameter, out var defaultClause))
+        // Rebuild identifier defaults from ExplicitDefaultValue so a
+        // private base const (`int n = K`) does not become `= K` (CS0122).
+        // Shared with extract_interface (#1195).
+        if (SyntaxGenerationHelper.TryGetParameterDefault(parameter, out var defaultClause))
             syntax = syntax.WithDefault(defaultClause);
 
         return syntax;
-    }
-
-    private static bool TryCopyParameterDefault(
-        IParameterSymbol parameter,
-        out EqualsValueClauseSyntax defaultClause)
-    {
-        defaultClause = null!;
-        if (!parameter.HasExplicitDefaultValue)
-            return false;
-
-        foreach (var syntaxRef in parameter.DeclaringSyntaxReferences)
-        {
-            if (syntaxRef.GetSyntax() is ParameterSyntax { Default: { } clause })
-            {
-                defaultClause = clause.WithoutTrivia();
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /// <summary>
