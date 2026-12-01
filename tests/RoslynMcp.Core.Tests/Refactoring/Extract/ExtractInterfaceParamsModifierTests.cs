@@ -47,6 +47,48 @@ public class ExtractInterfaceParamsModifierTests
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
+    private const string ParamsSpanSource = """
+        using System;
+
+        public class Worker
+        {
+            public void SpanLog(params ReadOnlySpan<int> xs) { }
+            public int this[params ReadOnlySpan<int> xs] => xs.Length;
+        }
+
+        public static class Caller
+        {
+            public static void Use(IWorker w) => w.SpanLog(1, 2, 3);
+        }
+        """;
+
+    [SkippableFact]
+    public async Task ExtractInterface_ParamsReadOnlySpan_EmitsParamsAloneAndExpandedCallSiteCompiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ParamsSpanSource);
+        var result = await new ExtractInterfaceOperation(workspace.Context).ExecuteAsync(new ExtractInterfaceParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Worker",
+            InterfaceName = "IWorker",
+            SeparateFile = false,
+            AddInterfaceToType = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        var start = after.IndexOf("interface IWorker", StringComparison.Ordinal);
+        Assert.True(start >= 0, after);
+        var ifaceEnd = after.IndexOf("public class Worker", StringComparison.Ordinal);
+        var iface = ifaceEnd > start ? after[start..ifaceEnd] : after[start..];
+        Assert.Contains("void SpanLog(params", iface, StringComparison.Ordinal);
+        Assert.Contains("ReadOnlySpan<int> xs", iface, StringComparison.Ordinal);
+        Assert.Contains("this[params", iface, StringComparison.Ordinal);
+        Assert.DoesNotContain("scoped params", after, StringComparison.Ordinal);
+        Assert.Contains("w.SpanLog(1, 2, 3)", after, StringComparison.Ordinal);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
     private sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }
@@ -66,6 +108,7 @@ public class ExtractInterfaceParamsModifierTests
                   <PropertyGroup>
                     <TargetFramework>net9.0</TargetFramework>
                     <Nullable>enable</Nullable>
+                    <LangVersion>latest</LangVersion>
                     <ImplicitUsings>disable</ImplicitUsings>
                     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
                     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
