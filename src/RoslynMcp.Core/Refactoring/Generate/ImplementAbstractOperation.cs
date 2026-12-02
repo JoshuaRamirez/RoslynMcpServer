@@ -798,7 +798,8 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         {
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(
-                    SyntaxFactory.SeparatedList(method.TypeParameters.Select(tp => SyntaxFactory.TypeParameter(tp.Name)))));
+                    SyntaxFactory.SeparatedList(method.TypeParameters.Select(tp =>
+                        SyntaxFactory.TypeParameter(SyntaxGenerationHelper.EscapedIdentifier(tp.Name))))));
         }
 
         methodDecl = NullableFlowAttributeHelpers.WithNullableFlowAttributes(methodDecl, method, emittingType);
@@ -977,33 +978,30 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
 
     private static ParameterSyntax CreateParameter(IParameterSymbol parameter)
     {
-        var syntax = SyntaxFactory.Parameter(SyntaxFactory.Identifier(parameter.Name))
+        // EscapedIdentifier so a keyword param such as @class is emitted
+        // as @class, not class (CS1001). #1182
+        var syntax = SyntaxFactory.Parameter(SyntaxGenerationHelper.EscapedIdentifier(parameter.Name))
             .WithType(SyntaxFactory.ParseTypeName(parameter.Type.ToDisplayString()).WithTrailingTrivia(SyntaxFactory.Space));
 
-        var refKeyword = parameter.RefKind switch
-        {
-            RefKind.Ref => SyntaxKind.RefKeyword,
-            RefKind.Out => SyntaxKind.OutKeyword,
-            RefKind.In => SyntaxKind.InKeyword,
-            _ => SyntaxKind.None
-        };
+        var modifiers = SyntaxGenerationHelper.RefKindParameterModifiers(parameter.RefKind);
+        // scoped must survive or the override is CS8987 (#2404). params
+        // spans are implicitly scoped; `scoped params` is CS1001.
+        if (SyntaxGenerationHelper.EmitsScopedModifier(parameter) && !parameter.IsParams)
+            modifiers = modifiers.Insert(0, SyntaxFactory.Token(SyntaxKind.ScopedKeyword));
+        if (parameter.IsParams)
+            modifiers = modifiers.Add(SyntaxFactory.Token(SyntaxKind.ParamsKeyword));
+        if (modifiers.Count > 0)
+            syntax = syntax.WithModifiers(modifiers);
 
-        var tokens = new List<SyntaxToken>();
-        // scoped must survive or the override is CS8987 (#2404). Skip it when
-        // no ref keyword is emitted for a ref parameter (scoped on a plain
-        // value would be CS9048).
-        if (SyntaxGenerationHelper.EmitsScopedModifier(parameter) &&
-            (refKeyword != SyntaxKind.None || parameter.RefKind == RefKind.None))
-        {
-            tokens.Add(SyntaxFactory.Token(SyntaxKind.ScopedKeyword).WithTrailingTrivia(SyntaxFactory.Space));
-        }
+        syntax = NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
 
-        if (refKeyword != SyntaxKind.None)
-            tokens.Add(SyntaxFactory.Token(refKeyword).WithTrailingTrivia(SyntaxFactory.Space));
+        // Rebuild identifier defaults from ExplicitDefaultValue so a
+        // private base const (`int n = K`) does not become `= K` (CS0122).
+        // Shared with extract_interface (#1195).
+        if (SyntaxGenerationHelper.TryGetParameterDefault(parameter, out var defaultClause))
+            syntax = syntax.WithDefault(defaultClause);
 
-        if (tokens.Count > 0)
-            syntax = syntax.WithModifiers(SyntaxFactory.TokenList(tokens));
-        return NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
+        return syntax;
     }
 
     /// <summary>

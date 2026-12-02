@@ -244,6 +244,18 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                 $"Cannot rewrite references to '{hit.Name}': a local, parameter or lambda parameter named '{hit.Name}' is already in scope at {Path.GetFileName(hit.FilePath)}:{hit.Line}, so the use would bind to it instead.");
         }
 
+        if (@params.UpdateReferences)
+        {
+            var unassigned = await FindUnassignedStructReceiverAsync(
+                externalReferences, fieldSymbol, cancellationToken);
+            if (unassigned is { } site)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.CompilationError,
+                    $"Cannot encapsulate field '{fieldName}': rewriting a use at {Path.GetFileName(site.FilePath)}:{site.Line} would turn field-by-field assignment of an unassigned struct local or out parameter into a property setter (CS0165 / CS0269 / CS0170 / CS9015).");
+            }
+        }
+
         var newSolution = await ApplyEncapsulateToSolutionAsync(
             document,
             root,
@@ -574,6 +586,12 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         if (shadowed != null)
             return null;
 
+        if (updateReferences &&
+            await FindUnassignedStructReceiverAsync(externalReferences, fieldSymbol, cancellationToken) != null)
+        {
+            return null;
+        }
+
         return await ApplyEncapsulateToSolutionAsync(
             document,
             root,
@@ -643,6 +661,365 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// A rewritten external write or read of a struct field becomes a property
+    /// access, which requires the receiver to already be definitely assigned.
+    /// Field-by-field assignment of an unassigned struct local or <c>out</c>
+    /// parameter (<c>Pt p; p.x = 3;</c> / <c>void Make(out Pt p) { p.x = 1; }</c>),
+    /// including through a nested struct field (<c>w.p.x</c>, CS0170) or a
+    /// constructed generic struct, would then fail with CS0165 / CS0269 / CS0170 / CS9015
+    /// (#3425).
+    /// </summary>
+    private static async Task<(string FilePath, int Line)?> FindUnassignedStructReceiverAsync(
+        IReadOnlyList<ReferenceLocation> references,
+        IFieldSymbol field,
+        CancellationToken cancellationToken)
+    {
+        var structType = field.ContainingType;
+        if (structType is not { TypeKind: TypeKind.Struct })
+            return null;
+
+        var models = new Dictionary<DocumentId, SemanticModel?>();
+        foreach (var reference in references)
+        {
+            if (reference.Location.Kind != LocationKind.SourceFile)
+                continue;
+
+            var document = reference.Document;
+            if (!models.TryGetValue(document.Id, out var model))
+            {
+                model = await document.GetSemanticModelAsync(cancellationToken);
+                models[document.Id] = model;
+            }
+
+            if (model == null)
+                continue;
+
+            var root = await document.GetSyntaxRootAsync(cancellationToken);
+            if (root == null)
+                continue;
+
+            var node = root.FindNode(reference.Location.SourceSpan, getInnermostNodeForTie: true);
+            var identifier = node as IdentifierNameSyntax ??
+                node.FirstAncestorOrSelf<IdentifierNameSyntax>();
+            if (identifier == null)
+                continue;
+
+            if (identifier.Parent is not MemberAccessExpressionSyntax memberAccess ||
+                memberAccess.Name != identifier)
+            {
+                continue;
+            }
+
+            var receiverRoot = GetStructAssignmentRoot(
+                model, memberAccess.Expression, cancellationToken);
+            if (receiverRoot == null)
+                continue;
+
+            if (IsDefinitelyAssignedBefore(model, receiverRoot, identifier))
+                continue;
+
+            var line = reference.Location.GetLineSpan().StartLinePosition.Line + 1;
+            return (document.FilePath ?? string.Empty, line);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The leftmost local or <c>out</c> parameter of a struct type in
+    /// <paramref name="receiver"/>, walking through nested field / property
+    /// access (<c>w.p</c> in <c>w.p.x</c>). A bare instance field in that
+    /// field's struct constructor (<c>p.x</c> for <c>this.p.x</c>) is
+    /// rooted at implicit <c>this</c>, gated on language version like an
+    /// explicit <c>this</c>. Constructed generic structs are included via
+    /// <c>OriginalDefinition</c>.
+    /// </summary>
+    private static ISymbol? GetStructAssignmentRoot(
+        SemanticModel model,
+        ExpressionSyntax receiver,
+        CancellationToken cancellationToken)
+    {
+        var current = receiver;
+        while (true)
+        {
+            while (current is ParenthesizedExpressionSyntax parenthesized)
+                current = parenthesized.Expression;
+
+            var symbol = model.GetSymbolInfo(current, cancellationToken).Symbol;
+            if (symbol is IParameterSymbol { IsThis: true } thisParameter)
+            {
+                // Before C# 11, `this.p.x = a` in a struct constructor is
+                // CS9015 (no auto-default). From C# 11 the rewrite is legal.
+                return IsStructType(thisParameter.Type)
+                    && RequiresStructThisDefiniteAssignment(current.SyntaxTree)
+                    ? thisParameter
+                    : null;
+            }
+
+            if (symbol is ILocalSymbol or IParameterSymbol)
+            {
+                var type = symbol switch
+                {
+                    ILocalSymbol local => local.Type,
+                    IParameterSymbol parameter => parameter.Type,
+                    _ => null
+                };
+                return IsStructType(type) ? symbol : null;
+            }
+
+            if (current is MemberAccessExpressionSyntax member)
+            {
+                current = member.Expression;
+                // A class-typed hop (`s.h.pt`) does not depend on definite
+                // assignment of an outer struct local (`s`).
+                if (model.GetTypeInfo(current, cancellationToken).Type is { IsReferenceType: true })
+                    return null;
+                continue;
+            }
+
+            // Bare `p.x` in `Other(int a) { p.x = a; }` binds `p` to a
+            // field, not a member access, so implicit this is the root.
+            return TryGetImplicitThisRoot(model, current, symbol, cancellationToken);
+        }
+    }
+
+    private static bool IsStructType(ITypeSymbol? type) =>
+        type is { TypeKind: TypeKind.Struct } ||
+        type?.OriginalDefinition is { TypeKind: TypeKind.Struct };
+
+    /// <summary>
+    /// True when <paramref name="variable"/> is definitely assigned on entry
+    /// to the statement or expression that contains <paramref name="node"/>.
+    /// Parameters other than <c>out</c> are assigned at the start of the method.
+    /// A use inside a local function is safe only when the variable is
+    /// definitely assigned at every invocation or method-group use of that
+    /// function (C# checks captures at each call site, not at the declaration).
+    /// When data flow cannot be analyzed, returns false so the encapsulate
+    /// is refused rather than emitting CS0165 / CS0269 / CS0170 / CS9015.
+    /// </summary>
+    private static bool IsDefinitelyAssignedBefore(
+        SemanticModel model,
+        ISymbol variable,
+        SyntaxNode node)
+    {
+        // Ordinary (non-this) parameters are assigned at method entry.
+        // The implicit <c>this</c> of a struct constructor is an <c>out</c>
+        // parameter and is handled below (gated on language version at
+        // the root).
+        if (variable is IParameterSymbol { IsThis: false, RefKind: not RefKind.Out })
+            return true;
+
+        if (IsAssignedOnEntryAt(model, variable, node))
+            return true;
+
+        // Lambdas: a capture is safe when the variable is assigned on entry
+        // to the lambda. Local functions are not checked here — see
+        // <see cref="IsLocalFunctionCaptureAssignedAtCallSites"/>.
+        for (var current = node.Parent; current != null; current = current.Parent)
+        {
+            if (current is AnonymousFunctionExpressionSyntax
+                && IsAssignedOnEntryAt(model, variable, current))
+            {
+                return true;
+            }
+        }
+
+        if (node.FirstAncestorOrSelf<LocalFunctionStatementSyntax>() is not null)
+            return IsLocalFunctionCaptureAssignedAtCallSites(model, variable, node);
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="variable"/> is definitely assigned on entry
+    /// to every invocation or method-group use of the local function that
+    /// contains <paramref name="node"/>. Recursive uses inside the function
+    /// are ignored.
+    /// </summary>
+    private static bool IsLocalFunctionCaptureAssignedAtCallSites(
+        SemanticModel model,
+        ISymbol variable,
+        SyntaxNode node)
+    {
+        var localFunction = node.FirstAncestorOrSelf<LocalFunctionStatementSyntax>();
+        if (localFunction is null)
+            return false;
+
+        var functionSymbol = model.GetDeclaredSymbol(localFunction);
+        if (functionSymbol is null || localFunction.Parent is not { } scope)
+            return false;
+
+        var sites = 0;
+        foreach (var identifier in scope.DescendantNodes().OfType<IdentifierNameSyntax>())
+        {
+            if (IsInsideLocalFunctionBody(identifier, localFunction))
+                continue;
+
+            var referenced = model.GetSymbolInfo(identifier).Symbol;
+            if (referenced is null
+                || !SymbolEqualityComparer.Default.Equals(referenced, functionSymbol)
+                    && !SymbolEqualityComparer.Default.Equals(
+                        referenced.OriginalDefinition, functionSymbol))
+            {
+                continue;
+            }
+
+            sites++;
+            if (!IsAssignedOnEntryAt(model, variable, identifier))
+                return false;
+        }
+
+        return sites > 0;
+    }
+
+    private static bool IsInsideLocalFunctionBody(
+        SyntaxNode node, LocalFunctionStatementSyntax localFunction)
+    {
+        if (localFunction.Body is { } body && body.Span.Contains(node.Span))
+            return true;
+        if (localFunction.ExpressionBody is { } expressionBody
+            && expressionBody.Span.Contains(node.Span))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsAssignedOnEntryAt(SemanticModel model, ISymbol variable, SyntaxNode node)
+    {
+        // Start at the member access (`p.x`) rather than the identifier, so
+        // the region is the use itself. Prefer the innermost expression that
+        // data-flow accepts so a `for` condition/incrementor and an
+        // assignment earlier in the same statement are visible, instead of
+        // the whole <see cref="ForStatementSyntax"/> (whose entry is before
+        // the declaration) or the whole expression-bodied member.
+        var start = node.Parent is MemberAccessExpressionSyntax { Name: { } name } member
+                    && name == node
+            ? member
+            : node;
+
+        for (var current = start; current != null; current = current.Parent)
+        {
+            if (current is ExpressionSyntax expression)
+            {
+                var dataFlow = model.AnalyzeDataFlow(expression);
+                if (dataFlow is { Succeeded: true })
+                    return IsAssignedOnEntry(dataFlow, variable);
+                continue;
+            }
+
+            if (current is ForStatementSyntax forStatement)
+                return IsAssignedInForRegion(model, variable, node, forStatement);
+
+            if (current is StatementSyntax statement)
+                return IsAssignedOnEntry(model.AnalyzeDataFlow(statement), variable);
+
+            if (current is ArrowExpressionClauseSyntax arrow)
+                return IsAssignedOnEntry(model.AnalyzeDataFlow(arrow.Expression), variable);
+        }
+
+        return false;
+    }
+
+    private static bool IsAssignedInForRegion(
+        SemanticModel model,
+        ISymbol variable,
+        SyntaxNode node,
+        ForStatementSyntax forStatement)
+    {
+        if (forStatement.Condition is { } condition
+            && condition.Span.Contains(node.Span))
+        {
+            return IsAssignedOnEntry(model.AnalyzeDataFlow(condition), variable);
+        }
+
+        foreach (var incrementor in forStatement.Incrementors)
+        {
+            if (incrementor.Span.Contains(node.Span))
+                return IsAssignedOnEntry(model.AnalyzeDataFlow(incrementor), variable);
+        }
+
+        if (forStatement.Statement.Span.Contains(node.Span))
+            return IsAssignedOnEntry(model.AnalyzeDataFlow(forStatement.Statement), variable);
+
+        foreach (var initializer in forStatement.Initializers)
+        {
+            if (initializer.Span.Contains(node.Span))
+                return IsAssignedOnEntry(model.AnalyzeDataFlow(initializer), variable);
+        }
+
+        return false;
+    }
+
+    private static bool RequiresStructThisDefiniteAssignment(SyntaxTree tree) =>
+        tree.Options is not CSharpParseOptions parseOptions
+        || parseOptions.LanguageVersion.MapSpecifiedToEffectiveVersion() < LanguageVersion.CSharp11;
+
+    /// <summary>
+    /// When <paramref name="receiver"/> is a bare instance field of a struct,
+    /// used inside that struct's instance constructor, the assignment root
+    /// is implicit <c>this</c> — the same C# &lt; 11 CS9015 gate as
+    /// <c>this.p.x</c>. From C# 11, returns null so the encapsulate is
+    /// allowed. After <c>: this()</c>, data flow treats <c>this</c> as
+    /// assigned and the rewrite still succeeds at C# 10.
+    /// </summary>
+    private static IParameterSymbol? TryGetImplicitThisRoot(
+        SemanticModel model,
+        ExpressionSyntax receiver,
+        ISymbol? symbol,
+        CancellationToken cancellationToken)
+    {
+        if (symbol is not IFieldSymbol { IsStatic: false } field)
+            return null;
+        if (!IsStructType(field.ContainingType))
+            return null;
+        if (!RequiresStructThisDefiniteAssignment(receiver.SyntaxTree))
+            return null;
+        if (!IsInsideInstanceConstructorOf(
+                model, receiver, field.ContainingType, cancellationToken))
+        {
+            return null;
+        }
+
+        return TryGetImplicitThisParameter(model, receiver);
+    }
+
+    private static bool IsInsideInstanceConstructorOf(
+        SemanticModel model,
+        SyntaxNode node,
+        INamedTypeSymbol structType,
+        CancellationToken cancellationToken)
+    {
+        var constructor = node.FirstAncestorOrSelf<ConstructorDeclarationSyntax>();
+        if (constructor is null || constructor.Modifiers.Any(SyntaxKind.StaticKeyword))
+            return false;
+
+        var symbol = model.GetDeclaredSymbol(constructor, cancellationToken);
+        return symbol is { MethodKind: MethodKind.Constructor, IsStatic: false }
+            && SymbolEqualityComparer.Default.Equals(symbol.ContainingType, structType);
+    }
+
+    private static IParameterSymbol? TryGetImplicitThisParameter(
+        SemanticModel model, SyntaxNode node)
+    {
+        var info = model.GetSpeculativeSymbolInfo(
+            node.SpanStart,
+            SyntaxFactory.ThisExpression(),
+            SpeculativeBindingOption.BindAsExpression);
+        return info.Symbol is IParameterSymbol { IsThis: true } thisParameter
+            ? thisParameter
+            : null;
+    }
+
+    private static bool IsAssignedOnEntry(DataFlowAnalysis? dataFlow, ISymbol variable)
+    {
+        return dataFlow is { Succeeded: true, DefinitelyAssignedOnEntry: { } assigned } &&
+               assigned.Any(symbol =>
+                   SymbolEqualityComparer.Default.Equals(symbol, variable));
     }
 
     /// <summary>

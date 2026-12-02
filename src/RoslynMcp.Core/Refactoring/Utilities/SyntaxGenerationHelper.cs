@@ -105,8 +105,10 @@ public static class SyntaxGenerationHelper
         // Add type parameters if generic
         if (method.TypeParameters.Length > 0)
         {
+            // EscapedIdentifier so M<@class> is emitted as M<@class>, not M<class>
+            // (CS1001). #1307 / #1309
             var typeParams = method.TypeParameters.Select(tp =>
-                SyntaxFactory.TypeParameter(tp.Name));
+                SyntaxFactory.TypeParameter(EscapedIdentifier(tp.Name)));
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(SyntaxFactory.SeparatedList(typeParams)));
         }
@@ -399,13 +401,22 @@ public static class SyntaxGenerationHelper
 
     /// <summary>
     /// Creates an interface declaration with extracted members.
+    /// When <paramref name="sourceType"/> is generic, the interface
+    /// receives the same type parameters and constraints so members
+    /// that refer to those parameters stay bound (#1395).
     /// </summary>
     /// <param name="interfaceName">Name of the interface.</param>
     /// <param name="members">Members to include in interface.</param>
+    /// <param name="sourceType">The selected type declaration, used when
+    /// <paramref name="sourceSymbol"/> is omitted.</param>
+    /// <param name="sourceSymbol">When provided, type parameters and
+    /// constraints are taken from any partial part of this symbol (#3648).</param>
     /// <returns>Interface declaration syntax.</returns>
     public static InterfaceDeclarationSyntax CreateInterfaceDeclaration(
         string interfaceName,
-        IEnumerable<ISymbol> members)
+        IEnumerable<ISymbol> members,
+        TypeDeclarationSyntax? sourceType = null,
+        INamedTypeSymbol? sourceSymbol = null)
     {
         var memberSyntax = new List<MemberDeclarationSyntax>();
 
@@ -426,10 +437,87 @@ public static class SyntaxGenerationHelper
             }
         }
 
-        return SyntaxFactory.InterfaceDeclaration(interfaceName)
+        var declaration = SyntaxFactory.InterfaceDeclaration(
+                EscapedIdentifier(SyntaxIdentifierValidation.NormalizeIdentifier(interfaceName)))
             .WithModifiers(SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.PublicKeyword)))
-            .WithMembers(SyntaxFactory.List(memberSyntax))
-            .NormalizeWhitespace();
+            .WithMembers(SyntaxFactory.List(memberSyntax));
+
+        TypeParameterListSyntax? typeParameterList = null;
+        SyntaxList<TypeParameterConstraintClauseSyntax> constraintClauses = default;
+
+        if (sourceSymbol is { TypeParameters.Length: > 0 })
+        {
+            TypeDeclarationSyntax? syntaxWithParameters = null;
+            TypeDeclarationSyntax? syntaxWithConstraints = null;
+            foreach (var syntaxRef in sourceSymbol.DeclaringSyntaxReferences)
+            {
+                if (syntaxRef.GetSyntax() is not TypeDeclarationSyntax typeSyntax
+                    || typeSyntax.TypeParameterList is not { Parameters.Count: > 0 })
+                {
+                    continue;
+                }
+
+                syntaxWithParameters ??= typeSyntax;
+                if (typeSyntax.ConstraintClauses.Count > 0)
+                {
+                    syntaxWithConstraints = typeSyntax;
+                    break;
+                }
+            }
+
+            typeParameterList = syntaxWithParameters?.TypeParameterList
+                ?? SyntaxFactory.TypeParameterList(
+                    SyntaxFactory.SeparatedList(
+                        sourceSymbol.TypeParameters.Select(tp =>
+                            SyntaxFactory.TypeParameter(EscapedIdentifier(tp.Name)))));
+            constraintClauses = syntaxWithConstraints?.ConstraintClauses
+                ?? syntaxWithParameters?.ConstraintClauses
+                ?? default;
+        }
+        else if (sourceType?.TypeParameterList is { Parameters.Count: > 0 })
+        {
+            typeParameterList = sourceType.TypeParameterList;
+            constraintClauses = sourceType.ConstraintClauses;
+        }
+
+        if (typeParameterList is { Parameters.Count: > 0 })
+        {
+            // Parse a dummy interface so the type-parameter list and
+            // constraint clauses are new nodes, not aliases of the
+            // source type's (a node cannot appear twice in one tree).
+            var constraints = constraintClauses.Count == 0
+                ? string.Empty
+                : " " + string.Join(" ", constraintClauses.Select(clause => clause.ToString()));
+            var parsed = SyntaxFactory.ParseMemberDeclaration(
+                $"interface Dummy{typeParameterList}{constraints} {{ }}") as InterfaceDeclarationSyntax;
+            if (parsed?.TypeParameterList != null)
+            {
+                declaration = declaration
+                    .WithTypeParameterList(parsed.TypeParameterList)
+                    .WithConstraintClauses(parsed.ConstraintClauses);
+            }
+        }
+
+        return declaration.NormalizeWhitespace();
+    }
+
+    /// <summary>
+    /// Base-list name for an extracted interface, including type
+    /// arguments when <paramref name="sourceType"/> is generic
+    /// (<c>IBox&lt;T&gt;</c>, #1395).
+    /// </summary>
+    public static string CreateInterfaceImplementationName(
+        string interfaceName,
+        INamedTypeSymbol sourceType)
+    {
+        var name = EscapedIdentifierText(SyntaxIdentifierValidation.NormalizeIdentifier(interfaceName));
+        if (sourceType.TypeParameters.Length == 0)
+            return name;
+
+        var arguments = string.Join(
+            ", ",
+            sourceType.TypeParameters.Select(typeParameter => EscapedIdentifierText(typeParameter.Name)));
+        return $"{name}<{arguments}>";
     }
 
     private static MethodDeclarationSyntax CreateInterfaceMethod(IMethodSymbol method)
@@ -442,20 +530,44 @@ public static class SyntaxGenerationHelper
         // matches the interface (CS8152). #1187
         var returnType = CreateMemberType(method.ReturnType, method.ReturnsByRef, method.ReturnsByRefReadonly);
 
-        var methodDecl = SyntaxFactory.MethodDeclaration(returnType, method.Name)
+        // EscapedIdentifier so a member named `class` is emitted as `@class`
+        // (bare `int class();` is CS1519 / CS1001). #1297
+        var methodDecl = SyntaxFactory.MethodDeclaration(returnType, EscapedIdentifier(method.Name))
             .WithAttributeLists(UnscopedRefAttributeLists(method))
             .WithParameterList(SyntaxFactory.ParameterList(SyntaxFactory.SeparatedList(parameters)))
             .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
 
         if (method.TypeParameters.Length > 0)
         {
+            // EscapedIdentifier so M<@class> is emitted as M<@class>, not M<class> (#1310).
             var typeParams = method.TypeParameters.Select(tp =>
-                SyntaxFactory.TypeParameter(tp.Name));
+                SyntaxFactory.TypeParameter(EscapedIdentifier(tp.Name)));
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(SyntaxFactory.SeparatedList(typeParams)));
+
+            // Copy method-level where clauses so the implementing method
+            // still matches the interface (CS0425). #1200
+            var constraintClauses = GetMethodConstraintClauses(method);
+            if (constraintClauses.Count > 0)
+                methodDecl = methodDecl.WithConstraintClauses(constraintClauses);
         }
 
         return methodDecl;
+    }
+
+    private static SyntaxList<TypeParameterConstraintClauseSyntax> GetMethodConstraintClauses(IMethodSymbol method)
+    {
+        foreach (var syntaxRef in method.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax() is not MethodDeclarationSyntax { ConstraintClauses.Count: > 0 } syntax)
+                continue;
+
+            var clauses = syntax.ConstraintClauses
+                .Select(clause => clause.WithoutTrivia().WithLeadingTrivia(SyntaxFactory.Space));
+            return SyntaxFactory.List(clauses);
+        }
+
+        return default;
     }
 
     private static PropertyDeclarationSyntax CreateInterfaceProperty(IPropertySymbol property)
@@ -481,7 +593,7 @@ public static class SyntaxGenerationHelper
 
         var propertyDecl = SyntaxFactory.PropertyDeclaration(
                 CreateMemberType(property.Type, property.ReturnsByRef, property.ReturnsByRefReadonly),
-                property.Name)
+                EscapedIdentifier(property.Name))
             .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors)));
         if (HasUnscopedRef(property))
             propertyDecl = propertyDecl.WithAttributeLists(UnscopedRefAttributeLists(property));
@@ -578,7 +690,7 @@ public static class SyntaxGenerationHelper
         // Interface events use field syntax
         return SyntaxFactory.EventDeclaration(
                 SyntaxFactory.ParseTypeName(eventSymbol.Type.ToDisplayString()),
-                eventSymbol.Name)
+                EscapedIdentifier(eventSymbol.Name))
             .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
     }
 
@@ -764,13 +876,19 @@ public static class SyntaxGenerationHelper
 
     private static ParameterSyntax CreateParameter(IParameterSymbol parameter)
     {
-        var syntax = SyntaxFactory.Parameter(SyntaxFactory.Identifier(parameter.Name))
+        // EscapedIdentifier so a keyword param such as @string is emitted as @string, not string (#1177).
+        var syntax = SyntaxFactory.Parameter(EscapedIdentifier(parameter.Name))
             .WithType(SyntaxFactory.ParseTypeName(parameter.Type.ToDisplayString())
                 .WithTrailingTrivia(SyntaxFactory.Space));
 
         var modifiers = RefKindParameterModifiers(parameter.RefKind);
-        if (EmitsScopedModifier(parameter))
+        // params spans are implicitly scoped. Emitting both, in this order,
+        // is `scoped params` (CS1001). `params` alone is enough. #1194
+        if (EmitsScopedModifier(parameter) && !parameter.IsParams)
             modifiers = modifiers.Insert(0, SyntaxFactory.Token(SyntaxKind.ScopedKeyword));
+        // Preserve params so the implementing method still matches (CS1501). #1194
+        if (parameter.IsParams)
+            modifiers = modifiers.Add(SyntaxFactory.Token(SyntaxKind.ParamsKeyword));
         if (modifiers.Count > 0)
             syntax = syntax.WithModifiers(modifiers);
 
@@ -779,7 +897,203 @@ public static class SyntaxGenerationHelper
         if (HasUnscopedRef(parameter))
             syntax = syntax.WithAttributeLists(UnscopedRefAttributeLists(parameter));
 
-        return NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
+        syntax = NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
+
+        // Copy explicit defaults so interface-typed callers can still omit
+        // the argument (CS7036). #1195
+        if (TryGetParameterDefault(parameter, out var defaultClause))
+            syntax = syntax.WithDefault(defaultClause);
+
+        return syntax;
+    }
+
+    /// <summary>
+    /// The <c>= ...</c> clause for a parameter with an explicit default.
+    /// A plain literal, <c>default</c>, numeric suffix, unary sign, or
+    /// cast of those is copied from the declaring syntax. Any other
+    /// expression (an unqualified const such as <c>int n = K</c>) is
+    /// rebuilt from <see cref="IParameterSymbol.ExplicitDefaultValue"/>
+    /// so the generated signature does not depend on identifiers that
+    /// are out of scope (CS0103) or inaccessible (CS0122). #1195
+    /// </summary>
+    internal static bool TryGetParameterDefault(
+        IParameterSymbol parameter,
+        out EqualsValueClauseSyntax defaultClause)
+    {
+        defaultClause = null!;
+        if (!parameter.HasExplicitDefaultValue)
+            return false;
+
+        foreach (var syntaxRef in parameter.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax() is not ParameterSyntax { Default: { } clause })
+                continue;
+
+            if (IsCopyableDefaultExpression(clause.Value))
+            {
+                defaultClause = clause.WithoutTrivia();
+                return true;
+            }
+
+            return TryCreateDefaultFromExplicitValue(parameter, out defaultClause);
+        }
+
+        return TryCreateDefaultFromExplicitValue(parameter, out defaultClause);
+    }
+
+    /// <summary>
+    /// Defaults that stay in scope on a generated interface: literals
+    /// (including <c>null</c>, <c>default</c>, and suffixed numbers),
+    /// unary <c>+</c>/<c>-</c>, parentheses, and casts of those.
+    /// Identifier references such as a class const are not copyable.
+    /// </summary>
+    private static bool IsCopyableDefaultExpression(ExpressionSyntax expression) =>
+        expression switch
+        {
+            LiteralExpressionSyntax => true,
+            DefaultExpressionSyntax => true,
+            PrefixUnaryExpressionSyntax
+            {
+                RawKind: (int)SyntaxKind.UnaryMinusExpression or (int)SyntaxKind.UnaryPlusExpression
+            } unary => IsCopyableDefaultExpression(unary.Operand),
+            ParenthesizedExpressionSyntax parenthesized =>
+                IsCopyableDefaultExpression(parenthesized.Expression),
+            CastExpressionSyntax cast => IsCopyableDefaultExpression(cast.Expression),
+            CheckedExpressionSyntax checkedExpression =>
+                IsCopyableDefaultExpression(checkedExpression.Expression),
+            _ => false
+        };
+
+    private static bool TryCreateDefaultFromExplicitValue(
+        IParameterSymbol parameter,
+        out EqualsValueClauseSyntax defaultClause)
+    {
+        defaultClause = null!;
+        object? value;
+        try
+        {
+            value = parameter.ExplicitDefaultValue;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+
+        var type = parameter.Type;
+        if (type.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
+            && type is INamedTypeSymbol { TypeArguments.Length: 1 } nullable)
+        {
+            type = nullable.TypeArguments[0];
+        }
+
+        var expression = CreateConstantExpression(value, type);
+        if (expression is null)
+            return false;
+
+        defaultClause = SyntaxFactory.EqualsValueClause(expression);
+        return true;
+    }
+
+    private static ExpressionSyntax? CreateConstantExpression(object? value, ITypeSymbol type)
+    {
+        if (type.TypeKind == TypeKind.Enum && type is INamedTypeSymbol enumType)
+            return CreateEnumConstantExpression(value, enumType);
+
+        if (value is null)
+            return SyntaxFactory.LiteralExpression(SyntaxKind.NullLiteralExpression);
+
+        return value switch
+        {
+            string s => SyntaxFactory.LiteralExpression(
+                SyntaxKind.StringLiteralExpression, SyntaxFactory.Literal(s)),
+            char c => SyntaxFactory.LiteralExpression(
+                SyntaxKind.CharacterLiteralExpression, SyntaxFactory.Literal(c)),
+            bool b => SyntaxFactory.LiteralExpression(
+                b ? SyntaxKind.TrueLiteralExpression : SyntaxKind.FalseLiteralExpression),
+            int i => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(i)),
+            uint u => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(u)),
+            long l => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(l)),
+            ulong ul => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(ul)),
+            byte by => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(by)),
+            sbyte sb => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(sb)),
+            short sh => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(sh)),
+            ushort us => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(us)),
+            float f => CreateFloatingConstant(f),
+            double d => CreateFloatingConstant(d),
+            decimal m => SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(m)),
+            _ => null
+        };
+    }
+
+    private static ExpressionSyntax CreateFloatingConstant(double value)
+    {
+        if (double.IsNaN(value))
+            return SpecialFloatingConstant("double", "NaN");
+        if (double.IsPositiveInfinity(value))
+            return SpecialFloatingConstant("double", "PositiveInfinity");
+        if (double.IsNegativeInfinity(value))
+            return SpecialFloatingConstant("double", "NegativeInfinity");
+        return SyntaxFactory.LiteralExpression(
+            SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(value));
+    }
+
+    private static ExpressionSyntax CreateFloatingConstant(float value)
+    {
+        if (float.IsNaN(value))
+            return SpecialFloatingConstant("float", "NaN");
+        if (float.IsPositiveInfinity(value))
+            return SpecialFloatingConstant("float", "PositiveInfinity");
+        if (float.IsNegativeInfinity(value))
+            return SpecialFloatingConstant("float", "NegativeInfinity");
+        return SyntaxFactory.LiteralExpression(
+            SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(value));
+    }
+
+    private static MemberAccessExpressionSyntax SpecialFloatingConstant(string typeName, string memberName) =>
+        SyntaxFactory.MemberAccessExpression(
+            SyntaxKind.SimpleMemberAccessExpression,
+            SyntaxFactory.IdentifierName(typeName),
+            SyntaxFactory.IdentifierName(memberName));
+
+    private static ExpressionSyntax CreateEnumConstantExpression(object? value, INamedTypeSymbol enumType)
+    {
+        var typeSyntax = SyntaxFactory.ParseTypeName(
+            enumType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
+
+        if (value is null)
+            return SyntaxFactory.DefaultExpression(typeSyntax);
+
+        foreach (var field in enumType.GetMembers().OfType<IFieldSymbol>())
+        {
+            if (field is { HasConstantValue: true, IsImplicitlyDeclared: false }
+                && Equals(field.ConstantValue, value))
+            {
+                // EscapedIdentifier so Kind.@class is not emitted as Kind.class (CS1001).
+                // typeSyntax comes from FullyQualifiedFormat, which already
+                // EscapeKeywordIdentifiers, so enum @class is global::@class.
+                return SyntaxFactory.MemberAccessExpression(
+                    SyntaxKind.SimpleMemberAccessExpression,
+                    typeSyntax,
+                    CreateEscapedIdentifierName(field.Name));
+            }
+        }
+
+        var underlying = enumType.EnumUnderlyingType is { } underlyingType
+            ? CreateConstantExpression(value, underlyingType)
+            : null;
+        return SyntaxFactory.CastExpression(
+            typeSyntax,
+            underlying ?? SyntaxFactory.LiteralExpression(
+                SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(0)));
     }
 
     /// <summary>
@@ -787,9 +1101,12 @@ public static class SyntaxGenerationHelper
     /// <c>scoped</c> keyword to keep the declared escape scope; dropping it
     /// on an override or implementation is CS8987 (#2404).
     /// <c>ScopedValue</c> covers <c>scoped</c> ref-struct values and the
-    /// implicit scope of <c>params</c> spans (the stub never emits
-    /// <c>params</c>, so the scope must be spelled out). <c>ScopedRef</c>
-    /// covers <c>scoped ref</c> / <c>scoped in</c> / <c>scoped ref readonly</c>;
+    /// implicit scope of <c>params</c> spans. Callers that also emit
+    /// <c>params</c> (the shared <see cref="CreateParameter"/> and
+    /// <c>implement_abstract</c>) must not also emit <c>scoped</c>:
+    /// <c>scoped params</c> is CS1001, and <c>params</c> alone is
+    /// implicitly scoped. <c>ScopedRef</c> covers
+    /// <c>scoped ref</c> / <c>scoped in</c> / <c>scoped ref readonly</c>;
     /// <c>out</c> is always implicitly scoped, so no keyword is emitted.
     /// </summary>
     internal static bool EmitsScopedModifier(IParameterSymbol parameter) =>
@@ -800,7 +1117,7 @@ public static class SyntaxGenerationHelper
             _ => false
         };
 
-    private static SyntaxTokenList RefKindParameterModifiers(RefKind refKind) =>
+    internal static SyntaxTokenList RefKindParameterModifiers(RefKind refKind) =>
         refKind switch
         {
             RefKind.Ref => SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.RefKeyword)),

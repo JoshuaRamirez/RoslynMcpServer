@@ -222,6 +222,13 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                 "No members found to initialize in constructor.");
         }
 
+        if (FindConditionallyDeclaredAssignedMember(typeSymbol, members, typeDeclaration) is { } conditional)
+        {
+            throw new RefactoringException(
+                ErrorCodes.CompilationError,
+                $"Cannot generate a constructor that assigns '{conditional.Name}' because it is declared under a preprocessor directive; the assignment would sit outside the directive (CS0117 / CS1061).");
+        }
+
         // callBase prefix-matching uses generated parameter order. Inherited
         // members are typically the ones passed to the base constructor, so
         // they come first when includeInheritedMembers collected any.
@@ -324,7 +331,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         if (@params.Preview)
         {
             return await CreatePreviewResultAsync(
-                operationId, @params, bodyMembers, constructor, exactMatch, document.Project.Solution, copyParameterName, addClassBaseCopy, callBase, cancellationToken);
+                operationId, @params, bodyMembers, constructor, exactMatch, document.Project.Solution, copyParameterName, addClassBaseCopy, callBase, typeDeclaration, cancellationToken);
         }
 
         var solution = document.Project.Solution;
@@ -611,6 +618,9 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         if (members.Count == 0)
             return null;
 
+        if (FindConditionallyDeclaredAssignedMember(typeSymbol, members, typeDeclaration) != null)
+            return null;
+
         if (@params.CallBase && !@params.CopyConstructor && IsEligibleForCallBase(typeSymbol))
             members = OrderMembersForCallBase(members, typeSymbol);
 
@@ -743,6 +753,130 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             newTypeDeclaration = (TypeDeclarationSyntax)newTypeDeclaration.WithoutAnnotations(targetTypeAnnotation);
         var newRoot = root.ReplaceNode(typeDeclaration, newTypeDeclaration);
         return document.WithSyntaxRoot(newRoot).Project.Solution;
+    }
+
+    /// <summary>
+    /// A member (or leftover struct field / field-like event that must be
+    /// assigned by name) declared under <c>#if</c> / <c>#elif</c> /
+    /// <c>#else</c> cannot safely be assigned by a constructor that sits
+    /// outside that directive (CS0117 / CS1061 in other configurations).
+    /// A leftover is only a problem when the struct would emit
+    /// <c>this.M = default;</c> rather than <c>: this()</c> — i.e. when it
+    /// has a member initializer or a user-declared parameterless constructor.
+    /// #3481
+    /// </summary>
+    private static ISymbol? FindConditionallyDeclaredAssignedMember(
+        INamedTypeSymbol typeSymbol,
+        IReadOnlyList<ISymbol> members,
+        TypeDeclarationSyntax typeDeclaration)
+    {
+        var originStart = GetConditionalOrigin(typeDeclaration);
+        foreach (var member in members)
+        {
+            if (IsDeclaredUnderConditionalDirective(member, typeDeclaration, originStart))
+                return member;
+        }
+
+        // : this() zero-initializes leftovers without naming them, so a
+        // leftover under #if is safe unless that path is not used.
+        if (RequiresStructDefiniteAssignment(typeSymbol, typeDeclaration.SyntaxTree)
+            && MustAssignStructLeftoversByName(typeSymbol))
+        {
+            foreach (var leftover in GetUnassignedStructMembers(typeSymbol, members))
+            {
+                if (IsDeclaredUnderConditionalDirective(leftover, typeDeclaration, originStart))
+                    return leftover;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool MustAssignStructLeftoversByName(INamedTypeSymbol typeSymbol) =>
+        HasUserDeclaredParameterlessInstanceConstructor(typeSymbol)
+        || HasInstanceMemberInitializers(typeSymbol);
+
+    private static bool IsDeclaredUnderConditionalDirective(
+        ISymbol member,
+        TypeDeclarationSyntax typeDeclaration,
+        int originStart)
+    {
+        foreach (var syntaxRef in member.DeclaringSyntaxReferences)
+        {
+            var node = syntaxRef.GetSyntax();
+            if (IsInsideConditionalDirectiveRegion(
+                    node, typeDeclaration.SyntaxTree, originStart))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="node"/> is inside a conditional directive
+    /// region that does not also wrap the constructor insertion point.
+    /// <c>#if</c> blocks that wrap the whole type, namespace, or an outer
+    /// type are ignored when the constructor would be inserted in the same
+    /// region. A member in a different syntax tree is refused whenever any
+    /// <c>#if</c> wraps it. <c>#region</c> is ignored.
+    /// </summary>
+    internal static bool IsInsideConditionalDirectiveRegion(
+        SyntaxNode node,
+        SyntaxTree originTree,
+        int originStart)
+    {
+        var openAtMember = GetOpenConditionalDirectives(node.SyntaxTree, node.SpanStart);
+        if (openAtMember.Count == 0)
+            return false;
+
+        if (node.SyntaxTree != originTree)
+            return true;
+
+        var openAtOrigin = GetOpenConditionalDirectives(originTree, originStart);
+        return openAtMember.Any(directive =>
+            openAtOrigin.All(origin => !ReferenceEquals(origin, directive)));
+    }
+
+    private static List<DirectiveTriviaSyntax> GetOpenConditionalDirectives(
+        SyntaxTree tree, int position)
+    {
+        var open = new List<DirectiveTriviaSyntax>();
+        for (var directive = tree.GetRoot().GetFirstDirective();
+             directive != null && directive.SpanStart <= position;
+             directive = directive.GetNextDirective())
+        {
+            switch (directive.Kind())
+            {
+                case SyntaxKind.IfDirectiveTrivia:
+                    open.Add(directive);
+                    break;
+                case SyntaxKind.EndIfDirectiveTrivia:
+                    if (open.Count > 0)
+                        open.RemoveAt(open.Count - 1);
+                    break;
+            }
+        }
+
+        return open;
+    }
+
+    /// <summary>
+    /// Origin for <see cref="IsInsideConditionalDirectiveRegion"/>: the
+    /// start of the type body, so <c>#if</c> wrappers around the type,
+    /// namespace, or an outer type are shared with the constructor, while
+    /// directives that open after the opening brace are not. Constructor
+    /// insertion itself is placed after the closing <c>#endif</c> of any
+    /// member-level region that contains the last field or constructor
+    /// (<see cref="InsertConstructor"/>, #2585).
+    /// </summary>
+    private static int GetConditionalOrigin(TypeDeclarationSyntax typeDeclaration)
+    {
+        if (!typeDeclaration.OpenBraceToken.IsMissing)
+            return typeDeclaration.OpenBraceToken.Span.End;
+
+        return typeDeclaration.SpanStart;
     }
 
     private static List<ISymbol> GetMembersToInitialize(
@@ -1733,11 +1867,12 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         TypeDeclarationSyntax typeDeclaration,
         ConstructorDeclarationSyntax constructor)
     {
-        // Find insertion point: after fields, before methods
+        // After the last field or existing constructor, then (if that
+        // point is still inside a member-level #if) after the #endif
+        // that closes every open conditional, so the new constructor
+        // is never left inside the region (#2585).
         var members = typeDeclaration.Members.ToList();
         var insertIndex = 0;
-
-        // Find last field or existing constructor
         for (int i = 0; i < members.Count; i++)
         {
             if (members[i] is FieldDeclarationSyntax ||
@@ -1747,11 +1882,147 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             }
         }
 
+        (typeDeclaration, members, insertIndex) = PlaceConstructorOutsideConditionals(
+            typeDeclaration,
+            members,
+            insertIndex);
+
         members.Insert(insertIndex, constructor
             .WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed, SyntaxFactory.CarriageReturnLineFeed)
             .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed));
 
         return typeDeclaration.WithMembers(SyntaxFactory.List(members));
+    }
+
+    /// <summary>
+    /// If the insertion point after the last field or constructor is
+    /// still inside a member-level <c>#if</c>, move the trivia that
+    /// closes that region (including nested <c>#if</c> / <c>#region</c>
+    /// / <c>#pragma</c> / <c>#nullable</c>) onto the last member inside
+    /// it and return an index after the <c>#endif</c>. Throws rather
+    /// than emit a constructor that would stay inside an open
+    /// conditional (#2585).
+    /// </summary>
+    private static (TypeDeclarationSyntax Type, List<MemberDeclarationSyntax> Members, int InsertIndex)
+        PlaceConstructorOutsideConditionals(
+            TypeDeclarationSyntax typeDeclaration,
+            List<MemberDeclarationSyntax> members,
+            int insertIndex)
+    {
+        var depth = ApplyDirectiveDepth(0, typeDeclaration.OpenBraceToken.TrailingTrivia);
+        var lastHostIndex = insertIndex - 1;
+        for (var i = 0; i < insertIndex && i < members.Count; i++)
+        {
+            depth = ApplyDirectiveDepth(depth, members[i].GetLeadingTrivia());
+            depth = ApplyDirectiveDepth(depth, members[i].GetTrailingTrivia());
+        }
+
+        if (depth == 0)
+            return (typeDeclaration, members, insertIndex);
+
+        var lastInsideIndex = lastHostIndex;
+        for (var i = insertIndex; i < members.Count; i++)
+        {
+            var leading = members[i].GetLeadingTrivia();
+            var depthAfterLeading = ApplyDirectiveDepth(depth, leading);
+            if (depthAfterLeading == 0)
+            {
+                var (closing, remainder) = SplitUntilConditionalClosed(leading, depth);
+                if (closing.Count == 0)
+                    throw CannotPlaceConstructorOutsideConditional();
+
+                if (i == 0)
+                    throw CannotPlaceConstructorOutsideConditional();
+
+                members[i - 1] = members[i - 1].WithTrailingTrivia(
+                    members[i - 1].GetTrailingTrivia().AddRange(closing));
+                members[i] = members[i].WithLeadingTrivia(remainder);
+                return (typeDeclaration, members, i);
+            }
+
+            depth = ApplyDirectiveDepth(depthAfterLeading, members[i].GetTrailingTrivia());
+            lastInsideIndex = i;
+            if (depth == 0)
+                return (typeDeclaration, members, i + 1);
+        }
+
+        var closeLeading = typeDeclaration.CloseBraceToken.LeadingTrivia;
+        var (closeClosing, closeRemainder) = SplitUntilConditionalClosed(closeLeading, depth);
+        if (closeClosing.Count == 0 || lastInsideIndex < 0)
+            throw CannotPlaceConstructorOutsideConditional();
+
+        members[lastInsideIndex] = members[lastInsideIndex].WithTrailingTrivia(
+            members[lastInsideIndex].GetTrailingTrivia().AddRange(closeClosing));
+        typeDeclaration = typeDeclaration
+            .WithMembers(SyntaxFactory.List(members))
+            .WithCloseBraceToken(typeDeclaration.CloseBraceToken.WithLeadingTrivia(closeRemainder));
+        return (typeDeclaration, typeDeclaration.Members.ToList(), lastInsideIndex + 1);
+    }
+
+    private static RefactoringException CannotPlaceConstructorOutsideConditional() =>
+        new(
+            ErrorCodes.CompilationError,
+            "Cannot insert the constructor outside a preprocessor region that starts after the last field or constructor; the closing #endif could not be placed so the constructor would remain inside the region.");
+
+    private static int ApplyDirectiveDepth(int depth, SyntaxTriviaList trivia)
+    {
+        foreach (var item in trivia)
+            depth = ApplyDirectiveDepth(depth, item);
+        return depth;
+    }
+
+    private static int ApplyDirectiveDepth(int depth, SyntaxTrivia trivia)
+    {
+        if (!trivia.IsDirective || trivia.GetStructure() is not DirectiveTriviaSyntax directive)
+            return depth;
+
+        return directive.Kind() switch
+        {
+            SyntaxKind.IfDirectiveTrivia => depth + 1,
+            SyntaxKind.EndIfDirectiveTrivia => depth > 0 ? depth - 1 : 0,
+            _ => depth
+        };
+    }
+
+    /// <summary>
+    /// Prefix of <paramref name="leading"/> that brings <paramref name="startingDepth"/>
+    /// back to 0, walking through nested <c>#if</c>, <c>#else</c> / <c>#elif</c>,
+    /// <c>#region</c>, <c>#pragma</c>, <c>#nullable</c>, comments, and
+    /// disabled text (#2585).
+    /// </summary>
+    private static (SyntaxTriviaList Closing, SyntaxTriviaList Remainder) SplitUntilConditionalClosed(
+        SyntaxTriviaList leading,
+        int startingDepth)
+    {
+        if (startingDepth <= 0)
+            return (SyntaxFactory.TriviaList(), leading);
+
+        var depth = startingDepth;
+        var lastZero = -1;
+        for (var i = 0; i < leading.Count; i++)
+        {
+            depth = ApplyDirectiveDepth(depth, leading[i]);
+            if (depth == 0)
+            {
+                lastZero = i;
+                break;
+            }
+        }
+
+        if (lastZero < 0)
+            return (SyntaxFactory.TriviaList(), leading);
+
+        var end = lastZero + 1;
+        while (end < leading.Count
+            && (leading[end].IsKind(SyntaxKind.WhitespaceTrivia)
+                || leading[end].IsKind(SyntaxKind.EndOfLineTrivia)))
+        {
+            end++;
+        }
+
+        return (
+            SyntaxFactory.TriviaList(leading.Take(end)),
+            SyntaxFactory.TriviaList(leading.Skip(end)));
     }
 
     /// <summary>
@@ -1885,6 +2156,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         string? copyParameterName,
         bool addClassBaseCopy,
         CallBaseResolution callBase,
+        TypeDeclarationSyntax typeDeclaration,
         CancellationToken cancellationToken)
     {
         var replacing = exactMatch != null;
@@ -1906,8 +2178,10 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                 ? $" with callBase : base({FormatCallBaseArguments(callBase)}) initializer ({FormatBaseConstructor(callBase.BaseConstructor)})"
                 : " (no callBase initializer was added)";
 
-        // Show the generated constructor as the "after" snippet
-        var afterSnippet = constructor.NormalizeWhitespace().ToFullString();
+        // Run the same InsertConstructor / PlaceConstructorOutsideConditionals
+        // path as apply so the snippet is indented and, when the last field
+        // sits under #if, appears after the closing #endif (#3628).
+        var afterSnippet = BuildConstructorPreviewSnippet(typeDeclaration, constructor);
 
         var pendingChanges = new List<PendingChange>
         {
@@ -1951,6 +2225,125 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         }
 
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
+    }
+
+    /// <summary>
+    /// After-snippet for preview: the constructor as it would be inserted,
+    /// including trailing <c>#endif</c> trivia moved by
+    /// <see cref="PlaceConstructorOutsideConditionals"/> and indented to
+    /// match existing members. The file is not written.
+    /// </summary>
+    private static string BuildConstructorPreviewSnippet(
+        TypeDeclarationSyntax typeDeclaration,
+        ConstructorDeclarationSyntax constructor)
+    {
+        var previewType = InsertConstructor(typeDeclaration, constructor);
+        var inserted = FindInsertedConstructor(previewType, constructor)
+            ?? constructor;
+        var indent = GetMemberIndent(typeDeclaration);
+
+        var prefix = "";
+        var members = previewType.Members;
+        var index = members.IndexOf(inserted);
+        if (index > 0)
+        {
+            var trailing = members[index - 1].GetTrailingTrivia().ToFullString()
+                .Replace("\r\n", "\n", StringComparison.Ordinal);
+            if (trailing.Contains("#endif", StringComparison.Ordinal) ||
+                trailing.Contains("#else", StringComparison.Ordinal) ||
+                trailing.Contains("#endregion", StringComparison.Ordinal))
+            {
+                prefix = trailing;
+            }
+        }
+
+        var ctorText = inserted.NormalizeWhitespace().ToFullString()
+            .Replace("\r\n", "\n", StringComparison.Ordinal);
+        return prefix + IndentPreviewLines(ctorText, indent);
+    }
+
+    private static ConstructorDeclarationSyntax? FindInsertedConstructor(
+        TypeDeclarationSyntax typeDeclaration,
+        ConstructorDeclarationSyntax template)
+    {
+        var templateParams = NormalizeParameterList(template.ParameterList);
+        ConstructorDeclarationSyntax? last = null;
+        foreach (var ctor in typeDeclaration.Members.OfType<ConstructorDeclarationSyntax>())
+        {
+            if (NormalizeParameterList(ctor.ParameterList) == templateParams)
+                last = ctor;
+        }
+
+        return last ?? typeDeclaration.Members.OfType<ConstructorDeclarationSyntax>().LastOrDefault();
+    }
+
+    private static string NormalizeParameterList(ParameterListSyntax list) =>
+        string.Join(",", list.Parameters.Select(p => p.Identifier.ValueText));
+
+    private static string GetMemberIndent(TypeDeclarationSyntax typeDeclaration)
+    {
+        foreach (var member in typeDeclaration.Members)
+        {
+            var text = member.GetLeadingTrivia().ToFullString()
+                .Replace("\r\n", "\n", StringComparison.Ordinal);
+            var newline = text.LastIndexOf('\n');
+            var suffix = newline >= 0 ? text[(newline + 1)..] : text;
+            if (suffix.Length > 0 && suffix.All(ch => ch is ' ' or '\t'))
+                return suffix;
+        }
+
+        return "    ";
+    }
+
+    private static string IndentPreviewLines(string text, string indent)
+    {
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var minIndent = int.MaxValue;
+        foreach (var line in lines)
+        {
+            var leading = LeadingWhitespaceLength(line);
+            if (leading == line.Length)
+                continue;
+
+            if (line[leading] == '#')
+                continue;
+
+            if (leading < minIndent)
+                minIndent = leading;
+        }
+
+        if (minIndent == int.MaxValue)
+            minIndent = 0;
+
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            var leading = LeadingWhitespaceLength(line);
+            if (leading == line.Length)
+            {
+                lines[i] = "";
+                continue;
+            }
+
+            var content = line[leading..];
+            if (content.StartsWith('#'))
+            {
+                lines[i] = content;
+                continue;
+            }
+
+            lines[i] = indent + line[minIndent..];
+        }
+
+        return string.Join("\n", lines);
+    }
+
+    private static int LeadingWhitespaceLength(string line)
+    {
+        var i = 0;
+        while (i < line.Length && line[i] is ' ' or '\t')
+            i++;
+        return i;
     }
 
     private static string FormatCallBaseArguments(CallBaseResolution callBase)

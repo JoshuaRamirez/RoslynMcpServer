@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Operations;
 using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
@@ -74,7 +75,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         if (!File.Exists(sourceFile))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
 
-        if (!IdentifierPattern.IsMatch(methodName))
+        if (!IdentifierPattern.IsMatch(SyntaxIdentifierValidation.NormalizeIdentifier(methodName)))
             throw new RefactoringException(ErrorCodes.InvalidSymbolName, $"'{methodName}' is not a valid method name.");
 
         if (@params.Line.HasValue && @params.Line < 1)
@@ -137,7 +138,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 $"No call sites found for method '{methodName}'.");
         }
 
-        await ValidateCallSitesAsync(methodSyntax, methodSymbol, callSites, cancellationToken);
+        await ValidateCallSitesAsync(methodSyntax, methodSymbol, callSites, semanticModel, cancellationToken);
 
         var removeMethod = @params.RemoveMethod && @params.CallSiteLocation == null;
         if (removeMethod && HasNonInvocationSelfReference(methodSyntax, methodSymbol, semanticModel, cancellationToken))
@@ -425,7 +426,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         if (callSites.Count == 0)
             return null;
 
-        await ValidateCallSitesAsync(currentMethod, methodSymbol, callSites, cancellationToken);
+        await ValidateCallSitesAsync(currentMethod, methodSymbol, callSites, semanticModel, cancellationToken);
 
         if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
             return null;
@@ -445,6 +446,14 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             cancellationToken);
     }
 
+    /// <summary>
+    /// Matches <paramref name="methodName"/> to a declaration identifier by
+    /// <c>ValueText</c> after <see cref="SyntaxIdentifierValidation.NormalizeIdentifier"/>,
+    /// so <c>methodName</c> "class" finds <c>void @class()</c> (#3603).
+    /// </summary>
+    private static bool MethodNameMatches(SyntaxToken identifier, string methodName) =>
+        identifier.ValueText == SyntaxIdentifierValidation.NormalizeIdentifier(methodName);
+
     internal static MethodDeclarationSyntax FindMethodDeclaration(SyntaxNode root, InlineMethodParams @params)
     {
         var methodName = @params.MethodName
@@ -452,7 +461,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         var methods = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (methods.Count == 0)
@@ -548,7 +557,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     {
         var methods = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (column.HasValue)
@@ -977,6 +986,21 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 var invocation = FindInvokedCall(node, location.Location.SourceSpan);
                 if (invocation == null)
                 {
+                    // nameof(Ping) as the nameof *operator* binds to the name,
+                    // not to a method-group use of this overload. Skip it when
+                    // another same-named member remains and is accessible at
+                    // this nameof site; otherwise still refuse so nameof does
+                    // not become CS0103 / CS0122. A user-defined nameof(...)
+                    // method is a real method-group argument and must not be
+                    // skipped. #3579
+                    var nameofModel = await document.GetSemanticModelAsync(cancellationToken)
+                        ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not get semantic model.");
+                    if (IsNameOfOperatorArgument(node, nameofModel, cancellationToken) &&
+                        HasRemainingSameNameMember(methodSymbol, nameofModel, node, cancellationToken))
+                    {
+                        continue;
+                    }
+
                     throw new RefactoringException(
                         ErrorCodes.InvalidSelection,
                         $"Method '{methodSymbol.Name}' is used as a method group or non-invocation reference and cannot be inlined.");
@@ -1032,13 +1056,139 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     }
 
 
-    private static bool IsMethodDeclarationIdentifierReference(
+    /// <summary>
+    /// True when <paramref name="node"/> sits in a <c>nameof(...)</c>
+    /// operator argument. Binds with the semantic model so a user-defined
+    /// <c>nameof</c> method is not treated as the operator.
+    /// </summary>
+    private static bool IsNameOfOperatorArgument(
         SyntaxNode node,
-        Location location,
-        string methodName)
+        SemanticModel model,
+        CancellationToken cancellationToken)
+    {
+        foreach (var invocation in node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>())
+        {
+            if (model.GetOperation(invocation, cancellationToken) is INameOfOperation)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="method"/>'s containing type still has another
+    /// member of the same name that is accessible at <paramref name="nameofSite"/>,
+    /// so a <c>nameof</c> of that name stays valid after this method is removed.
+    /// </summary>
+    private static bool HasRemainingSameNameMember(
+        IMethodSymbol method,
+        SemanticModel model,
+        SyntaxNode nameofSite,
+        CancellationToken cancellationToken)
+    {
+        var containingType = method.ContainingType;
+        if (containingType == null)
+            return false;
+
+        var within = GetNameOfContainingType(model, nameofSite, cancellationToken);
+        var throughType = GetNameOfThroughType(model, nameofSite, cancellationToken);
+
+        foreach (var member in containingType.GetMembers(method.Name))
+        {
+            if (SymbolEqualityComparer.Default.Equals(member, method))
+                continue;
+            if (member.OriginalDefinition is IMethodSymbol other &&
+                SymbolEqualityComparer.Default.Equals(other.OriginalDefinition, method.OriginalDefinition))
+            {
+                continue;
+            }
+
+            // throughType captures the protected-instance qualifier rule
+            // (CS1540): nameof(C.Ping) / nameof(b.Ping) inside Derived : C
+            // cannot see protected Ping() on C. Simple names and this.Ping
+            // pass throughType: null. #3579
+            if (within != null
+                ? model.Compilation.IsSymbolAccessibleWithin(member, within, throughType)
+                : model.IsAccessible(nameofSite.Span.Start, member))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The type that encloses the <c>nameof</c> site, used as the
+    /// <c>within</c> argument to <see cref="Compilation.IsSymbolAccessibleWithin(ISymbol, ISymbol, ITypeSymbol?)"/>.
+    /// </summary>
+    private static ISymbol? GetNameOfContainingType(
+        SemanticModel model,
+        SyntaxNode nameofSite,
+        CancellationToken cancellationToken)
+    {
+        for (var symbol = model.GetEnclosingSymbol(nameofSite.Span.Start, cancellationToken);
+             symbol != null;
+             symbol = symbol.ContainingSymbol)
+        {
+            if (symbol is INamedTypeSymbol type)
+                return type;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The receiver type of a qualified <c>nameof</c> argument, or
+    /// <see langword="null"/> for a simple name or <c>this.Ping</c> /
+    /// <c>base.Ping</c>.
+    /// </summary>
+    private static ITypeSymbol? GetNameOfThroughType(
+        SemanticModel model,
+        SyntaxNode nameofSite,
+        CancellationToken cancellationToken)
+    {
+        foreach (var invocation in nameofSite.AncestorsAndSelf().OfType<InvocationExpressionSyntax>())
+        {
+            if (model.GetOperation(invocation, cancellationToken) is not INameOfOperation)
+                continue;
+
+            if (invocation.ArgumentList.Arguments.Count != 1)
+                return null;
+
+            var argument = invocation.ArgumentList.Arguments[0].Expression;
+            if (argument is not MemberAccessExpressionSyntax memberAccess)
+                return null;
+
+            var receiver = memberAccess.Expression;
+            if (receiver is ThisExpressionSyntax or BaseExpressionSyntax)
+                return null;
+
+            var type = model.GetTypeInfo(receiver, cancellationToken).Type;
+            if (type != null)
+                return type;
+
+            return model.GetSymbolInfo(receiver, cancellationToken).Symbol switch
+            {
+                ITypeSymbol typeSymbol => typeSymbol,
+                ILocalSymbol local => local.Type,
+                IParameterSymbol parameter => parameter.Type,
+                IFieldSymbol field => field.Type,
+                IPropertySymbol property => property.Type,
+                _ => null
+            };
+        }
+
+        return null;
+    }
+
+    private static bool IsMethodDeclarationIdentifierReference(
+    SyntaxNode node,
+    Location location,
+    string methodName)
     {
         var methodDecl = node.AncestorsAndSelf().OfType<MethodDeclarationSyntax>().FirstOrDefault();
-        if (methodDecl == null || methodDecl.Identifier.Text != methodName)
+        if (methodDecl == null || !MethodNameMatches(methodDecl.Identifier, methodName))
             return false;
 
         return methodDecl.Identifier.Span.Contains(location.SourceSpan) ||
@@ -1102,9 +1252,10 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         MethodDeclarationSyntax methodSyntax,
         IMethodSymbol methodSymbol,
         IReadOnlyList<CallSite> callSites,
+        SemanticModel methodModel,
         CancellationToken cancellationToken)
     {
-        var usageCounts = CountParameterUsages(methodSyntax, methodSymbol);
+        var usageCounts = CountParameterUsages(methodSyntax, methodSymbol, methodModel, cancellationToken);
 
         foreach (var site in callSites)
         {
@@ -1147,7 +1298,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         SemanticModel model,
         IReadOnlyDictionary<string, int> usageCounts)
     {
-        var arguments = MapArguments(methodSyntax, methodSymbol, invocation);
+        var arguments = MapArguments(methodSyntax, methodSymbol, invocation, model, CancellationToken.None);
         foreach (var (parameterName, expression) in arguments)
         {
             usageCounts.TryGetValue(parameterName, out var uses);
@@ -1167,24 +1318,44 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     private static Dictionary<string, ExpressionSyntax> MapArguments(
         MethodDeclarationSyntax methodSyntax,
         IMethodSymbol methodSymbol,
-        InvocationExpressionSyntax invocation)
+        InvocationExpressionSyntax invocation,
+        SemanticModel model,
+        CancellationToken cancellationToken)
     {
         var map = new Dictionary<string, ExpressionSyntax>(StringComparer.Ordinal);
         var arguments = invocation.ArgumentList.Arguments;
+        var invocationOperation = GetInvocationOperation(invocation, model, cancellationToken);
+        // Prefer the constructed target (Count<T>(1, 2) => T[] is int[]) so
+        // expanded params arrays are emitted with a bound element type.
+        var constructedMethod = invocationOperation?.TargetMethod ?? methodSymbol;
 
-        for (var i = 0; i < methodSymbol.Parameters.Length; i++)
+        for (var i = 0; i < constructedMethod.Parameters.Length; i++)
         {
-            var parameter = methodSymbol.Parameters[i];
+            var parameter = constructedMethod.Parameters[i];
             ArgumentSyntax? argument = null;
 
             foreach (var candidate in arguments)
             {
                 if (candidate.NameColon != null &&
-                    candidate.NameColon.Name.Identifier.Text == parameter.Name)
+                    ParameterIdentifierMatches(candidate.NameColon.Name.Identifier, parameter.Name))
                 {
                     argument = candidate;
                     break;
                 }
+            }
+
+            if (parameter.IsParams && argument == null)
+            {
+                map[parameter.Name] = MapParamsArgument(
+                    methodSyntax,
+                    constructedMethod,
+                    parameter,
+                    invocation,
+                    arguments,
+                    i,
+                    invocationOperation,
+                    model);
+                continue;
             }
 
             if (argument == null && i < arguments.Count && arguments[i].NameColon == null)
@@ -1196,30 +1367,203 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 continue;
             }
 
-            var defaultSyntax = methodSyntax.ParameterList.Parameters
-                .FirstOrDefault(p => p.Identifier.Text == parameter.Name)?
+            var defaultSyntaxFallback = methodSyntax.ParameterList.Parameters
+                .FirstOrDefault(p => ParameterIdentifierMatches(p.Identifier, parameter.Name))?
                 .Default?.Value;
 
-            if (defaultSyntax != null)
-                map[parameter.Name] = defaultSyntax;
+            if (defaultSyntaxFallback != null)
+                map[parameter.Name] = defaultSyntaxFallback;
         }
 
         return map;
     }
 
+    /// <summary>
+    /// Maps a params parameter from the call site. Uses
+    /// <see cref="IArgumentOperation.ArgumentKind"/> so normal form
+    /// (<c>Explicit</c>: <c>Sum(null)</c>, <c>Sum([1, 2, 3])</c>, a
+    /// <c>string[]</c> passed to <c>params object[]</c>) is passed
+    /// through, and expanded form (<c>ParamArray</c>) is wrapped as
+    /// <c>new T[] { ... }</c>. Expanded non-array params collections
+    /// (<c>ParamCollection</c>) are refused. #3651
+    /// </summary>
+    private static ExpressionSyntax MapParamsArgument(
+        MethodDeclarationSyntax methodSyntax,
+        IMethodSymbol methodSymbol,
+        IParameterSymbol parameter,
+        InvocationExpressionSyntax invocation,
+        SeparatedSyntaxList<ArgumentSyntax> arguments,
+        int parameterIndex,
+        IInvocationOperation? invocationOperation,
+        SemanticModel model)
+    {
+        var rest = arguments
+            .Skip(parameterIndex)
+            .Where(candidate => candidate.NameColon == null)
+            .ToList();
+        var argumentOperation = FindArgumentOperation(invocationOperation, parameter);
+
+        if (argumentOperation == null)
+        {
+            throw new RefactoringException(
+                ErrorCodes.RoslynError,
+                $"Could not determine the params argument kind for '{parameter.Name}' at a call site of '{methodSymbol.Name}'.");
+        }
+
+        switch (argumentOperation.ArgumentKind)
+        {
+            case ArgumentKind.Explicit:
+                if (rest.Count == 1)
+                    return rest[0].Expression;
+                if (argumentOperation.Syntax is ArgumentSyntax explicitArgument)
+                    return explicitArgument.Expression;
+                if (argumentOperation.Syntax is ExpressionSyntax explicitExpression)
+                    return explicitExpression;
+                throw new RefactoringException(
+                    ErrorCodes.RoslynError,
+                    $"Could not read the explicit params argument for '{parameter.Name}' at a call site of '{methodSymbol.Name}'.");
+
+            case ArgumentKind.ParamArray:
+                return CreateParamsArrayExpression(methodSymbol, parameter, rest, invocation, model);
+
+            case ArgumentKind.DefaultValue:
+                var defaultSyntax = methodSyntax.ParameterList.Parameters
+                    .FirstOrDefault(p => ParameterIdentifierMatches(p.Identifier, parameter.Name))?
+                    .Default?.Value;
+                return defaultSyntax ?? CreateParamsArrayExpression(methodSymbol, parameter, [], invocation, model);
+
+            case ArgumentKind.ParamCollection:
+                throw CreateUnsupportedParamsCollectionException(methodSymbol, parameter);
+
+            default:
+                if (parameter.Type is not IArrayTypeSymbol)
+                    throw CreateUnsupportedParamsCollectionException(methodSymbol, parameter);
+
+                return CreateParamsArrayExpression(methodSymbol, parameter, rest, invocation, model);
+        }
+    }
+
+    private static IInvocationOperation? GetInvocationOperation(
+        InvocationExpressionSyntax invocation,
+        SemanticModel model,
+        CancellationToken cancellationToken)
+    {
+        var node = invocation;
+        // The rewriter may visit a rematched tree that is not the one
+        // this SemanticModel is bound to. Rematch by span before
+        // GetOperation, which requires a node from the model's tree.
+        if (invocation.SyntaxTree != model.SyntaxTree)
+        {
+            node = RematchInvocation(model.SyntaxTree.GetRoot(cancellationToken), invocation.Span);
+            if (node == null)
+                return null;
+        }
+
+        return model.GetOperation(node, cancellationToken) as IInvocationOperation;
+    }
+
+    private static IArgumentOperation? FindArgumentOperation(
+        IInvocationOperation? invocationOperation,
+        IParameterSymbol parameter)
+    {
+        if (invocationOperation == null)
+            return null;
+
+        foreach (var argument in invocationOperation.Arguments)
+        {
+            if (argument.Parameter is not { } candidate)
+                continue;
+
+            if (SymbolEqualityComparer.Default.Equals(candidate, parameter) ||
+                SymbolEqualityComparer.Default.Equals(candidate.OriginalDefinition, parameter.OriginalDefinition))
+            {
+                return argument;
+            }
+        }
+
+        return invocationOperation.Arguments.FirstOrDefault(
+            argument => argument.Parameter is { } candidate &&
+                        string.Equals(candidate.Name, parameter.Name, StringComparison.Ordinal));
+    }
+
+    private static ExpressionSyntax CreateParamsArrayExpression(
+        IMethodSymbol methodSymbol,
+        IParameterSymbol parameter,
+        IReadOnlyList<ArgumentSyntax> arguments,
+        InvocationExpressionSyntax invocation,
+        SemanticModel model)
+    {
+        if (parameter.Type is not IArrayTypeSymbol arrayType)
+            throw CreateUnsupportedParamsCollectionException(methodSymbol, parameter);
+
+        var typeText = ToMinimallyQualifiedTypeName(arrayType.ElementType, invocation, model);
+        var items = string.Join(", ", arguments.Select(argument => argument.Expression.ToFullString().Trim()));
+        var parsed = SyntaxFactory.ParseExpression($"new {typeText}[] {{ {items} }}");
+        return parsed.WithoutTrivia();
+    }
+
+    private static RefactoringException CreateUnsupportedParamsCollectionException(
+        IMethodSymbol methodSymbol,
+        IParameterSymbol parameter)
+    {
+        var typeText = parameter.Type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat);
+        return new RefactoringException(
+            ErrorCodes.InvalidSelection,
+            $"Cannot inline method '{methodSymbol.Name}': expanded params parameter '{parameter.Name}' has a non-array type '{typeText}' and cannot be inlined.");
+    }
+
+    private static string ToMinimallyQualifiedTypeName(
+        ITypeSymbol type,
+        InvocationExpressionSyntax invocation,
+        SemanticModel model)
+    {
+        if (invocation.SyntaxTree == model.SyntaxTree)
+            return type.ToMinimalDisplayString(model, invocation.SpanStart);
+
+        return type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat);
+    }
+
+
+    /// <summary>
+    /// True when a parameter identifier's <c>ValueText</c> matches
+    /// <paramref name="parameterName"/> (<see cref="ISymbol.Name"/>)
+    /// after <see cref="SyntaxIdentifierValidation.NormalizeIdentifier"/>.
+    /// <c>@int</c> has Text <c>@int</c> and ValueText <c>int</c>. #3619
+    /// </summary>
+    private static bool ParameterIdentifierMatches(SyntaxToken identifier, string parameterName) =>
+        SyntaxIdentifierValidation.NormalizeIdentifier(identifier.ValueText) == parameterName;
+
     private static Dictionary<string, int> CountParameterUsages(
         MethodDeclarationSyntax methodSyntax,
-        IMethodSymbol methodSymbol)
+        IMethodSymbol methodSymbol,
+        SemanticModel model,
+        CancellationToken cancellationToken)
     {
         var counts = methodSymbol.Parameters.ToDictionary(p => p.Name, _ => 0, StringComparer.Ordinal);
         SyntaxNode? body = methodSyntax.Body ?? (SyntaxNode?)methodSyntax.ExpressionBody;
         if (body == null)
             return counts;
 
+        // nameof(x) / nameof(s.Length) become a string literal, so those
+        // identifiers are not uses. Counting them would let a side-effecting
+        // argument such as Name(Get()) be dropped. #3629
         foreach (var identifier in body.DescendantNodes().OfType<IdentifierNameSyntax>())
         {
-            if (counts.ContainsKey(identifier.Identifier.Text))
-                counts[identifier.Identifier.Text]++;
+            if (IsNameOfOperatorArgument(identifier, model, cancellationToken))
+                continue;
+
+            // NameColon labels (Other(x: 1) / Other(x: x)) are argument
+            // names, not values, and ParameterSubstituter leaves them
+            // in place. Counting them as uses lets Use(Get()) drop Get()
+            // when the body is Other(x: 1), and refuses Other(x: x) at
+            // Use(Get()) with 3093 because the label and value look like
+            // two uses. #3650
+            if (identifier.Parent is NameColonSyntax)
+                continue;
+
+            var key = SyntaxIdentifierValidation.NormalizeIdentifier(identifier.Identifier.ValueText);
+            if (counts.ContainsKey(key))
+                counts[key]++;
         }
 
         return counts;
@@ -1233,6 +1577,8 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         bool removeMethod,
         CancellationToken cancellationToken)
     {
+        var methodModel = await declaringDocument.GetSemanticModelAsync(cancellationToken)
+            ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
         var solution = declaringDocument.Project.Solution;
 
         var declaringRoot = await declaringDocument.GetSyntaxRootAsync(cancellationToken)
@@ -1253,7 +1599,10 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
             var invocations = RematchInvocations(root, group.Select(s => s.Span));
-            var rewriter = new InlineCallSiteRewriter(invocations, methodSyntax, methodSymbol);
+            var siteModel = await document.GetSemanticModelAsync(cancellationToken)
+                ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+            var rewriter = new InlineCallSiteRewriter(
+                invocations, methodSyntax, methodSymbol, methodModel, siteModel, cancellationToken);
             var newRoot = rewriter.Visit(root)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Failed to rewrite call sites.");
 
@@ -1327,7 +1676,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         var sameName = root.DescendantNodes()
             .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == methodName)
+            .Where(m => MethodNameMatches(m.Identifier, methodName))
             .ToList();
 
         if (sameName.Count != 1)
@@ -1397,15 +1746,24 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
         private readonly HashSet<InvocationExpressionSyntax> _targets;
         private readonly MethodDeclarationSyntax _methodSyntax;
         private readonly IMethodSymbol _methodSymbol;
+        private readonly SemanticModel _methodModel;
+        private readonly SemanticModel _callSiteModel;
+        private readonly CancellationToken _cancellationToken;
 
         public InlineCallSiteRewriter(
             IReadOnlyList<InvocationExpressionSyntax> targets,
             MethodDeclarationSyntax methodSyntax,
-            IMethodSymbol methodSymbol)
+            IMethodSymbol methodSymbol,
+            SemanticModel methodModel,
+            SemanticModel callSiteModel,
+            CancellationToken cancellationToken)
         {
             _targets = new HashSet<InvocationExpressionSyntax>(targets);
             _methodSyntax = methodSyntax;
             _methodSymbol = methodSymbol;
+            _methodModel = methodModel;
+            _callSiteModel = callSiteModel;
+            _cancellationToken = cancellationToken;
         }
 
         public override SyntaxNode? VisitBlock(BlockSyntax node)
@@ -1481,7 +1839,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             InvocationExpressionSyntax invocation,
             ExpressionStatementSyntax originalStatement)
         {
-            var parameterMap = MapArguments(_methodSyntax, _methodSymbol, invocation);
+            var parameterMap = MapArguments(_methodSyntax, _methodSymbol, invocation, _callSiteModel, _cancellationToken);
             var statements = TransformToStatements(parameterMap);
 
             if (statements.Count == 0)
@@ -1510,7 +1868,7 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
 
         private ExpressionSyntax CreateInlinedExpression(InvocationExpressionSyntax invocation)
         {
-            var parameterMap = MapArguments(_methodSyntax, _methodSymbol, invocation);
+            var parameterMap = MapArguments(_methodSyntax, _methodSymbol, invocation, _callSiteModel, _cancellationToken);
             return TransformToExpression(parameterMap);
         }
 
@@ -1568,10 +1926,10 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 $"Cannot inline method '{_methodSymbol.Name}' as an expression; only a return-only or expression-bodied method is supported.");
         }
 
-        private static T Substitute<T>(T node, IReadOnlyDictionary<string, ExpressionSyntax> parameterMap)
+        private T Substitute<T>(T node, IReadOnlyDictionary<string, ExpressionSyntax> parameterMap)
             where T : SyntaxNode
         {
-            var rewriter = new ParameterSubstituter(parameterMap);
+            var rewriter = new ParameterSubstituter(parameterMap, _methodModel, _cancellationToken);
             return (T)rewriter.Visit(node)!;
         }
 
@@ -1603,15 +1961,56 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
     private sealed class ParameterSubstituter : CSharpSyntaxRewriter
     {
         private readonly IReadOnlyDictionary<string, ExpressionSyntax> _parameterMap;
+        private readonly SemanticModel _model;
+        private readonly CancellationToken _cancellationToken;
 
-        public ParameterSubstituter(IReadOnlyDictionary<string, ExpressionSyntax> parameterMap)
+        public ParameterSubstituter(
+            IReadOnlyDictionary<string, ExpressionSyntax> parameterMap,
+            SemanticModel model,
+            CancellationToken cancellationToken)
         {
             _parameterMap = parameterMap;
+            _model = model;
+            _cancellationToken = cancellationToken;
+        }
+
+        public override SyntaxNode? VisitInvocationExpression(InvocationExpressionSyntax node)
+        {
+            // nameof is a compile-time name, not a value. Substituting an
+            // argument would leave nameof(3), nameof("hi".Length), or
+            // nameof(3.ToString) (CS0182 / CS8082). Bind with INameOfOperation
+            // so a user-defined nameof method or @nameof(...) is still a
+            // call. #3629
+            if (_model.GetOperation(node, _cancellationToken) is INameOfOperation nameOf)
+            {
+                if (TryGetNameOfParameterLiteral(node, nameOf, out var literal))
+                    return literal.WithTriviaFrom(node);
+
+                // nameof(T) on a generic method type parameter would be
+                // CS0103 at the call site after the method is removed. #3649
+                if (TryGetNameOfMethodTypeParameterLiteral(nameOf, out var typeLiteral))
+                    return typeLiteral.WithTriviaFrom(node);
+
+                // nameof(Widget.x) still binds after inlining when x is
+                // also a parameter. Do not visit its identifiers: replacing
+                // the member name throws InvalidCastException. #3629
+                return node;
+            }
+
+            return base.VisitInvocationExpression(node);
         }
 
         public override SyntaxNode? VisitIdentifierName(IdentifierNameSyntax node)
         {
-            if (!_parameterMap.TryGetValue(node.Identifier.Text, out var replacement))
+            // NameColon labels (Other(x: x)) are argument names, not
+            // values. Substituting them produces an illegal name node
+            // and surfaces as 4003 RoslynError. #3650
+            if (node.Parent is NameColonSyntax)
+                return node;
+
+            if (!_parameterMap.TryGetValue(
+                    SyntaxIdentifierValidation.NormalizeIdentifier(node.Identifier.ValueText),
+                    out var replacement))
                 return base.VisitIdentifierName(node);
 
             var needsParens = node.Parent is BinaryExpressionSyntax or MemberAccessExpressionSyntax
@@ -1629,6 +2028,95 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             }
 
             return replacement.WithoutTrivia().WithTriviaFrom(node);
+        }
+
+        private bool TryGetNameOfMethodTypeParameterLiteral(
+            INameOfOperation nameOf,
+            out LiteralExpressionSyntax literal)
+        {
+            literal = null!;
+
+            // Walk the nameof argument's syntax rather than ITypeParameter*
+            // operations: a type-parameter name binds as ITypeParameterSymbol
+            // via GetSymbolInfo.
+            ITypeParameterSymbol? typeParameter = null;
+            if (nameOf.Argument.Syntax is { } argumentSyntax)
+            {
+                foreach (var node in argumentSyntax.DescendantNodesAndSelf())
+                {
+                    if (_model.GetSymbolInfo(node, _cancellationToken).Symbol is ITypeParameterSymbol symbol)
+                    {
+                        typeParameter = symbol;
+                        break;
+                    }
+                }
+            }
+
+            // Only method type parameters leave scope when the method is
+            // inlined. Class-level T stays valid at the call site.
+            if (typeParameter?.ContainingSymbol is not IMethodSymbol)
+                return false;
+
+            var name = nameOf.ConstantValue.HasValue
+                ? nameOf.ConstantValue.Value as string
+                : typeParameter.Name;
+            if (string.IsNullOrEmpty(name))
+                return false;
+
+            literal = SyntaxFactory.LiteralExpression(
+                SyntaxKind.StringLiteralExpression,
+                SyntaxFactory.Literal(name));
+            return true;
+        }
+
+        private bool TryGetNameOfParameterLiteral(
+            InvocationExpressionSyntax node,
+            INameOfOperation nameOf,
+            out LiteralExpressionSyntax literal)
+        {
+            literal = null!;
+            if (!NameOfArgumentReferencesParameter(nameOf))
+                return false;
+
+            var name = nameOf.ConstantValue.HasValue
+                ? nameOf.ConstantValue.Value as string
+                : GetNameOfFinalIdentifier(node);
+            if (string.IsNullOrEmpty(name))
+                return false;
+
+            literal = SyntaxFactory.LiteralExpression(
+                SyntaxKind.StringLiteralExpression,
+                SyntaxFactory.Literal(name));
+            return true;
+        }
+
+        private bool NameOfArgumentReferencesParameter(INameOfOperation nameOf)
+        {
+            foreach (var operation in nameOf.Argument.DescendantsAndSelf())
+            {
+                if (operation is IParameterReferenceOperation parameterRef &&
+                    _parameterMap.ContainsKey(
+                        SyntaxIdentifierValidation.NormalizeIdentifier(parameterRef.Parameter.Name)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string? GetNameOfFinalIdentifier(InvocationExpressionSyntax node)
+        {
+            if (node.ArgumentList.Arguments.Count != 1)
+                return null;
+
+            return node.ArgumentList.Arguments[0].Expression switch
+            {
+                IdentifierNameSyntax name =>
+                    SyntaxIdentifierValidation.NormalizeIdentifier(name.Identifier.ValueText),
+                MemberAccessExpressionSyntax member => member.Name.Identifier.ValueText,
+                _ => null
+            };
         }
     }
 }

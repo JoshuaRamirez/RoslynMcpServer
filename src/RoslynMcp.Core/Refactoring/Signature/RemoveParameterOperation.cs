@@ -19,7 +19,8 @@ namespace RoslynMcp.Core.Refactoring.Signature;
 /// and interface implementations.
 /// Optional <c>allFiles</c> walks every C# document (or the optional single
 /// <c>sourceFile</c>) and removes the named parameter from every eligible method,
-/// skipping ineligible methods rather than throwing.
+/// ordinary constructor, and local function (not primary constructors),
+/// skipping ineligible hosts rather than throwing.
 /// </summary>
 public sealed class RemoveParameterOperation : RefactoringOperationBase<RemoveParameterParams>
 {
@@ -101,7 +102,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
         var methodDecl = FindParameterHostDeclaration(root, methodName, @params.Line, @params.Column);
-        var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken) as IMethodSymbol
+        var methodSymbol = GetDeclaredParameterHostSymbol(semanticModel, methodDecl, cancellationToken)
             ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve method symbol.");
 
         var targetParameterList = GetRewrittenParameterList(methodDecl);
@@ -220,7 +221,8 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
     /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
     /// document filter as <c>AddParameterOperation.ExecuteAllFilesAsync</c>)
     /// and removes <paramref name="params"/>.ParameterName from every eligible
-    /// <see cref="MethodDeclarationSyntax"/>. Optional <c>sourceFile</c> limits
+    /// method, ordinary constructor, and local function (not primary constructors).
+    /// Optional <c>sourceFile</c> limits
     /// via <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Linked multi-project views of
     /// the same path are skipped rather than coalescing (same contract as
     /// <c>SafeDeleteOperation.ExecuteAllFilesAsync</c> / add_parameter allFiles);
@@ -287,7 +289,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                         break;
 
                     Solution? updated = null;
-                    foreach (var methodDecl in FindMethodHelpers.CollectMethods(root))
+                    foreach (var host in CollectAllFilesParameterHosts(root))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
 
@@ -296,7 +298,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                             updated = await TryRemoveOneAsync(
                                 currentDocument,
                                 semanticModel,
-                                methodDecl,
+                                host,
                                 @params,
                                 linkedPathCounts,
                                 cancellationToken);
@@ -428,22 +430,69 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
     internal static bool WouldCollideWithSibling(IMethodSymbol method, int removeIndex) =>
         SiblingOverloadCollisionHelpers.WouldCollideWithSiblingAfterRemove(method, removeIndex);
 
+    /// <summary>
+    /// Methods, ordinary constructors, and local functions in
+    /// deterministic <c>SpanStart</c> then <c>Span.Length</c> order.
+    /// Primary constructors are not included; those are #3607 / a
+    /// follow-up to this allFiles walk (#3608).
+    /// </summary>
+    internal static IReadOnlyList<SyntaxNode> CollectAllFilesParameterHosts(SyntaxNode root) =>
+        root.DescendantNodes()
+            .Where(node => node is MethodDeclarationSyntax
+                or ConstructorDeclarationSyntax
+                or LocalFunctionStatementSyntax)
+            .OrderBy(node => node.SpanStart)
+            .ThenBy(node => node.Span.Length)
+            .ToList();
+
+    /// <summary>
+    /// allFiles eligibility for a method, constructor, or local function.
+    /// Methods keep the shared <see cref="AllFilesMethodEligibilityHelpers"/>
+    /// gates. Constructors and local functions use the symbol-level
+    /// subset (partial / extern / override / interface). #3608
+    /// </summary>
+    internal static bool IsEligibleAllFilesHost(IMethodSymbol method, SyntaxNode host)
+    {
+        if (host is MethodDeclarationSyntax methodDecl)
+            return AllFilesMethodEligibilityHelpers.IsEligibleForAllFiles(method, methodDecl);
+
+        if (host is not (ConstructorDeclarationSyntax or LocalFunctionStatementSyntax))
+            return false;
+
+        if (method.IsExtern || method.IsOverride)
+            return false;
+
+        if (method.PartialDefinitionPart != null || method.PartialImplementationPart != null)
+            return false;
+
+        if (method.ContainingType?.TypeKind == TypeKind.Interface)
+            return false;
+
+        if (!method.ExplicitInterfaceImplementations.IsDefaultOrEmpty &&
+            method.ExplicitInterfaceImplementations.Length > 0)
+        {
+            return false;
+        }
+
+        return !AllFilesMethodEligibilityHelpers.ImplementsAnyInterfaceMember(method);
+    }
+
     private async Task<Solution?> TryRemoveOneAsync(
         Document document,
         SemanticModel semanticModel,
-        MethodDeclarationSyntax methodDecl,
+        SyntaxNode host,
         RemoveParameterParams @params,
         IReadOnlyDictionary<string, int> linkedPathCounts,
         CancellationToken cancellationToken)
     {
-        var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken);
+        var methodSymbol = semanticModel.GetDeclaredSymbol(host, cancellationToken) as IMethodSymbol;
         if (methodSymbol == null)
             return null;
 
         if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
             return null;
 
-        if (!AllFilesMethodEligibilityHelpers.IsEligibleForAllFiles(methodSymbol, methodDecl))
+        if (!IsEligibleAllFilesHost(methodSymbol, host))
             return null;
 
         var normalizedName = SyntaxIdentifierValidation.NormalizeIdentifier(@params.ParameterName);
@@ -453,8 +502,11 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
         var removeIndex = parameter.Ordinal;
 
-        if (ParameterListContainsPreprocessorDirectives(methodDecl.ParameterList))
+        if (GetRewrittenParameterList(host) is not ParameterListSyntax parameterList ||
+            ParameterListContainsPreprocessorDirectives(parameterList))
+        {
             return null;
+        }
 
         if (WouldCollideWithSibling(methodSymbol, removeIndex))
             return null;
@@ -641,6 +693,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
     {
         BaseMethodDeclarationSyntax method => method.ParameterList,
         LocalFunctionStatementSyntax local => local.ParameterList,
+        TypeDeclarationSyntax { ParameterList: { } list } => list,
         _ => null
     };
 
@@ -649,6 +702,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         InvocationExpressionSyntax invocation => invocation.ArgumentList,
         BaseObjectCreationExpressionSyntax creation => creation.ArgumentList,
         ConstructorInitializerSyntax initializer => initializer.ArgumentList,
+        PrimaryConstructorBaseTypeSyntax primaryBase => primaryBase.ArgumentList,
         _ => null
     };
 
@@ -665,8 +719,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         int? line,
         int? column)
     {
+        var requested = SyntaxIdentifierValidation.NormalizeIdentifier(methodName);
         var hosts = root.DescendantNodes()
-            .Where(n => ParameterHostName(n) == methodName)
+            .Where(n => ParameterHostName(n) == requested)
             .ToList();
 
         if (hosts.Count == 0)
@@ -730,13 +785,19 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
     }
 
     internal static bool IsParameterHostDeclaration(SyntaxNode node) =>
-        node is MethodDeclarationSyntax or ConstructorDeclarationSyntax or LocalFunctionStatementSyntax;
+        node is MethodDeclarationSyntax or ConstructorDeclarationSyntax or LocalFunctionStatementSyntax
+            or TypeDeclarationSyntax { ParameterList: not null };
 
+    /// <summary>
+    /// Logical host name (<c>Identifier.ValueText</c>) so methodName
+    /// "class" matches <c>void @class()</c> (#3605).
+    /// </summary>
     private static string? ParameterHostName(SyntaxNode node) => node switch
     {
-        MethodDeclarationSyntax method => method.Identifier.Text,
-        ConstructorDeclarationSyntax constructor => constructor.Identifier.Text,
-        LocalFunctionStatementSyntax local => local.Identifier.Text,
+        MethodDeclarationSyntax method => method.Identifier.ValueText,
+        ConstructorDeclarationSyntax constructor => constructor.Identifier.ValueText,
+        LocalFunctionStatementSyntax local => local.Identifier.ValueText,
+        TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier.ValueText,
         _ => null
     };
 
@@ -745,6 +806,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         MethodDeclarationSyntax method => method.Identifier,
         ConstructorDeclarationSyntax constructor => constructor.Identifier,
         LocalFunctionStatementSyntax local => local.Identifier,
+        TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier,
         _ => default
     };
 
@@ -765,6 +827,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             MethodDeclarationSyntax method => method.Identifier.Span.IntersectsWith(referenceSpan),
             ConstructorDeclarationSyntax constructor => constructor.Identifier.Span.IntersectsWith(referenceSpan),
             LocalFunctionStatementSyntax local => local.Identifier.Span.IntersectsWith(referenceSpan),
+            TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier.Span.IntersectsWith(referenceSpan),
             _ => false
         });
 
@@ -773,8 +836,76 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         MethodDeclarationSyntax method => (SyntaxNode?)method.Body ?? method.ExpressionBody,
         ConstructorDeclarationSyntax constructor => (SyntaxNode?)constructor.Body ?? constructor.ExpressionBody,
         LocalFunctionStatementSyntax local => (SyntaxNode?)local.Body ?? local.ExpressionBody,
+        // Primary-constructor captures live in the type body, not a ctor block (#3607).
+        TypeDeclarationSyntax { ParameterList: not null } type => type,
         _ => null
     };
+
+    private static bool IsPrimaryConstructor(IMethodSymbol method) =>
+        method.MethodKind == MethodKind.Constructor &&
+        method.DeclaringSyntaxReferences.Any(reference =>
+            reference.GetSyntax() is TypeDeclarationSyntax { ParameterList: not null });
+
+    /// <summary>
+    /// Syntax references to search for primary-constructor captures.
+    /// All partial type parts are included; DeclaringSyntaxReferences on
+    /// the constructor is only the part with the <c>ParameterList</c> (#3607).
+    /// </summary>
+    private static IEnumerable<SyntaxReference> GetBodyUsageSyntaxReferences(IMethodSymbol method)
+    {
+        if (IsPrimaryConstructor(method) && method.ContainingType != null)
+            return method.ContainingType.DeclaringSyntaxReferences;
+
+        return method.DeclaringSyntaxReferences;
+    }
+
+    private static SyntaxNode? GetBodyUsageRoot(IMethodSymbol method, SyntaxNode syntax)
+    {
+        if (IsPrimaryConstructor(method) && syntax is TypeDeclarationSyntax type)
+            return type;
+
+        if (!IsParameterHostDeclaration(syntax))
+            return null;
+
+        return GetBody(syntax);
+    }
+
+    /// <summary>
+    /// The method, constructor, local function, or primary constructor
+    /// declared by <paramref name="host"/>. A primary constructor is the
+    /// <see cref="IMethodSymbol"/> that contains the type's
+    /// <c>ParameterList</c> parameters (#3607).
+    /// </summary>
+    internal static IMethodSymbol? GetDeclaredParameterHostSymbol(
+        SemanticModel semanticModel,
+        SyntaxNode host,
+        CancellationToken cancellationToken)
+    {
+        if (host is TypeDeclarationSyntax { ParameterList: { } parameterList } type)
+        {
+            foreach (var parameter in parameterList.Parameters)
+            {
+                if (semanticModel.GetDeclaredSymbol(parameter, cancellationToken) is IParameterSymbol
+                    {
+                        ContainingSymbol: IMethodSymbol method
+                    })
+                {
+                    return method;
+                }
+            }
+
+            if (semanticModel.GetDeclaredSymbol(type, cancellationToken) is INamedTypeSymbol named)
+            {
+                return named.InstanceConstructors.FirstOrDefault(constructor =>
+                    constructor.DeclaringSyntaxReferences.Any(reference =>
+                        reference.GetSyntax() is TypeDeclarationSyntax));
+            }
+
+            return null;
+        }
+
+        return semanticModel.GetDeclaredSymbol(host, cancellationToken) as IMethodSymbol;
+    }
 
     internal static IParameterSymbol FindParameter(IMethodSymbol method, string name)
     {
@@ -894,6 +1025,16 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                         continue;
                     }
 
+                    var primaryBase = node.AncestorsAndSelf().OfType<PrimaryConstructorBaseTypeSyntax>().FirstOrDefault();
+                    if (primaryBase?.ArgumentList != null)
+                    {
+                        if (!seen.Add((document.Id, primaryBase.Span)))
+                            continue;
+
+                        callSites.Add(new CallSite(document, primaryBase.Span, IsReducedExtension: false));
+                        continue;
+                    }
+
                     if (SignatureReferenceHelpers.IsNameOfArgument(node))
                         continue;
 
@@ -922,12 +1063,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 continue;
 
             var parameter = method.Parameters[parameterIndex];
-            foreach (var syntaxRef in method.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in GetBodyUsageSyntaxReferences(method))
             {
                 var syntax = await syntaxRef.GetSyntaxAsync(cancellationToken);
-                if (!IsParameterHostDeclaration(syntax))
-                    continue;
-
                 var document = solution.GetDocument(syntaxRef.SyntaxTree);
                 if (document == null)
                     continue;
@@ -936,12 +1074,26 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 if (model == null)
                     continue;
 
-                var body = GetBody(syntax);
-                if (body == null)
+                var searchRoots = new List<SyntaxNode>();
+                var body = GetBodyUsageRoot(method, syntax);
+                if (body != null)
+                    searchRoots.Add(body);
+                // A constructor parameter used only in : base(...) / : this(...)
+                // is still a use. GetBody searches only the body. #3652
+                if (syntax is ConstructorDeclarationSyntax { Initializer: { } initializer })
+                    searchRoots.Add(initializer);
+                if (searchRoots.Count == 0)
                     continue;
 
-                foreach (var identifier in body.DescendantNodes().OfType<IdentifierNameSyntax>())
+                foreach (var identifier in searchRoots
+                    .SelectMany(root => root.DescendantNodes().OfType<IdentifierNameSyntax>()))
                 {
+                    // NameColon labels in new C(unused: 2) / : this(unused: 0)
+                    // bind to the parameter but are call-site argument names,
+                    // not captures (#3607).
+                    if (identifier.Parent is NameColonSyntax)
+                        continue;
+
                     var symbol = model.GetSymbolInfo(identifier, cancellationToken).Symbol;
                     if (!SymbolEqualityComparer.Default.Equals(symbol, parameter))
                         continue;
@@ -1015,6 +1167,10 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 .OfType<ConstructorInitializerSyntax>()
                 .Where(c => invocationSpans.Contains(c.Span))
                 .ToList();
+            var primaryBaseTypes = root.DescendantNodes()
+                .OfType<PrimaryConstructorBaseTypeSyntax>()
+                .Where(c => invocationSpans.Contains(c.Span))
+                .ToList();
             var identifiers = root.DescendantNodes()
                 .OfType<IdentifierNameSyntax>()
                 .Where(i => usageSpans.Contains(i.Span))
@@ -1025,6 +1181,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 invocations,
                 creations,
                 initializers,
+                primaryBaseTypes,
                 identifiers,
                 identifierTypes,
                 reducedSpans,
@@ -1400,6 +1557,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         private readonly HashSet<InvocationExpressionSyntax> _invocations;
         private readonly HashSet<BaseObjectCreationExpressionSyntax> _creations;
         private readonly HashSet<ConstructorInitializerSyntax> _initializers;
+        private readonly HashSet<PrimaryConstructorBaseTypeSyntax> _primaryBaseTypes;
         private readonly HashSet<IdentifierNameSyntax> _identifiers;
         private readonly Dictionary<TextSpan, string> _identifierTypes;
         private readonly HashSet<TextSpan> _reducedSpans;
@@ -1412,6 +1570,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             IReadOnlyList<InvocationExpressionSyntax> invocations,
             IReadOnlyList<BaseObjectCreationExpressionSyntax> creations,
             IReadOnlyList<ConstructorInitializerSyntax> initializers,
+            IReadOnlyList<PrimaryConstructorBaseTypeSyntax> primaryBaseTypes,
             IReadOnlyList<IdentifierNameSyntax> identifiers,
             Dictionary<TextSpan, string> identifierTypes,
             HashSet<TextSpan> reducedSpans,
@@ -1423,12 +1582,35 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             _invocations = new HashSet<InvocationExpressionSyntax>(invocations);
             _creations = new HashSet<BaseObjectCreationExpressionSyntax>(creations);
             _initializers = new HashSet<ConstructorInitializerSyntax>(initializers);
+            _primaryBaseTypes = new HashSet<PrimaryConstructorBaseTypeSyntax>(primaryBaseTypes);
             _identifiers = new HashSet<IdentifierNameSyntax>(identifiers);
             _identifierTypes = identifierTypes;
             _reducedSpans = reducedSpans;
             _removeIndex = removeIndex;
             _originalParams = originalParams;
             _namesAtIndex = namesAtIndex;
+        }
+
+        public override SyntaxNode? VisitClassDeclaration(ClassDeclarationSyntax node) =>
+            RewriteTypeParameterList(node, (ClassDeclarationSyntax)base.VisitClassDeclaration(node)!);
+
+        public override SyntaxNode? VisitStructDeclaration(StructDeclarationSyntax node) =>
+            RewriteTypeParameterList(node, (StructDeclarationSyntax)base.VisitStructDeclaration(node)!);
+
+        public override SyntaxNode? VisitRecordDeclaration(RecordDeclarationSyntax node) =>
+            RewriteTypeParameterList(node, (RecordDeclarationSyntax)base.VisitRecordDeclaration(node)!);
+
+        private T RewriteTypeParameterList<T>(T original, T visited)
+            where T : TypeDeclarationSyntax
+        {
+            if (visited.ParameterList == null)
+                return visited;
+
+            return RewriteParameterList(
+                original,
+                visited,
+                visited.ParameterList,
+                list => (T)visited.WithParameterList(list));
         }
 
         public override SyntaxNode? VisitMethodDeclaration(MethodDeclarationSyntax node)
@@ -1475,6 +1657,19 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         {
             var visited = (ConstructorInitializerSyntax)base.VisitConstructorInitializer(node)!;
             if (!_initializers.Contains(node) && !_initializers.Any(i => i.Span == node.Span))
+                return visited;
+
+            if (visited.ArgumentList == null)
+                return visited;
+
+            return visited.WithArgumentList(
+                RemoveArgument(visited.ArgumentList, _removeIndex, _originalParams, _namesAtIndex));
+        }
+
+        public override SyntaxNode? VisitPrimaryConstructorBaseType(PrimaryConstructorBaseTypeSyntax node)
+        {
+            var visited = (PrimaryConstructorBaseTypeSyntax)base.VisitPrimaryConstructorBaseType(node)!;
+            if (!_primaryBaseTypes.Contains(node) && !_primaryBaseTypes.Any(b => b.Span == node.Span))
                 return visited;
 
             if (visited.ArgumentList == null)

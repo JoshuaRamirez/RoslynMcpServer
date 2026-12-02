@@ -186,12 +186,15 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                 $"Type '{@params.TypeName}' already has base class '{typeSymbol.BaseType.Name}'.");
         }
 
-        // Check if base class name already exists
-        var existingType = await TypeResolver.FindTypeByNameAsync(
-            $"{typeSymbol.ContainingNamespace}.{@params.BaseClassName!}",
-            cancellationToken);
-
-        if (existingType != null)
+        // Check if a type with the same metadata name and arity already
+        // exists in this project (and its references). Non-generic BoxBase
+        // and BoxBase<T> can coexist (they are distinct metadata names).
+        if (await TypeExistsInSolutionAsync(
+                document.Project.Solution,
+                document.Project,
+                typeSymbol,
+                @params.BaseClassName!,
+                cancellationToken))
         {
             throw new RefactoringException(
                 ErrorCodes.NameCollision,
@@ -212,14 +215,16 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
         var baseClass = GenerateBaseClass(
             @params.BaseClassName!,
             membersToExtract,
-            @params.MakeAbstract);
+            @params.MakeAbstract,
+            typeSymbol);
 
         // Get namespace
-        var namespaceName = typeSymbol.ContainingNamespace?.ToDisplayString();
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
 
         // Explicit targetFile always wins. separateFile=true with no targetFile
-        // writes {BaseClassName}.cs next to the source.
-        var targetFile = ResolveTargetFile(@params);
+        // writes {BaseClassName}.cs (or {BaseClassName}`N.cs for generic
+        // sources) next to the source.
+        var targetFile = ResolveTargetFile(@params, typeSymbol);
         var isNewFile = targetFile != @params.SourceFile!;
 
         if (isNewFile && typeSymbol.ContainingType != null)
@@ -248,7 +253,9 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                 baseClass,
                 namespaceName,
                 targetFile,
-                updatedProjectText != null ? projectPath : null);
+                updatedProjectText != null ? projectPath : null,
+                CreateBaseClassImplementationName(@params.BaseClassName!, typeSymbol),
+                typeSymbol);
         }
 
         // Fresh instance per execution. A static annotation is shared
@@ -320,23 +327,11 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                 ErrorCodes.TypeNotFound,
                 $"Class '{@params.TypeName}' not found in file.");
 
-        // Add base class to type
-        var baseType = SyntaxFactory.SimpleBaseType(SyntaxFactory.ParseTypeName(@params.BaseClassName!));
-
-        ClassDeclarationSyntax newTypeDecl;
-        if (updatedTypeDecl.BaseList == null)
-        {
-            newTypeDecl = updatedTypeDecl.WithBaseList(
-                SyntaxFactory.BaseList(SyntaxFactory.SingletonSeparatedList<BaseTypeSyntax>(baseType)));
-        }
-        else
-        {
-            // Insert base class before interfaces
-            var newBaseList = SyntaxFactory.BaseList(
-                SyntaxFactory.SeparatedList(
-                    new[] { baseType }.Concat(updatedTypeDecl.BaseList.Types)));
-            newTypeDecl = updatedTypeDecl.WithBaseList(newBaseList);
-        }
+        // Add base class to type (insert first, with space before `where`).
+        var newTypeDecl = TypeBaseListHelpers.WithAddedBaseType(
+            updatedTypeDecl,
+            CreateBaseClassImplementationName(@params.BaseClassName!, typeSymbol),
+            insertFirst: true);
 
         // Remove extracted members from derived class. Multi-variable
         // event fields drop only the selected declarators. Indexers
@@ -401,13 +396,14 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
     /// helpers as <c>ExtractInterfaceOperation.ExecuteAllFilesAsync</c> /
     /// <c>ExtractConstantOperation.ExecuteAllFilesAsync</c>) and extracts a
     /// <c>{TypeName}Base</c> base class for every eligible non-static class
-    /// with extractable members into a sibling <c>{TypeName}Base.cs</c>.
+    /// with extractable members into a sibling <c>{TypeName}Base.cs</c>
+    /// (or <c>{TypeName}Base`N.cs</c> for generic sources).
     /// Optional <c>sourceFile</c> limits via <see cref="DocumentSourceFileFilter"/>.
     /// Linked documents that share a physical path are rewritten once and
     /// sibling text is coalesced via
     /// <see cref="AllFilesDocumentHelpers.CoalesceLinkedDocumentTextAsync"/>.
     /// Static types, unsupported kinds, types with no extractable members,
-    /// types that already have a non-Object base, generics, nested types,
+    /// types that already have a non-Object base, nested types,
     /// name collisions, occupied sibling destinations, uneditable /
     /// source-generated docs, and otherwise ineligible targets are skipped
     /// rather than failing the walk. Deterministic <c>SpanStart</c> order
@@ -475,11 +471,11 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                         continue;
 
                     var typeSymbol = semanticModel.GetDeclaredSymbol(typeDeclaration, cancellationToken) as INamedTypeSymbol;
-                    // Skip static, generic ({Name}Base would omit type params), and nested
-                    // types (separate-file extract unsupported).
+                    // Skip static and nested types (separate-file extract unsupported).
+                    // Generic types are included now that GenerateBaseClass copies
+                    // type parameters and constraints (#1396).
                     if (typeSymbol == null ||
                         typeSymbol.IsStatic ||
-                        typeSymbol.IsGenericType ||
                         typeSymbol.ContainingType != null)
                     {
                         continue;
@@ -548,7 +544,7 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                     string targetFile;
                     try
                     {
-                        targetFile = ResolveTargetFile(siteParams);
+                        targetFile = ResolveTargetFile(siteParams, typeSymbol);
                         ThrowIfSiblingTargetExists(siteParams, targetFile);
                     }
                     catch (RefactoringException)
@@ -757,15 +753,39 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
     }
 
     /// <summary>
-    /// Namespace-qualified metadata name for a derived base class
+    /// The source type's namespace, or <see langword="null"/> when it is
+    /// the global namespace. <c>ToDisplayString()</c> on the global
+    /// namespace is <c>"&lt;global namespace&gt;"</c>, which is not a
+    /// legal namespace identifier (CS1001). #1394
+    /// </summary>
+    internal static string? GetContainingNamespaceName(INamedTypeSymbol typeSymbol)
+    {
+        if (typeSymbol.ContainingNamespace is null
+            || typeSymbol.ContainingNamespace.IsGlobalNamespace)
+        {
+            return null;
+        }
+
+        return typeSymbol.ContainingNamespace.ToDisplayString();
+    }
+
+    /// <summary>
+    /// CLR metadata name for a derived base class, including arity
+    /// (<c>BoxBase</c> or <c>BoxBase`1</c>).
+    /// </summary>
+    internal static string BuildBaseClassMetadataName(string baseClassName, int arity) =>
+        arity <= 0 ? baseClassName : baseClassName + "`" + arity;
+
+    /// <summary>
+    /// Namespace-qualified metadata name for a derived base class, including
+    /// arity so <c>Ns.BoxBase</c> and <c>Ns.BoxBase`1</c> are distinct
     /// (<c>Ns.TypeBase</c> / <c>TypeBase</c> in the global namespace).
     /// </summary>
     internal static string BuildBaseClassKey(INamedTypeSymbol typeSymbol, string baseClassName)
     {
-        if (typeSymbol.ContainingNamespace == null || typeSymbol.ContainingNamespace.IsGlobalNamespace)
-            return baseClassName;
-
-        return typeSymbol.ContainingNamespace.ToDisplayString() + "." + baseClassName;
+        var metadataName = BuildBaseClassMetadataName(baseClassName, typeSymbol.Arity);
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
+        return namespaceName is null ? metadataName : namespaceName + "." + metadataName;
     }
 
     /// <summary>
@@ -865,9 +885,10 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
         var baseClass = GenerateBaseClass(
             @params.BaseClassName!,
             membersToExtract,
-            @params.MakeAbstract);
+            @params.MakeAbstract,
+            typeSymbol);
 
-        var namespaceName = typeSymbol.ContainingNamespace?.ToDisplayString();
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
 
         var targetTypeAnnotation = new SyntaxAnnotation("extract-base-class-target-type");
         var previousTree = root.SyntaxTree;
@@ -918,21 +939,10 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                 ErrorCodes.TypeNotFound,
                 $"Class '{@params.TypeName}' not found in file.");
 
-        var baseType = SyntaxFactory.SimpleBaseType(SyntaxFactory.ParseTypeName(@params.BaseClassName!));
-
-        ClassDeclarationSyntax newTypeDecl;
-        if (updatedTypeDecl.BaseList == null)
-        {
-            newTypeDecl = updatedTypeDecl.WithBaseList(
-                SyntaxFactory.BaseList(SyntaxFactory.SingletonSeparatedList<BaseTypeSyntax>(baseType)));
-        }
-        else
-        {
-            var newBaseList = SyntaxFactory.BaseList(
-                SyntaxFactory.SeparatedList(
-                    new[] { baseType }.Concat(updatedTypeDecl.BaseList.Types)));
-            newTypeDecl = updatedTypeDecl.WithBaseList(newBaseList);
-        }
+        var newTypeDecl = TypeBaseListHelpers.WithAddedBaseType(
+            updatedTypeDecl,
+            CreateBaseClassImplementationName(@params.BaseClassName!, typeSymbol),
+            insertFirst: true);
 
         var removalNames = memberNames.ToHashSet();
         foreach (var extracted in membersToExtract)
@@ -1381,7 +1391,8 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
     private static ClassDeclarationSyntax GenerateBaseClass(
         string className,
         List<MemberDeclarationSyntax> members,
-        bool makeAbstract)
+        bool makeAbstract,
+        INamedTypeSymbol sourceType)
     {
         var modifiers = new List<SyntaxToken> { SyntaxFactory.Token(SyntaxKind.PublicKeyword) };
         if (makeAbstract)
@@ -1410,10 +1421,94 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
             }
         }
 
-        return SyntaxFactory.ClassDeclaration(className)
+        var declaration = SyntaxFactory.ClassDeclaration(className)
             .WithModifiers(SyntaxFactory.TokenList(modifiers))
-            .WithMembers(SyntaxFactory.List(adjustedMembers))
-            .NormalizeWhitespace();
+            .WithMembers(SyntaxFactory.List(adjustedMembers));
+
+        return WithSourceTypeParameters(declaration, sourceType).NormalizeWhitespace();
+    }
+
+    /// <summary>
+    /// Base-list name for an extracted base class, including type
+    /// arguments when <paramref name="sourceType"/> is generic
+    /// (<c>BoxBase&lt;T&gt;</c>, #1396).
+    /// </summary>
+    internal static string CreateBaseClassImplementationName(
+        string baseClassName,
+        INamedTypeSymbol sourceType)
+    {
+        if (sourceType.TypeParameters.Length == 0)
+            return baseClassName;
+
+        var arguments = string.Join(
+            ", ",
+            sourceType.TypeParameters.Select(typeParameter =>
+                SyntaxGenerationHelper.EscapedIdentifierText(typeParameter.Name)));
+        return $"{baseClassName}<{arguments}>";
+    }
+
+    internal static string FormatTypeNameForPreview(string typeName, INamedTypeSymbol sourceType)
+    {
+        if (sourceType.TypeParameters.Length == 0)
+            return typeName;
+
+        var arguments = string.Join(
+            ", ",
+            sourceType.TypeParameters.Select(typeParameter =>
+                SyntaxGenerationHelper.EscapedIdentifierText(typeParameter.Name)));
+        return $"{typeName}<{arguments}>";
+    }
+
+    /// <summary>
+    /// Copies the source type's type parameters and constraints onto the
+    /// generated base class so members that refer to those parameters stay
+    /// bound (#1396). Constraints are taken from any partial part that
+    /// declares them, not only the selected declaration.
+    /// </summary>
+    private static ClassDeclarationSyntax WithSourceTypeParameters(
+        ClassDeclarationSyntax declaration,
+        INamedTypeSymbol sourceType)
+    {
+        if (sourceType.TypeParameters.Length == 0)
+            return declaration;
+
+        TypeDeclarationSyntax? syntaxWithParameters = null;
+        TypeDeclarationSyntax? syntaxWithConstraints = null;
+        foreach (var syntaxRef in sourceType.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax() is not TypeDeclarationSyntax typeSyntax
+                || typeSyntax.TypeParameterList is not { Parameters.Count: > 0 })
+            {
+                continue;
+            }
+
+            syntaxWithParameters ??= typeSyntax;
+            if (typeSyntax.ConstraintClauses.Count > 0)
+            {
+                syntaxWithConstraints = typeSyntax;
+                break;
+            }
+        }
+
+        var typeParameterList = syntaxWithParameters?.TypeParameterList
+            ?? SyntaxFactory.TypeParameterList(
+                SyntaxFactory.SeparatedList(
+                    sourceType.TypeParameters.Select(tp =>
+                        SyntaxFactory.TypeParameter(SyntaxGenerationHelper.EscapedIdentifier(tp.Name)))));
+        var constraints = syntaxWithConstraints?.ConstraintClauses
+            ?? syntaxWithParameters?.ConstraintClauses
+            ?? default;
+        var constraintsText = constraints.Count == 0
+            ? string.Empty
+            : " " + string.Join(" ", constraints.Select(clause => clause.ToString()));
+        var parsed = SyntaxFactory.ParseMemberDeclaration(
+            $"class Dummy{typeParameterList}{constraintsText} {{ }}") as ClassDeclarationSyntax;
+        if (parsed?.TypeParameterList == null)
+            return declaration;
+
+        return declaration
+            .WithTypeParameterList(parsed.TypeParameterList)
+            .WithConstraintClauses(parsed.ConstraintClauses);
     }
 
     private static IEnumerable<MemberDeclarationSyntax> ExpandForAbstract(MemberDeclarationSyntax member)
@@ -1533,15 +1628,19 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
     /// <summary>
     /// Resolves the destination for the extracted base class.
     /// Explicit <see cref="ExtractBaseClassParams.TargetFile"/> always wins.
+    /// When omitted, a computed sibling for a generic source uses the
+    /// metadata name with arity (<c>BoxBase`1.cs</c>) so it does not
+    /// overwrite a non-generic <c>BoxBase.cs</c>.
     /// </summary>
-    private static string ResolveTargetFile(ExtractBaseClassParams @params) =>
-        // allFiles always uses a sibling {TypeName}Base.cs (SeparateFile forced).
+    private static string ResolveTargetFile(ExtractBaseClassParams @params, INamedTypeSymbol sourceType) =>
+        // allFiles always uses a sibling {TypeName}Base.cs (or
+        // {TypeName}Base`N.cs for generic sources). SeparateFile is forced.
         TargetFilePathHelpers.ResolveTargetFile(
             @params.TargetFile,
             @params.SourceFile,
             @params.SeparateFile,
             @params.AllFiles,
-            @params.BaseClassName);
+            BuildBaseClassMetadataName(@params.BaseClassName!, sourceType.Arity));
 
     private static void ThrowIfSiblingTargetExists(ExtractBaseClassParams @params, string targetFile) =>
         TargetFilePathHelpers.ThrowIfSiblingTargetExists(@params.TargetFile, @params.SeparateFile, targetFile);
@@ -1731,7 +1830,9 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
         ClassDeclarationSyntax baseClass,
         string? namespaceName,
         string targetFile,
-        string? projectPath)
+        string? projectPath,
+        string baseClassImplementationName,
+        INamedTypeSymbol sourceType)
     {
         var memberNames = string.Join(", ", members.SelectMany(GetExtractedMemberNames));
         var abstractNames = string.Join(
@@ -1762,8 +1863,8 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                 File = @params.SourceFile!,
                 ChangeType = ChangeKind.Modify,
                 Description = derivedDescription,
-                BeforeSnippet = $"class {@params.TypeName}",
-                AfterSnippet = $"class {@params.TypeName} : {@params.BaseClassName}"
+                BeforeSnippet = $"class {FormatTypeNameForPreview(@params.TypeName!, sourceType)}",
+                AfterSnippet = $"class {FormatTypeNameForPreview(@params.TypeName!, sourceType)} : {baseClassImplementationName}"
             }
         };
 

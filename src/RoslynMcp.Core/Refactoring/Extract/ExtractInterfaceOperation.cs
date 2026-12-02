@@ -92,7 +92,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         if (!File.Exists(@params.SourceFile!))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
 
-        if (!IdentifierValidation.IsValidIdentifier(@params.InterfaceName!))
+        if (!SyntaxIdentifierValidation.IsValidIdentifier(@params.InterfaceName!))
             throw new RefactoringException(ErrorCodes.InvalidSymbolName, $"Invalid interface name: {@params.InterfaceName}");
 
         if (@params.TargetFile != null)
@@ -176,16 +176,18 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                 "Cannot extract interface from static class.");
         }
 
-        // Check if interface name already exists
+        // Check if interface name already exists. Compare by ValueText so
+        // @IWidget detects an existing IWidget (CS0101). #3648
+        var interfaceName = SyntaxIdentifierValidation.NormalizeIdentifier(@params.InterfaceName!);
         var existingInterface = await TypeResolver.FindTypeByNameAsync(
-            BuildInterfaceKey(typeSymbol, @params.InterfaceName!),
+            BuildInterfaceKey(typeSymbol, interfaceName),
             cancellationToken);
 
         if (existingInterface != null)
         {
             throw new RefactoringException(
                 ErrorCodes.InterfaceAlreadyExists,
-                $"Interface '{@params.InterfaceName}' already exists.");
+                $"Interface '{interfaceName}' already exists.");
         }
 
         // Get members to extract
@@ -201,11 +203,16 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
 
         // Generate interface declaration
         var interfaceDecl = SyntaxGenerationHelper.CreateInterfaceDeclaration(
-            @params.InterfaceName!,
-            membersToExtract);
+            interfaceName,
+            membersToExtract,
+            typeDeclaration,
+            typeSymbol);
+        var interfaceImplementationName = SyntaxGenerationHelper.CreateInterfaceImplementationName(
+            interfaceName,
+            typeSymbol);
 
         // Get namespace
-        var namespaceName = typeSymbol.ContainingNamespace?.ToDisplayString();
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
 
         // Explicit targetFile always wins. separateFile=true with no targetFile
         // writes {InterfaceName}.cs next to the source.
@@ -215,7 +222,15 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         // If preview mode, return without applying
         if (@params.Preview)
         {
-            return CreatePreviewResult(operationId, @params, membersToExtract, interfaceDecl, namespaceName, targetFile);
+            return CreatePreviewResult(
+                operationId,
+                @params,
+                membersToExtract,
+                interfaceDecl,
+                namespaceName,
+                targetFile,
+                interfaceImplementationName,
+                FormatTypePreviewName(typeDeclaration, typeSymbol));
         }
 
         // Fresh instance per execution. A static annotation is shared
@@ -278,7 +293,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                     updatedDoc,
                     targetTypeAnnotation!,
                     @params.TypeName!,
-                    @params.InterfaceName!,
+                    interfaceImplementationName,
                     cancellationToken);
             }
         }
@@ -304,10 +319,10 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.InterfaceName!,
+                Name = interfaceName,
                 FullyQualifiedName = string.IsNullOrEmpty(namespaceName)
-                    ? @params.InterfaceName!
-                    : $"{namespaceName}.{@params.InterfaceName}",
+                    ? interfaceName
+                    : $"{namespaceName}.{interfaceName}",
                 Kind = Contracts.Enums.SymbolKind.Interface
             },
             0,
@@ -651,10 +666,28 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
     /// </summary>
     internal static string BuildInterfaceKey(INamedTypeSymbol typeSymbol, string interfaceName)
     {
-        if (typeSymbol.ContainingNamespace == null || typeSymbol.ContainingNamespace.IsGlobalNamespace)
-            return interfaceName;
+        var name = SyntaxIdentifierValidation.NormalizeIdentifier(interfaceName);
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
+        return string.IsNullOrEmpty(namespaceName)
+            ? name
+            : namespaceName + "." + name;
+    }
 
-        return typeSymbol.ContainingNamespace.ToDisplayString() + "." + interfaceName;
+    /// <summary>
+    /// The source type's namespace, or <see langword="null"/> when it is
+    /// the global namespace. <c>ToDisplayString()</c> on the global
+    /// namespace is <c>"&lt;global namespace&gt;"</c>, which is not a
+    /// legal namespace identifier (CS1001). #1403
+    /// </summary>
+    internal static string? GetContainingNamespaceName(INamedTypeSymbol typeSymbol)
+    {
+        if (typeSymbol.ContainingNamespace is null
+            || typeSymbol.ContainingNamespace.IsGlobalNamespace)
+        {
+            return null;
+        }
+
+        return typeSymbol.ContainingNamespace.ToDisplayString();
     }
 
     private static async Task<bool> InterfaceExistsInSolutionAsync(
@@ -722,9 +755,14 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
 
         var interfaceDecl = SyntaxGenerationHelper.CreateInterfaceDeclaration(
             @params.InterfaceName!,
-            allExtractable);
+            allExtractable,
+            typeDeclaration,
+            typeSymbol);
+        var interfaceImplementationName = SyntaxGenerationHelper.CreateInterfaceImplementationName(
+            @params.InterfaceName!,
+            typeSymbol);
 
-        var namespaceName = typeSymbol.ContainingNamespace?.ToDisplayString();
+        var namespaceName = GetContainingNamespaceName(typeSymbol);
 
         SyntaxAnnotation? targetTypeAnnotation = null;
         var willRewriteSource = targetFile == @params.SourceFile || @params.AddInterfaceToType;
@@ -778,7 +816,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                     updatedDoc,
                     targetTypeAnnotation!,
                     @params.TypeName!,
-                    @params.InterfaceName!,
+                    interfaceImplementationName,
                     cancellationToken);
             }
         }
@@ -904,19 +942,7 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                 ErrorCodes.TypeNotFound,
                 $"Type '{typeName}' not found in file.");
 
-        var baseType = SyntaxFactory.SimpleBaseType(SyntaxFactory.ParseTypeName(interfaceName));
-
-        TypeDeclarationSyntax newTypeDeclaration;
-        if (typeDeclaration.BaseList == null)
-        {
-            newTypeDeclaration = typeDeclaration.WithBaseList(
-                SyntaxFactory.BaseList(SyntaxFactory.SingletonSeparatedList<BaseTypeSyntax>(baseType)));
-        }
-        else
-        {
-            var newBaseList = typeDeclaration.BaseList.AddTypes(baseType);
-            newTypeDeclaration = typeDeclaration.WithBaseList(newBaseList);
-        }
+        var newTypeDeclaration = TypeBaseListHelpers.WithAddedBaseType(typeDeclaration, interfaceName);
 
         // Strip the per-execution annotation so it does not linger in the
         // workspace after commit.
@@ -961,7 +987,10 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
             @params.SourceFile,
             @params.SeparateFile,
             @params.AllFiles,
-            @params.InterfaceName);
+            // @IWidget.cs would not match the emitted `interface IWidget`. #3648
+            @params.InterfaceName is null
+                ? @params.InterfaceName
+                : SyntaxIdentifierValidation.NormalizeIdentifier(@params.InterfaceName));
 
     /// <summary>
     /// Derives the bulk interface name <c>I{TypeName}</c>.
@@ -986,7 +1015,9 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         List<ISymbol> members,
         InterfaceDeclarationSyntax interfaceDecl,
         string? namespaceName,
-        string targetFile)
+        string targetFile,
+        string interfaceImplementationName,
+        string typePreviewName)
     {
         var memberNames = string.Join(", ", members.Select(m => m.Name));
         var interfaceCode = interfaceDecl.NormalizeWhitespace().ToFullString();
@@ -1012,12 +1043,33 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                 File = @params.SourceFile!,
                 ChangeType = ChangeKind.Modify,
                 Description = $"Add {@params.InterfaceName} to base list of {@params.TypeName}",
-                BeforeSnippet = $"class {@params.TypeName}",
-                AfterSnippet = $"class {@params.TypeName} : {@params.InterfaceName}"
+                BeforeSnippet = typePreviewName,
+                AfterSnippet = $"{typePreviewName} : {interfaceImplementationName}"
             });
         }
 
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
+    }
+
+    /// <summary>
+    /// Type name in preview snippets, including arity and escaped
+    /// identifiers (<c>class Box&lt;T&gt;</c>, <c>class @Item</c>, #3648).
+    /// </summary>
+    internal static string FormatTypePreviewName(
+        TypeDeclarationSyntax typeDeclaration,
+        INamedTypeSymbol sourceType)
+    {
+        var name = SyntaxGenerationHelper.EscapedIdentifierText(sourceType.Name);
+        if (sourceType.TypeParameters.Length > 0)
+        {
+            var arguments = string.Join(
+                ", ",
+                sourceType.TypeParameters.Select(typeParameter =>
+                    SyntaxGenerationHelper.EscapedIdentifierText(typeParameter.Name)));
+            name = $"{name}<{arguments}>";
+        }
+
+        return $"{typeDeclaration.Keyword.ValueText} {name}";
     }
 
     /// <summary>
