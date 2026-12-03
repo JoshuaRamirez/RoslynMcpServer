@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-02
+
 ### Changed
 - `convert_to_async` `WithMethodName` now uses `EscapedIdentifier` as defensive hardening (#3642). A reserved `newName` such as `class` is written as `@class` rather than a bare `class`. This is not a user-visible compile fix: `needsRename` is only true when the name becomes `*Async`, which is never a reserved keyword, and with `renameToAsync` false the original `@class()` token is left unchanged. Ordinary names, and `renameToAsync` names such as `classAsync`, stay unescaped.
 
