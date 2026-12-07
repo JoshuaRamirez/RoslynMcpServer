@@ -231,4 +231,10 @@ public sealed class GetDiagnosticsParams
     /// </para>
     /// </summary>
     public bool? StaticFilter { get; init; }
+
+    /// <summary>
+    /// Zero-based index of the first matching diagnostic to return, for paging through a long list
+    /// together with <see cref="MaxResults"/>. Applied after every filter. Omit for 0. Must be &gt;= 0.
+    /// </summary>
+    public int? Offset { get; init; }
 }

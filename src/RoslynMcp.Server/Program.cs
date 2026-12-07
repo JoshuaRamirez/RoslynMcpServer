@@ -9,6 +9,12 @@ if (args.Length > 0 && (args[0] is "--version" or "-v"))
     return;
 }
 
+// Stdout carries JSON-RPC frames only. The transport writes them through its own raw stdout stream
+// (Console.OpenStandardOutput), so point Console.Out at stderr: any stray Console.Write from MSBuild,
+// Roslyn, an analyzer or a source generator loaded into this process then lands on stderr instead of
+// corrupting the protocol stream.
+Console.SetOut(Console.Error);
+
 // Log startup
 FileLogger.Log($"RoslynMcp Server starting. Log file: {FileLogger.LogFilePath}");
 FileLogger.Log($"Process ID: {Environment.ProcessId}");

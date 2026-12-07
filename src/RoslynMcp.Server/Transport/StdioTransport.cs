@@ -14,6 +14,18 @@ public sealed class StdioTransport : IDisposable
     private bool _disposed;
 
     /// <summary>
+    /// Default largest single message written, in bytes (8 MiB): half of the 16 MB at which
+    /// Claude Code drops a stdio server.
+    /// </summary>
+    public const int DefaultMaxMessageChars = 8 * 1024 * 1024;
+
+    /// <summary>
+    /// Largest single response written to the output stream. A larger response is replaced by a
+    /// JSON-RPC error for the same id, so the client never receives an oversized frame.
+    /// </summary>
+    public int MaxMessageChars { get; init; } = DefaultMaxMessageChars;
+
+    /// <summary>
     /// Creates a new stdio transport using Console streams.
     /// </summary>
     public StdioTransport() : this(Console.OpenStandardInput(), Console.OpenStandardOutput())
@@ -80,6 +92,18 @@ public sealed class StdioTransport : IDisposable
         ThrowIfDisposed();
 
         var json = JsonSerializer.Serialize(response, _jsonOptions);
+        if (json.Length > MaxMessageChars)
+        {
+            // Last line of defence: never put a frame on stdout that the client will refuse.
+            // The serializer escapes every non-ASCII character, so characters equal bytes here.
+            var replacement = McpResponse.Failure(
+                response.Id,
+                -32603,
+                $"Response too large: {json.Length} bytes, over the {MaxMessageChars}-byte limit for one message. " +
+                "Pass a filter, a smaller maxResults, or page with offset.");
+            json = JsonSerializer.Serialize(replacement, _jsonOptions);
+        }
+
         await _writer.WriteLineAsync(json.AsMemory(), cancellationToken);
     }
 

@@ -50,6 +50,9 @@ public sealed class GetDiagnosticsOperation : QueryOperationBase<GetDiagnosticsP
         if (@params.MaxResults.HasValue && @params.MaxResults.Value < 1)
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "maxResults must be >= 1.");
 
+        if (@params.Offset.HasValue && @params.Offset.Value < 0)
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "offset must be >= 0.");
+
         if (@params.DiagnosticIds != null && @params.DiagnosticIds.Any(string.IsNullOrWhiteSpace))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "diagnosticIds entries must be non-empty.");
 
@@ -222,17 +225,34 @@ public sealed class GetDiagnosticsOperation : QueryOperationBase<GetDiagnosticsP
         }
 
         var totalCount = diagnostics.Count;
-        IReadOnlyList<DiagnosticInfo> returned = diagnostics;
-        if (@params.MaxResults.HasValue && diagnostics.Count > @params.MaxResults.Value)
+        var offset = Math.Min(@params.Offset ?? 0, totalCount);
+        IEnumerable<DiagnosticInfo> page = diagnostics.Skip(offset);
+        if (@params.MaxResults.HasValue)
         {
-            returned = diagnostics.Take(@params.MaxResults.Value).ToList();
+            page = page.Take(@params.MaxResults.Value);
+        }
+
+        IReadOnlyList<DiagnosticInfo> returned = offset == 0 && !@params.MaxResults.HasValue
+            ? diagnostics
+            : page.ToList();
+
+        var omitted = totalCount - returned.Count;
+        var remainingAfterPage = totalCount - offset - returned.Count;
+        string? note = null;
+        if (omitted > 0)
+        {
+            note = remainingAfterPage > 0
+                ? $"Truncated: showing {returned.Count} of {totalCount} (from offset {offset}); {remainingAfterPage} more. Pass a filter (sourceFile, projectPath, diagnosticIds, severityFilter) or page with offset={offset + returned.Count}."
+                : $"Showing {returned.Count} of {totalCount} (from offset {offset}); {offset} earlier ones are on previous pages.";
         }
 
         var result = new GetDiagnosticsResult
         {
             Diagnostics = returned,
             TotalCount = totalCount,
-            Truncated = totalCount > returned.Count
+            Truncated = omitted > 0,
+            Offset = offset,
+            Note = note
         };
 
         return QueryResult<GetDiagnosticsResult>.Succeeded(operationId, result);
