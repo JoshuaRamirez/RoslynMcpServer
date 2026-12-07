@@ -269,7 +269,10 @@ public sealed class McpServerHost : IAsyncDisposable
             FileLogger.Log($"Executing tool: {callParams.Name}");
             var result = await handler.ExecuteAsync(callParams.Arguments, cancellationToken);
             FileLogger.Log($"Tool completed successfully: {callParams.Name}");
-            return McpResponse.Success(request.Id, result);
+            var limited = ToolResultLimiter.Limit(result, callParams.Name);
+            if (!ReferenceEquals(limited, result))
+                FileLogger.LogWarning($"Tool result over {ToolResultLimiter.DefaultMaxTextChars} characters was truncated: {callParams.Name}");
+            return McpResponse.Success(request.Id, limited);
         }
         catch (Exception ex)
         {

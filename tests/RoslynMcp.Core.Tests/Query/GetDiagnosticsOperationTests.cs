@@ -104,6 +104,57 @@ public class GetDiagnosticsOperationTests
     }
 
     [SkippableFact]
+    public async Task GetDiagnostics_OffsetPagesThroughTheList_AndNoteNamesTheNextOffset()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync("""
+            #warning One
+            #warning Two
+            #warning Three
+            class C {}
+            """);
+
+        var operation = new GetDiagnosticsOperation(workspace.Context);
+        var full = await operation.ExecuteAsync(new GetDiagnosticsParams { SeverityFilter = "Warning" });
+        Assert.True(full.Success);
+        Assert.NotNull(full.Data);
+        var total = full.Data.TotalCount;
+        Assert.True(total >= 3);
+        Assert.Null(full.Data.Note);
+
+        var first = await operation.ExecuteAsync(new GetDiagnosticsParams { SeverityFilter = "Warning", MaxResults = 1 });
+        Assert.NotNull(first.Data);
+        Assert.True(first.Data.Truncated);
+        Assert.Equal(0, first.Data.Offset);
+        Assert.NotNull(first.Data.Note);
+        Assert.Contains($"{total - 1} more", first.Data.Note);
+        Assert.Contains("offset=1", first.Data.Note);
+
+        var second = await operation.ExecuteAsync(new GetDiagnosticsParams { SeverityFilter = "Warning", MaxResults = 1, Offset = 1 });
+        Assert.NotNull(second.Data);
+        Assert.Equal(total, second.Data.TotalCount);
+        Assert.Equal(1, second.Data.Offset);
+        var only = Assert.Single(second.Data.Diagnostics);
+        Assert.Equal(full.Data.Diagnostics[1].Message, only.Message);
+
+        var past = await operation.ExecuteAsync(new GetDiagnosticsParams { SeverityFilter = "Warning", Offset = total + 5 });
+        Assert.NotNull(past.Data);
+        Assert.Empty(past.Data.Diagnostics);
+        Assert.Equal(total, past.Data.Offset);
+    }
+
+    [SkippableFact]
+    public async Task Validate_NegativeOffset_ThrowsMissingRequiredParam()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync("#warning One\nclass C {}\n");
+        var operation = new GetDiagnosticsOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GetDiagnosticsParams { Offset = -1 }));
+
+        Assert.Equal("offset must be >= 0.", ex.Message);
+    }
+
+    [SkippableFact]
     public async Task GetDiagnostics_MaxResultsAtOrAboveTotal_NotTruncated()
     {
         await using var workspace = await TempWorkspace.CreateAsync("""

@@ -19,6 +19,17 @@ public sealed class GetDiagnosticsResult
     /// Whether the result was truncated due to maxResults.
     /// </summary>
     public bool Truncated { get; init; }
+
+    /// <summary>
+    /// Zero-based index of the first returned diagnostic within the full matching list (0 unless offset was set).
+    /// </summary>
+    public int Offset { get; init; }
+
+    /// <summary>
+    /// Set when the list was truncated: how many diagnostics were left out and how to get them
+    /// (pass a filter, or page with offset). Null when nothing was left out.
+    /// </summary>
+    public string? Note { get; init; }
 }
 
 /// <summary>
