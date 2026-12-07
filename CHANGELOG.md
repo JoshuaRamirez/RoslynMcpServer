@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-07
+
+### Fixed
+- The server could be disconnected by Claude Code ("wrote >16MB to stdout without a JSON-RPC message boundary") when one tool result was huge: a whole-solution `get_diagnostics` with no `maxResults` on a solution whose references failed to load returned one response line over 16 MB. `get_diagnostics` now caps at 500 when `maxResults` is omitted and takes an `offset` for paging; a cut list carries a `note` with how many more there are and the next offset. Every tool result is limited to 512 Ki characters (larger text is cut and ends with a truncation note), the transport refuses any frame over 8 MiB (it sends a JSON-RPC error for the same id instead), and `Console.Out` is pointed at stderr so nothing but JSON-RPC can reach stdout.
+
 ## [0.19.0] - 2026-12-02
 
 ### Changed
