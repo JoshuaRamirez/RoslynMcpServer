@@ -236,12 +236,13 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         // already has the new name (silent rebinding).
         var shadowed = await FindShadowedRewriteAsync(
             PlannedReferenceRewrites(externalReferences, internalReferences, propertyName, newFieldName, fieldRenamed, @params.UpdateReferences),
-            cancellationToken);
+            cancellationToken,
+            fieldSymbol);
         if (shadowed is { } hit)
         {
             throw new RefactoringException(
                 ErrorCodes.NameCollision,
-                $"Cannot rewrite references to '{hit.Name}': a local, parameter or lambda parameter named '{hit.Name}' is already in scope at {Path.GetFileName(hit.FilePath)}:{hit.Line}, so the use would bind to it instead.");
+                $"Cannot rewrite references to '{hit.Name}': a local, parameter, lambda parameter or type member named '{hit.Name}' is already in scope at {Path.GetFileName(hit.FilePath)}:{hit.Line}, so the use would bind to it instead.");
         }
 
         if (@params.UpdateReferences)
@@ -582,7 +583,8 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
 
         var shadowed = await FindShadowedRewriteAsync(
             PlannedReferenceRewrites(externalReferences, internalReferences, propertyName, newFieldName, fieldRenamed, updateReferences),
-            cancellationToken);
+            cancellationToken,
+            fieldSymbol);
         if (shadowed != null)
             return null;
 
@@ -620,7 +622,8 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
     /// </summary>
     internal static async Task<(string Name, string FilePath, int Line)?> FindShadowedRewriteAsync(
         IEnumerable<(ReferenceLocation Reference, string Replacement)> rewrites,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IFieldSymbol? fieldSymbol = null)
     {
         var semanticModels = new Dictionary<DocumentId, SemanticModel?>();
         foreach (var (reference, replacement) in rewrites)
@@ -642,14 +645,29 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                 continue;
             }
 
-            if (identifier.Parent is MemberAccessExpressionSyntax memberAccess && memberAccess.Name == identifier ||
-                identifier.Parent is MemberBindingExpressionSyntax ||
-                identifier.Parent is QualifiedNameSyntax qualified && qualified.Right == identifier)
+            var qualifiedReceiver = GetQualifiedReceiver(identifier);
+
+            if (qualifiedReceiver == null &&
+                (identifier.Parent is MemberBindingExpressionSyntax ||
+                 identifier.Parent is QualifiedNameSyntax qualified && qualified.Right == identifier))
             {
                 continue;
             }
 
             var name = SyntaxIdentifierValidation.NormalizeIdentifier(replacement);
+
+            // #3482: a rewritten (possibly qualified) use can bind to a same-named
+            // member of the receiver / enclosing type (for example a derived class's
+            // own Foo) instead of the encapsulated field's property.
+            if (fieldSymbol != null &&
+                IsCapturedByTypeMember(identifier, qualifiedReceiver, name, fieldSymbol, semanticModel))
+            {
+                var capturedLine = reference.Location.GetLineSpan().StartLinePosition.Line + 1;
+                return (name, document.FilePath ?? document.Name, capturedLine);
+            }
+
+            if (qualifiedReceiver != null)
+                continue;
             var shadowing = semanticModel.LookupSymbols(identifier.SpanStart, name: name)
                 .Any(symbol => symbol is ILocalSymbol or IParameterSymbol or IRangeVariableSymbol ||
                                symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction });
@@ -661,6 +679,61 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// For <c>receiver.name</c> returns the receiver expression; null for
+    /// unqualified uses and for non-expression qualifications (<c>?.</c>, namespaces).
+    /// </summary>
+    private static ExpressionSyntax? GetQualifiedReceiver(IdentifierNameSyntax identifier) =>
+        identifier.Parent is MemberAccessExpressionSyntax memberAccess &&
+        memberAccess.Name == identifier &&
+        memberAccess.IsKind(SyntaxKind.SimpleMemberAccessExpression)
+            ? memberAccess.Expression
+            : null;
+
+    /// <summary>
+    /// #3482: true when the rewritten reference would bind to a type member (field,
+    /// property or event) named <paramref name="name"/> other than the encapsulated
+    /// field. Qualified <c>base.</c> uses look up from the base type and cannot be
+    /// captured by a derived member.
+    /// </summary>
+    private static bool IsCapturedByTypeMember(
+        IdentifierNameSyntax identifier,
+        ExpressionSyntax? qualifiedReceiver,
+        string name,
+        IFieldSymbol fieldSymbol,
+        SemanticModel semanticModel)
+    {
+        System.Collections.Immutable.ImmutableArray<ISymbol> symbols;
+        if (qualifiedReceiver != null)
+        {
+            if (qualifiedReceiver is BaseExpressionSyntax)
+                return false;
+
+            var receiverType = semanticModel.GetTypeInfo(qualifiedReceiver).Type;
+            if (receiverType == null)
+                return false;
+
+            symbols = semanticModel.LookupSymbols(identifier.SpanStart, container: receiverType, name: name);
+        }
+        else
+        {
+            symbols = semanticModel.LookupSymbols(identifier.SpanStart, name: name);
+        }
+
+        foreach (var symbol in symbols)
+        {
+            if (symbol is not (IFieldSymbol or IPropertySymbol or IEventSymbol))
+                continue;
+
+            if (SymbolEqualityComparer.Default.Equals(symbol, fieldSymbol))
+                continue;
+
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>
