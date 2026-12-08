@@ -91,28 +91,91 @@ public partial class ConvertToAsyncOperationTests
         }
         """;
 
+    private const string LabeledUsingDeclarationThenAwait = """
+        using System.Threading;
+        using System.Threading.Tasks;
+        class Store {
+            private readonly Lock _gate = new();
+            public void Save() {
+                L: using var scope = _gate.EnterScope();
+                Log();
+            }
+            private static Task Log() => Task.CompletedTask;
+        }
+        """;
+
+    private const string NestedLabeledUsingDeclarationThenAwait = """
+        using System.Threading;
+        using System.Threading.Tasks;
+        class Store {
+            private readonly Lock _gate = new();
+            public void Save() {
+                L: M: using var scope = _gate.EnterScope();
+                Log();
+            }
+            private static Task Log() => Task.CompletedTask;
+        }
+        """;
+
+    private const string LabeledUsingDeclarationThenAwaitInNestedIf = """
+        using System.Threading;
+        using System.Threading.Tasks;
+        class Store {
+            private readonly Lock _gate = new();
+            public void Save(bool b) {
+                L: using var scope = _gate.EnterScope();
+                if (b) {
+                    Log();
+                }
+            }
+            private static Task Log() => Task.CompletedTask;
+        }
+        """;
+
+    private const string UsingStatementScope = "a using statement whose resource is a ref-like type";
+    private const string UsingDeclarationScope = "a using declaration whose resource is a ref-like type";
+    private const string ForEachScope = "a foreach over a ref-like collection or ref-struct enumerator";
+
+    private const string ForEachOverReadOnlySpan = """
+        using System;
+        using System.Threading.Tasks;
+        class Store {
+            private readonly int[] _data = { 1, 2, 3 };
+            private int _sum;
+            public void Flush() {
+                ReadOnlySpan<int> span = _data;
+                foreach (var x in span) {
+                    _sum += x;
+                    Log(x);
+                }
+            }
+            private static Task Log(int x) { Console.WriteLine(x); return Task.CompletedTask; }
+            public int Sum => _sum;
+        }
+        """;
+
     [SkippableFact]
     public async Task ConvertToAsync_UsingLockEnterScopeExpression_Refuses()
     {
-        await AssertRefusedAsync(ShapeA, "Save", preview: false);
+        await AssertRefusedAsync(ShapeA, "Save", preview: false, UsingStatementScope);
     }
 
     [SkippableFact]
     public async Task ConvertToAsync_UsingLockEnterScopeExpression_Preview_Refuses()
     {
-        await AssertRefusedAsync(ShapeA, "Save", preview: true);
+        await AssertRefusedAsync(ShapeA, "Save", preview: true, UsingStatementScope);
     }
 
     [SkippableFact]
     public async Task ConvertToAsync_ForEachOverSpanExpression_Refuses()
     {
-        await AssertRefusedAsync(ShapeB, "Flush", preview: false);
+        await AssertRefusedAsync(ShapeB, "Flush", preview: false, ForEachScope);
     }
 
     [SkippableFact]
     public async Task ConvertToAsync_UsingDeclarationThenAwaitInSameBlock_Refuses()
     {
-        await AssertRefusedAsync(UsingDeclarationThenAwait, "Save", preview: false);
+        await AssertRefusedAsync(UsingDeclarationThenAwait, "Save", preview: false, UsingDeclarationScope);
     }
 
     [SkippableFact]
@@ -129,8 +192,10 @@ public partial class ConvertToAsyncOperationTests
 
         Assert.True(result.Success);
         var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
-        Assert.Contains("async Task SaveAsync()", updated);
-        Assert.Contains("await Log()", updated);
+        var expected = NormalizeNewlines(AwaitAfterUsingBlock)
+            .Replace("public void Save()", "public async Task SaveAsync()")
+            .Replace("        Log();", "        await Log();");
+        Assert.Equal(expected, updated);
         await AssertCompilesAsync(workspace);
     }
 
@@ -148,12 +213,42 @@ public partial class ConvertToAsyncOperationTests
 
         Assert.True(result.Success);
         var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
-        Assert.Contains("async Task FlushAsync()", updated);
-        Assert.Contains("await Log(x)", updated);
+        var expected = NormalizeNewlines(ForEachOverList)
+            .Replace("public void Flush()", "public async Task FlushAsync()")
+            .Replace("            Log(x);", "            await Log(x);");
+        Assert.Equal(expected, updated);
         await AssertCompilesAsync(workspace);
     }
 
-    private static async Task AssertRefusedAsync(string source, string methodName, bool preview)
+    [SkippableFact]
+    public async Task ConvertToAsync_LabeledUsingDeclarationThenAwait_Refuses()
+    {
+        await AssertRefusedAsync(LabeledUsingDeclarationThenAwait, "Save", preview: false, UsingDeclarationScope);
+    }
+
+    [SkippableFact]
+    public async Task ConvertToAsync_NestedLabeledUsingDeclarationThenAwait_Refuses()
+    {
+        await AssertRefusedAsync(NestedLabeledUsingDeclarationThenAwait, "Save", preview: false, UsingDeclarationScope);
+    }
+
+    [SkippableFact]
+    public async Task ConvertToAsync_LabeledUsingDeclarationThenAwaitInNestedIf_Refuses()
+    {
+        await AssertRefusedAsync(LabeledUsingDeclarationThenAwaitInNestedIf, "Save", preview: false, UsingDeclarationScope);
+    }
+
+    [SkippableFact]
+    public async Task ConvertToAsync_ForEachOverReadOnlySpan_Refuses()
+    {
+        await AssertRefusedAsync(ForEachOverReadOnlySpan, "Flush", preview: false, ForEachScope);
+    }
+
+    private static async Task AssertRefusedAsync(
+        string source,
+        string methodName,
+        bool preview,
+        string expectedScope)
     {
         await using var workspace = await TempWorkspace.CreateAsync(source);
         var before = await File.ReadAllTextAsync(workspace.SourcePath);
@@ -168,7 +263,9 @@ public partial class ConvertToAsyncOperationTests
             }));
 
         Assert.Equal(ErrorCodes.AwaitInsideRefLikeScope, ex.ErrorCode);
-        Assert.Contains("ref-like", ex.Message);
+        Assert.Equal(
+            $"Cannot convert '{methodName}' to async: an inserted await would be inside {expectedScope} (CS4007).",
+            ex.Message);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 }

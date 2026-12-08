@@ -1211,7 +1211,10 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
                         if (statement.SpanStart >= awaitSite.SpanStart)
                             break;
 
-                        if (statement is LocalDeclarationStatementSyntax usingDeclaration
+                        // A labeled declaration (`L: using var s = ...;`, including
+                        // nested labels `L: M: ...`) is a LabeledStatementSyntax
+                        // wrapping the declaration; unwrap it first.
+                        if (UnwrapLabeledStatement(statement) is LocalDeclarationStatementSyntax usingDeclaration
                             && usingDeclaration.Span.End <= awaitSite.SpanStart
                             && usingDeclaration.UsingKeyword.IsKind(SyntaxKind.UsingKeyword)
                             && usingDeclaration.AwaitKeyword.IsKind(SyntaxKind.None)
@@ -1225,6 +1228,14 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
         }
 
         return null;
+    }
+
+    private static StatementSyntax UnwrapLabeledStatement(StatementSyntax statement)
+    {
+        while (statement is LabeledStatementSyntax labeled)
+            statement = labeled.Statement;
+
+        return statement;
     }
 
     private static bool IsNestedCallable(SyntaxNode node) =>
