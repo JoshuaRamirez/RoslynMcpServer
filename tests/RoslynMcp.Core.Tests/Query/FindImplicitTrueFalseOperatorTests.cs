@@ -130,6 +130,45 @@ public class FindImplicitTrueFalseOperatorTests
         }
         """;
 
+    // Implicit sites in accessor bodies (and a lambda inside a getter): the caller is the property /
+    // event / indexer, as SymbolFinder reports an ordinary call in the same accessor.
+    private const string AccessorSource = """
+        public readonly struct Flag
+        {
+            private readonly bool _on;
+            public Flag(bool on) => _on = on;
+            public static bool operator true(Flag f) => f._on;
+            public static bool operator false(Flag f) => !f._on;
+        }
+        public class Holder
+        {
+            public int P
+            {
+                get { Flag f = new(true); return f ? 1 : 2; }
+                set { Flag f = new(true); if (f) { } }
+            }
+            public event System.Action E
+            {
+                add { Flag f = new(true); if (f) { } }
+                remove { Flag f = new(true); if (f) { } }
+            }
+            public int this[int i]
+            {
+                get { Flag f = new(true); return f ? i : 0; }
+                set { Flag f = new(true); if (f) { } }
+            }
+            public int Q
+            {
+                get { System.Func<Flag, int> l = f => f ? 1 : 2; return l(new Flag(true)); }
+            }
+            public int R
+            {
+                get { G(); return 0; }
+            }
+            static void G() { }
+        }
+        """;
+
     private static string Sites(IEnumerable<ReferenceLocationInfo> refs) =>
         string.Join(", ", refs.Select(r => $"{r.Line}:{r.Column}{(r.IsDefinition ? "d" : "")}"));
 
@@ -241,5 +280,17 @@ public class FindImplicitTrueFalseOperatorTests
         await using var workspace = await TempWorkspace.CreateAsync(NestedAndSource);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
         Assert.Equal("16:13, 6:33d", await ReferenceSitesAsync(workspace, "op_False"));
+    }
+
+    [SkippableFact]
+    public async Task FindCallers_AccessorSites_ReportPropertyEventOrIndexer()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(AccessorSource);
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+        // Ordinary call in the R getter -> R.
+        Assert.Equal("R@31:15", await CallerSitesAsync(workspace, "G"));
+        // Implicit op_True sites: P get / set -> P, E add / remove -> E, indexer get / set -> this[],
+        // lambda in Q getter -> Q.
+        Assert.Equal("E@17:39, E@18:42, P@12:42, P@13:39, Q@27:47, this[]@22:42, this[]@23:39", await CallerSitesAsync(workspace, "op_True"));
     }
 }
