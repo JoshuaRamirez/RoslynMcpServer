@@ -84,7 +84,14 @@ internal sealed class GenericOverrideCallerFilter
         if (bound == null)
             return true;
 
-        if (_accepted.Contains(bound))
+        // Compare only the containing-type construction. Method type arguments (B<int>.G<string>
+        // vs accepted B<int>.G<U>) are not a different construction.
+        if (_accepted.Contains(bound) || _accepted.Contains(bound.ConstructedFrom))
+            return true;
+
+        // An unsubstituted (open) containing type can still be the queried override when type
+        // arguments are later supplied (this.M in B<T>.Helper, or b.M in Open<T>).
+        if (ContainsTypeParameters(bound.ContainingType))
             return true;
 
         return !IsSameGenericFamily(bound);
@@ -104,23 +111,82 @@ internal sealed class GenericOverrideCallerFilter
 
     private static IMethodSymbol? BindCalledMethod(SemanticModel model, SyntaxNode node, CancellationToken cancellationToken)
     {
-        // The location usually covers the called name. Walk outward to the enclosing call-like
-        // expression so a receiver-qualified or generic-name location binds the invocation.
+        // The location usually covers the called name. Walk outward to the enclosing invocation
+        // only when that name is the invocation's callee (its Expression), so a method group
+        // passed as an argument (UseS(bs.M)) is bound as the group itself, not as UseS.
         for (SyntaxNode? current = node; current != null; current = current.Parent)
         {
             if (current is StatementSyntax or MemberDeclarationSyntax)
                 break;
 
-            if (current is InvocationExpressionSyntax or ObjectCreationExpressionSyntax)
+            if (current is InvocationExpressionSyntax invocation && IsCalleeOf(node, invocation.Expression))
             {
-                var info = model.GetSymbolInfo(current, cancellationToken);
-                var method = AsMethod(info);
+                var method = AsMethod(model.GetSymbolInfo(invocation, cancellationToken));
+                if (method != null)
+                    return method;
+            }
+
+            if (current is ObjectCreationExpressionSyntax creation && IsCalleeOf(node, creation))
+            {
+                var method = AsMethod(model.GetSymbolInfo(creation, cancellationToken));
+                if (method != null)
+                    return method;
+            }
+        }
+
+        // Bind the method group / member access at the location (or the nearest enclosing one).
+        for (SyntaxNode? current = node; current != null; current = current.Parent)
+        {
+            if (current is StatementSyntax or MemberDeclarationSyntax)
+                break;
+
+            if (current is IdentifierNameSyntax or GenericNameSyntax or MemberAccessExpressionSyntax
+                or MemberBindingExpressionSyntax or ConditionalAccessExpressionSyntax)
+            {
+                var method = AsMethod(model.GetSymbolInfo(current, cancellationToken));
                 if (method != null)
                     return method;
             }
         }
 
         return AsMethod(model.GetSymbolInfo(node, cancellationToken));
+    }
+
+    private static bool IsCalleeOf(SyntaxNode name, ExpressionSyntax expression)
+    {
+        for (SyntaxNode? current = name; current != null; current = current.Parent)
+        {
+            if (current == expression)
+                return true;
+
+            if (current is InvocationExpressionSyntax or ObjectCreationExpressionSyntax
+                or StatementSyntax or MemberDeclarationSyntax)
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsTypeParameters(ITypeSymbol type)
+    {
+        switch (type)
+        {
+            case ITypeParameterSymbol:
+                return true;
+            case INamedTypeSymbol named:
+                if (named.IsUnboundGenericType || named.TypeArguments.Any(ContainsTypeParameters))
+                    return true;
+
+                return named.ContainingType != null && ContainsTypeParameters(named.ContainingType);
+            case IArrayTypeSymbol array:
+                return ContainsTypeParameters(array.ElementType);
+            case IPointerTypeSymbol pointer:
+                return ContainsTypeParameters(pointer.PointedAtType);
+            default:
+                return false;
+        }
     }
 
     private static IMethodSymbol? AsMethod(SymbolInfo info)
