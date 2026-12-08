@@ -14,7 +14,7 @@ namespace RoslynMcp.Core.Tests.Refactoring.Organize;
 /// <summary>
 /// Operation-level tests for <see cref="SortUsingsOperation"/>, including <c>systemFirst</c> and <c>allFiles</c>.
 /// </summary>
-public class SortUsingsOperationTests
+public partial class SortUsingsOperationTests
 {
     private const string UnsortedSource = """
         using MyApp.Services;
