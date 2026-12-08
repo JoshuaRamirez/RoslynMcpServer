@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `convert_to_async` now refuses, with 3083 AwaitInsideRefLikeScope, when an inserted `await` would sit inside a synchronous `using` statement or `using` declaration whose resource is a ref-like type (for example `using (_gate.EnterScope())`), or inside a synchronous `foreach` over a ref-like collection (`Span<T>` / `ReadOnlySpan<T>`) or a ref-struct enumerator (#3358). These previously reported success and produced code that failed to compile with CS4007, because the compiler-hidden ref-like temporary lives across the `await`. Apply and preview both refuse and write nothing; `allFiles` skips those methods and still converts eligible siblings. A `using` block that ends before the `await`, an `await` before a `using` declaration, a `using var` in a nested block whose `await` is outside it, `foreach` over arrays or `List<T>`, `using` over class disposables, `await using` / `await foreach`, and awaitable calls inside nested lambdas or local functions are unchanged.
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed
