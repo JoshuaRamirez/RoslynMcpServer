@@ -198,6 +198,46 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
             }
         }
 
+        // Collection-expression spread elements bind GetEnumerator / MoveNext / Current with no
+        // name token, so SymbolFinder.FindCallersAsync does not report them; add those sites here
+        // so the same filters apply. #3428
+        foreach (var site in await CollectionSpreadEnumeratorSiteFinder.FindAsync(symbol, Context.Solution, cancellationToken))
+        {
+            // Same calling symbol Roslyn's FindCallersAsync reports: out of lambdas / anonymous
+            // methods to the member, accessors to their property / indexer / event, backing fields
+            // to their property / event; the filters judge that symbol.
+            var siteCaller = DeclaringSiteSymbol.ResolveCallingSymbol(site.EnclosingSymbol);
+            if (siteCaller == null || !callingSymbolFilter.Matches(siteCaller))
+                continue;
+
+            var siteLineSpan = site.Location.GetLineSpan();
+            var siteFile = site.Document.FilePath ?? siteLineSpan.Path;
+            if (candidates.Any(c => c.Line == siteLineSpan.StartLinePosition.Line + 1 &&
+                                    c.Column == siteLineSpan.StartLinePosition.Character + 1 &&
+                                    string.Equals(c.File, siteFile, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            if (callerFileKey != null &&
+                !string.Equals(PathResolver.GetPathComparisonKey(siteFile), callerFileKey, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (projectScope != null && !projectScope.Contains(site.Document.Id.ProjectId))
+                continue;
+
+            if (namespaceScope != null
+                && !await namespaceScope.ContainsAsync(
+                    site.Location.SourceTree, site.Document, site.Location.SourceSpan.Start, cancellationToken))
+                continue;
+
+            totalCount++;
+            candidates.Add((site.Location, siteCaller, siteFile, siteLineSpan.StartLinePosition.Line + 1,
+                siteLineSpan.StartLinePosition.Character + 1, siteCaller.ToDisplayString()));
+        }
+
         // Implicit DisposeAsync calls from await using and enumerator Dispose calls from foreach are
         // not reported by SymbolFinder.FindCallersAsync; add them here so the same filters apply. #3363
         foreach (var site in await ImplicitDisposeSiteFinder.FindAsync(symbol, Context.Solution, cancellationToken))
