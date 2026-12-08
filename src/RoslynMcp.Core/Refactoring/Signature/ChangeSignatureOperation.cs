@@ -1415,6 +1415,9 @@ public sealed class ChangeSignatureOperation : RefactoringOperationBase<ChangeSi
                 var node = root.FindNode(location.Location.SourceSpan, getInnermostNodeForTie: true);
                 if (SignatureReferenceHelpers.IsDeclarationName(node, location.Location.SourceSpan))
                     continue;
+                if (SignatureReferenceHelpers.IsSuppressionTargetLiteral(node))
+                    continue;
+
                 if (SignatureReferenceHelpers.IsNameOfArgument(node))
                     continue;
 

@@ -1,5 +1,6 @@
 using System.Linq;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 
@@ -57,5 +58,41 @@ internal static class SignatureReferenceHelpers
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="node"/> is (inside) the string literal of the
+    /// <c>Target</c> argument of a <c>SuppressMessage</c> /
+    /// <c>UnconditionalSuppressMessage</c> attribute, e.g. the documentation-ID
+    /// <c>"~M:App.Pricing.Total(System.Int32,System.Int32)~System.Int32"</c> in
+    /// <c>GlobalSuppressions.cs</c>. <c>SymbolFinder</c> reports that literal as a
+    /// reference to the member, but it is not a call site (#3382).
+    /// </summary>
+    internal static bool IsSuppressionTargetLiteral(SyntaxNode node)
+    {
+        var literal = node.AncestorsAndSelf().OfType<LiteralExpressionSyntax>().FirstOrDefault();
+        if (literal == null || !literal.IsKind(SyntaxKind.StringLiteralExpression))
+            return false;
+
+        if (literal.Parent is not AttributeArgumentSyntax argument)
+            return false;
+
+        if (argument.NameEquals?.Name.Identifier.ValueText != "Target")
+            return false;
+
+        var attribute = argument.Ancestors().OfType<AttributeSyntax>().FirstOrDefault();
+        if (attribute == null)
+            return false;
+
+        var name = attribute.Name switch
+        {
+            QualifiedNameSyntax qualified => qualified.Right.Identifier.ValueText,
+            AliasQualifiedNameSyntax alias => alias.Name.Identifier.ValueText,
+            SimpleNameSyntax simple => simple.Identifier.ValueText,
+            _ => attribute.Name.ToString()
+        };
+
+        return name is "SuppressMessage" or "SuppressMessageAttribute"
+            or "UnconditionalSuppressMessage" or "UnconditionalSuppressMessageAttribute";
     }
 }
