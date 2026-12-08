@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 - `generate_property` now copies the wrapped field's nullable flow attributes (`[MaybeNull]`, `[NotNull]`, `[AllowNull]`, `[DisallowNull]` from `System.Diagnostics.CodeAnalysis`) onto the generated property (#3354). Wrapping a `[MaybeNull] T` field in `Cursor<T>` previously reported success and emitted `public T Current { get => current; set => current = value; }`, which added CS8603 (an error under `WarningsAsErrors=nullable`); a `[DisallowNull] string?` field likewise added CS8601 in the setter. Single-site, `allFiles` and preview now emit the attribute on its own line above the property, so the property keeps the field's null contract. Fields without these attributes are unchanged.
+- `extract_interface` now copies nullable flow-analysis attributes (`[NotNullWhen]`, `[NotNullIfNotNull]`, `[MaybeNull]`, `[AllowNull]`, `[DisallowNull]` from `System.Diagnostics.CodeAnalysis`) from the source members onto the generated interface methods, properties and indexers, including `[return: ...]` attributes (#3399). Extracting `ICache` from `Cache` previously reported success and emitted interface members without the attribute, so the implementing class warned CS8767 and callers typed as the interface got CS8602 / CS8625 (errors under TreatWarningsAsErrors). The attributes are written fully qualified. `implement_interface` already copied them through the shared stub generator and is unchanged.
+
 
 ## [0.19.1] - 2026-12-07
 
