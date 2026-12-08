@@ -236,6 +236,20 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
 
         ThrowIfSiblingTargetExists(@params, targetFile);
 
+        // File-local types (file class AnimalBase) in the source file's declaration
+        // space, or in an explicit existing targetFile, are missed by the metadata-name
+        // lookup above: same-file CS9071, and the derived type binds to the file-local
+        // base (CS9053). #3323
+        if (await FileLocalTypeHelpers.HasFileLocalTypeCollisionAsync(
+                document.Project.Solution, typeSymbol, @params.BaseClassName!, @params.SourceFile, cancellationToken) ||
+            await FileLocalTypeHelpers.HasFileLocalTypeCollisionAsync(
+                document.Project.Solution, typeSymbol, @params.BaseClassName!, targetFile, cancellationToken))
+        {
+            throw new RefactoringException(
+                ErrorCodes.NameCollision,
+                $"Type '{@params.BaseClassName}' already exists.");
+        }
+
         string? projectPath = null;
         string? updatedProjectText = null;
         if (isNewFile)
@@ -510,6 +524,13 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
                             typeSymbol,
                             baseClassName,
                             cancellationToken))
+                    {
+                        claimedBaseClasses.Remove(baseClassKey);
+                        continue;
+                    }
+
+                    if (await FileLocalTypeHelpers.HasFileLocalTypeCollisionAsync(
+                            currentSolution, typeSymbol, baseClassName, currentDocument.FilePath, cancellationToken))
                     {
                         claimedBaseClasses.Remove(baseClassKey);
                         continue;
