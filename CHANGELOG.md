@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `extract_constant` now allows non-public `visibility` values (including the default `private`) for literals in interface default members on C# 8+ targets whose runtime supports default interface members (#3359). The default single-site call on a literal in an interface default member previously failed with 1014 InvalidVisibility ("Visibility 'private' is not valid for containing type 'IGreeter'."), and `allFiles: true` with the default visibility silently skipped those literals. Both now emit `private`CONST inside the interface (or the requested `internal` / `protected` / `protected``internal` / `private``protected`). Older language versions and runtimes without default interface members still require `public`, and `public` is unchanged everywhere.
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed
