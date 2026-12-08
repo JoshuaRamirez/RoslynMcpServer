@@ -300,6 +300,102 @@ public class EncapsulateFieldInactiveIfTests
         """, after);
     }
 
+
+    [SkippableFact]
+    public async Task EncapsulateField_InactiveConstructorThisFoo_IsRenamed_ParameterLeftAlone()
+    {
+        const string source = """
+            public class Counter
+            {
+                public int foo = 1;
+
+            #if !DEBUG
+                public Counter(int foo) { this.foo = foo; }
+            #endif
+            }
+            """;
+        var (success, _, error, after) = await EncapsulateAsync(source, "foo", "Foo");
+
+        Assert.True(success, error);
+        AssertRest("""
+
+        #if !DEBUG
+            public Counter(int foo) { this._foo = foo; }
+        #endif
+        }
+        """, after);
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_InactiveLambdaParameter_DoesNotHideSiblingFieldUses()
+    {
+        const string source = """
+            using System;
+
+            public class Counter
+            {
+                public int foo = 1;
+
+            #if !DEBUG
+                public void Run()
+                {
+                    int Local() => foo + 1;
+                    Func<int> f = () => foo * 2;
+                    Func<int, int> g = foo => foo + 1;
+                }
+            #endif
+            }
+            """;
+        var (success, _, error, after) = await EncapsulateAsync(source, "foo", "Foo");
+
+        Assert.True(success, error);
+        AssertRest("""
+
+        #if !DEBUG
+            public void Run()
+            {
+                int Local() => _foo + 1;
+                Func<int> f = () => _foo * 2;
+                Func<int, int> g = foo => foo + 1;
+            }
+        #endif
+        }
+        """, after);
+    }
+
+    [SkippableFact]
+    public async Task EncapsulateField_InactiveBlockInsideMethodWithActiveParameter_RewritesThisFoo()
+    {
+        const string source = """
+            public class Counter
+            {
+                public int foo = 1;
+
+                public int M(int foo)
+                {
+            #if !DEBUG
+                    return this.foo + foo;
+            #endif
+                    return this.foo + foo;
+                }
+            }
+            """;
+        var (success, _, error, after) = await EncapsulateAsync(source, "foo", "Foo");
+
+        Assert.True(success, error);
+        AssertRest("""
+
+            public int M(int foo)
+            {
+        #if !DEBUG
+                return this._foo + foo;
+        #endif
+                return this._foo + foo;
+            }
+        }
+        """, after);
+    }
+
     [SkippableFact]
     public async Task EncapsulateField_InactiveBlockDeclaringNewName_IsRefusedWithNameCollision()
     {

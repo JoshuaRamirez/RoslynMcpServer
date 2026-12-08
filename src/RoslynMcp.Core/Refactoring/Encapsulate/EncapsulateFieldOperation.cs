@@ -1658,29 +1658,42 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                         continue;
                     }
 
-                    if (HasEnclosingLocalNamed(model, trivia.SpanStart, bareFieldName))
+                    var enclosingHidesField = HasEnclosingLocalNamed(model, trivia.SpanStart, bareFieldName);
+                    var (edits, ambiguous) = CollectInactiveIdentifierEdits(
+                        fragment,
+                        bareFieldName,
+                        newFieldName,
+                        containingType.Name,
+                        fieldSymbol.IsStatic,
+                        enclosingHidesField);
+                    var line = trivia.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+                    var location = $"{Path.GetFileName(document.FilePath ?? document.Name)}:{line}";
+                    if (ambiguous)
+                    {
+                        plan.AmbiguityMessage ??=
+                            $"Cannot update inactive preprocessor text at {location}: " +
+                            $"an unqualified use of '{bareFieldName}' cannot be classified as the field or as a local or parameter, so the uses cannot be rewritten safely.";
                         continue;
+                    }
 
-                    var edits = CollectInactiveIdentifierEdits(
-                        fragment, bareFieldName, newFieldName, containingType.Name, fieldSymbol.IsStatic);
                     if (edits.Count == 0)
                         continue;
 
-                    if (FragmentMentionsIdentifier(fragment, bareNewName) ||
-                        HasEnclosingLocalNamed(model, trivia.SpanStart, bareNewName))
+                    if (edits.Any(edit => !edit.IsQualified) &&
+                        (FragmentMentionsIdentifier(fragment, bareNewName) ||
+                         HasEnclosingLocalNamed(model, trivia.SpanStart, bareNewName)))
                     {
-                        var line = trivia.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
                         plan.NameCollisionMessage ??=
-                            $"Cannot update inactive preprocessor text at {Path.GetFileName(document.FilePath ?? document.Name)}:{line}: " +
+                            $"Cannot update inactive preprocessor text at {location}: " +
                             $"'{bareNewName}' is already declared or used there (or is a local or parameter in scope), so the rewritten use would bind to it instead.";
                         continue;
                     }
 
                     var builder = new System.Text.StringBuilder(original);
-                    foreach (var (span, replacement) in edits.OrderByDescending(edit => edit.Span.Start))
+                    foreach (var edit in edits.OrderByDescending(item => item.Span.Start))
                     {
-                        builder.Remove(span.Start, span.Length);
-                        builder.Insert(span.Start, replacement);
+                        builder.Remove(edit.Span.Start, edit.Span.Length);
+                        builder.Insert(edit.Span.Start, edit.Replacement);
                     }
 
                     plan.Edits.Add((document.Id, trivia, builder.ToString()));
@@ -1845,28 +1858,25 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
     /// unqualified or <c>this.</c> uses, plus <c>Type.foo</c> for a static
     /// field. Declarations, named-argument and tuple/pattern labels,
     /// object-initializer and anonymous-type member names, uses on any other
-    /// receiver, uses in nested types, and every use inside a member that
-    /// declares a local or parameter of the same name are skipped.
+    /// receiver, and uses in nested types are skipped. Qualified
+    /// <c>this.foo</c> (and <c>Type.foo</c> for a static field) are rewritten
+    /// even inside a member that declares a local or parameter of the same
+    /// name; unqualified uses in the scope of such a declaration (or of an
+    /// enclosing active local or parameter) are left unchanged. When an
+    /// unqualified use cannot be classified, <c>Ambiguous</c> is true and
+    /// no edits should be applied.
     /// </summary>
-    private static List<(TextSpan Span, string Replacement)> CollectInactiveIdentifierEdits(
+    private static (List<(TextSpan Span, string Replacement, bool IsQualified)> Edits, bool Ambiguous) CollectInactiveIdentifierEdits(
         InactiveFragment fragment,
         string bareFieldName,
         string replacement,
         string containingTypeName,
-        bool isStaticField)
+        bool isStaticField,
+        bool enclosingHidesField)
     {
-        var edits = new List<(TextSpan Span, string Replacement)>();
-        var hiddenUnits = new HashSet<SyntaxNode>();
-        foreach (var unit in fragment.Units)
-        {
-            if (unit.DescendantTokens().Any(token =>
-                    token.IsKind(SyntaxKind.IdentifierToken) &&
-                    token.ValueText == bareFieldName &&
-                    token.Parent is not (IdentifierNameSyntax or GenericNameSyntax)))
-            {
-                hiddenUnits.Add(unit);
-            }
-        }
+        var edits = new List<(TextSpan Span, string Replacement, bool IsQualified)>();
+        if (!TryGetHidingScopes(fragment, bareFieldName, out var hidingScopes))
+            return (edits, Ambiguous: true);
 
         foreach (var identifier in fragment.Root.DescendantNodes().OfType<IdentifierNameSyntax>())
         {
@@ -1879,21 +1889,248 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                 continue;
             }
 
-            if (fragment.Units.Any(unit => hiddenUnits.Contains(unit) && unit.Span.Contains(identifier.Span)))
+            var isQualified = IsQualifiedFieldUse(identifier, containingTypeName, isStaticField);
+            if (!isQualified && !IsFieldUseShape(identifier, containingTypeName, isStaticField))
                 continue;
 
-            if (!IsFieldUseShape(identifier, containingTypeName, isStaticField))
+            if (!isQualified &&
+                (enclosingHidesField || hidingScopes.Any(scope => scope.Contains(identifier.Span))))
+            {
                 continue;
+            }
 
             var start = identifier.Identifier.SpanStart - fragment.PrefixLength;
             var length = identifier.Identifier.Span.Length;
             if (start < 0 || identifier.Identifier.Text == replacement)
                 continue;
 
-            edits.Add((new TextSpan(start, length), replacement));
+            edits.Add((new TextSpan(start, length), replacement, isQualified));
         }
 
-        return edits;
+        return (edits, Ambiguous: false);
+    }
+
+    /// <summary>
+    /// True when the identifier is a <c>this.foo</c> access, or a
+    /// <c>Type.foo</c> access of a static field.
+    /// </summary>
+    private static bool IsQualifiedFieldUse(
+        IdentifierNameSyntax identifier, string containingTypeName, bool isStaticField)
+    {
+        return identifier.Parent is MemberAccessExpressionSyntax { Name: var name } access &&
+               name == identifier &&
+               (access.Expression is ThisExpressionSyntax ||
+                (isStaticField &&
+                 access.Expression is IdentifierNameSyntax { Identifier.ValueText: var typeName } &&
+                 typeName == containingTypeName));
+    }
+
+    /// <summary>
+    /// Collects the syntax spans in which <paramref name="name"/> is hidden by
+    /// a local, parameter, range variable or local function in the fragment.
+    /// Returns false when a declaration-like token of that name cannot be
+    /// classified, so the caller can refuse rather than guess.
+    /// </summary>
+    private static bool TryGetHidingScopes(InactiveFragment fragment, string name, out List<TextSpan> scopes)
+    {
+        scopes = GetHidingScopes(fragment.Root, name);
+        foreach (var token in fragment.Root.DescendantTokens())
+        {
+            if (!token.IsKind(SyntaxKind.IdentifierToken) || token.ValueText != name)
+                continue;
+
+            if (token.Parent is IdentifierNameSyntax or GenericNameSyntax)
+                continue;
+
+            if (IsNonHidingDeclarationToken(token))
+                continue;
+
+            if (!scopes.Any(scope => scope.Contains(token.Span)))
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Member names, type names, labels and similar declarations that do not
+    /// hide a field the way a local or parameter does.
+    /// </summary>
+    private static bool IsNonHidingDeclarationToken(SyntaxToken token)
+    {
+        return token.Parent is BaseTypeDeclarationSyntax
+            or DelegateDeclarationSyntax
+            or EnumMemberDeclarationSyntax
+            or MethodDeclarationSyntax
+            or ConstructorDeclarationSyntax
+            or DestructorDeclarationSyntax
+            or PropertyDeclarationSyntax
+            or EventDeclarationSyntax
+            or IndexerDeclarationSyntax
+            or OperatorDeclarationSyntax
+            or ConversionOperatorDeclarationSyntax
+            or LabeledStatementSyntax
+            or TypeParameterSyntax
+            or IncompleteMemberSyntax
+            or VariableDeclaratorSyntax
+        {
+            Parent: VariableDeclarationSyntax
+            {
+                Parent: FieldDeclarationSyntax or EventFieldDeclarationSyntax
+            }
+        };
+    }
+
+    /// <summary>
+    /// Scope spans of locals, parameters, range variables and local functions
+    /// named <paramref name="name"/> in <paramref name="root"/>.
+    /// </summary>
+    private static List<TextSpan> GetHidingScopes(SyntaxNode root, string name)
+    {
+        var scopes = new List<TextSpan>();
+
+        foreach (var parameter in root.DescendantNodes().OfType<ParameterSyntax>())
+        {
+            if (parameter.Identifier.ValueText != name)
+                continue;
+
+            var owner = parameter.Ancestors().FirstOrDefault(ancestor =>
+                ancestor is BaseMethodDeclarationSyntax
+                    or LocalFunctionStatementSyntax
+                    or AnonymousFunctionExpressionSyntax
+                    or IndexerDeclarationSyntax
+                    or TypeDeclarationSyntax);
+            if (owner != null)
+                scopes.Add(owner.Span);
+        }
+
+        foreach (var declarator in root.DescendantNodes().OfType<VariableDeclaratorSyntax>())
+        {
+            if (declarator.Identifier.ValueText != name)
+                continue;
+
+            if (declarator.Parent is not VariableDeclarationSyntax declaration)
+                continue;
+
+            if (declaration.Parent is FieldDeclarationSyntax or EventFieldDeclarationSyntax)
+                continue;
+
+            if (declaration.Parent is LocalDeclarationStatementSyntax local)
+            {
+                if (local.UsingKeyword.IsKind(SyntaxKind.UsingKeyword) && local.Parent != null)
+                {
+                    scopes.Add(TextSpan.FromBounds(declarator.SpanStart, local.Parent.Span.End));
+                }
+                else if (local.Parent != null)
+                {
+                    scopes.Add(local.Parent.Span);
+                }
+
+                continue;
+            }
+
+            var scoped = declaration.Parent switch
+            {
+                ForStatementSyntax forStatement => forStatement.Span,
+                UsingStatementSyntax usingStatement => usingStatement.Span,
+                FixedStatementSyntax fixedStatement => fixedStatement.Span,
+                _ => declaration.Parent?.Span
+            };
+            if (scoped is { } scope)
+                scopes.Add(scope);
+        }
+
+        foreach (var forEach in root.DescendantNodes().OfType<ForEachStatementSyntax>())
+        {
+            if (forEach.Identifier.ValueText == name)
+                scopes.Add(forEach.Span);
+        }
+
+        foreach (var catchClause in root.DescendantNodes().OfType<CatchClauseSyntax>())
+        {
+            if (catchClause.Declaration?.Identifier.ValueText == name)
+                scopes.Add(catchClause.Span);
+        }
+
+        foreach (var designation in root.DescendantNodes().OfType<SingleVariableDesignationSyntax>())
+        {
+            if (designation.Identifier.ValueText != name)
+                continue;
+
+            if (designation.FirstAncestorOrSelf<IfStatementSyntax>() is { } ifStatement &&
+                designation.Ancestors().Any(ancestor => ancestor == ifStatement.Condition ||
+                    (ifStatement.Statement != null && ancestor == ifStatement.Statement) ||
+                    (ifStatement.Else?.Statement != null && ancestor == ifStatement.Else.Statement)))
+            {
+                scopes.Add(ifStatement.Span);
+                continue;
+            }
+
+            if (designation.FirstAncestorOrSelf<ForEachVariableStatementSyntax>() is { } forEachVariable)
+            {
+                scopes.Add(forEachVariable.Span);
+                continue;
+            }
+
+            var block = designation.FirstAncestorOrSelf<BlockSyntax>();
+            var statement = designation.FirstAncestorOrSelf<StatementSyntax>();
+            scopes.Add(block?.Span ?? statement?.Span ?? designation.Span);
+        }
+
+        foreach (var fromClause in root.DescendantNodes().OfType<FromClauseSyntax>())
+        {
+            if (fromClause.Identifier.ValueText == name)
+            {
+                var query = fromClause.FirstAncestorOrSelf<QueryExpressionSyntax>();
+                scopes.Add(query?.Span ?? fromClause.Span);
+            }
+        }
+
+        foreach (var letClause in root.DescendantNodes().OfType<LetClauseSyntax>())
+        {
+            if (letClause.Identifier.ValueText == name)
+            {
+                var query = letClause.FirstAncestorOrSelf<QueryExpressionSyntax>();
+                scopes.Add(query?.Span ?? letClause.Span);
+            }
+        }
+
+        foreach (var joinClause in root.DescendantNodes().OfType<JoinClauseSyntax>())
+        {
+            if (joinClause.Identifier.ValueText == name)
+            {
+                var query = joinClause.FirstAncestorOrSelf<QueryExpressionSyntax>();
+                scopes.Add(query?.Span ?? joinClause.Span);
+            }
+        }
+
+        foreach (var intoClause in root.DescendantNodes().OfType<JoinIntoClauseSyntax>())
+        {
+            if (intoClause.Identifier.ValueText == name)
+            {
+                var query = intoClause.FirstAncestorOrSelf<QueryExpressionSyntax>();
+                scopes.Add(query?.Span ?? intoClause.Span);
+            }
+        }
+
+        foreach (var continuation in root.DescendantNodes().OfType<QueryContinuationSyntax>())
+        {
+            if (continuation.Identifier.ValueText == name)
+            {
+                var query = continuation.FirstAncestorOrSelf<QueryExpressionSyntax>();
+                scopes.Add(query?.Span ?? continuation.Span);
+            }
+        }
+
+        foreach (var localFunction in root.DescendantNodes().OfType<LocalFunctionStatementSyntax>())
+        {
+            if (localFunction.Identifier.ValueText != name)
+                continue;
+
+            scopes.Add(localFunction.Parent?.Span ?? localFunction.Span);
+        }
+
+        return scopes;
     }
 
     private static bool IsFieldUseShape(IdentifierNameSyntax identifier, string containingTypeName, bool isStaticField)
