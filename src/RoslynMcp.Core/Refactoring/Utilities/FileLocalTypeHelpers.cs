@@ -1,4 +1,7 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using RoslynMcp.Core.FileSystem;
 
 namespace RoslynMcp.Core.Refactoring.Utilities;
 
@@ -112,4 +115,72 @@ internal static class FileLocalTypeHelpers
 
         return null;
     }
+
+    /// <summary>
+    /// True when <paramref name="filePath"/> declares a file-local type with the same
+    /// source name and arity in the namespace where a new top-level type for
+    /// <paramref name="sourceType"/> would be placed. File-local types have mangled
+    /// metadata names, so GetTypeByMetadataName misses them, yet a same-file top-level
+    /// type of that name is CS9071 and an unqualified base-list reference in that file
+    /// binds to the file-local type. Nested source types are excluded: the new type is
+    /// nested beside them and shadows a top-level file-local type. #3323
+    /// </summary>
+    internal static async Task<bool> HasFileLocalTypeCollisionAsync(
+        Solution solution,
+        INamedTypeSymbol sourceType,
+        string newTypeName,
+        string? filePath,
+        CancellationToken cancellationToken)
+    {
+        if (sourceType.ContainingType != null || string.IsNullOrWhiteSpace(filePath))
+            return false;
+
+        var name = SyntaxIdentifierValidation.NormalizeIdentifier(newTypeName);
+        var arity = sourceType.Arity;
+        var namespaceName = NamespaceKey(sourceType.ContainingNamespace);
+        var wanted = PathResolver.GetPathComparisonKey(filePath);
+
+        foreach (var project in solution.Projects)
+        {
+            foreach (var document in project.Documents)
+            {
+                if (!string.Equals(
+                        PathResolver.GetPathComparisonKey(document.FilePath ?? string.Empty),
+                        wanted,
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var root = await document.GetSyntaxRootAsync(cancellationToken);
+                var model = await document.GetSemanticModelAsync(cancellationToken);
+                if (root == null || model == null)
+                    continue;
+
+                foreach (var declaration in root.DescendantNodes().Where(IsTypeDeclaration))
+                {
+                    if (model.GetDeclaredSymbol(declaration, cancellationToken) is not INamedTypeSymbol candidate ||
+                        !candidate.IsFileLocal ||
+                        candidate.ContainingType != null ||
+                        candidate.Arity != arity ||
+                        !string.Equals(candidate.Name, name, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(NamespaceKey(candidate.ContainingNamespace), namespaceName, StringComparison.Ordinal))
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsTypeDeclaration(SyntaxNode node) =>
+        node is BaseTypeDeclarationSyntax or DelegateDeclarationSyntax;
+
+
+    private static string NamespaceKey(INamespaceSymbol? ns) =>
+        ns == null || ns.IsGlobalNamespace ? string.Empty : ns.ToDisplayString();
 }
