@@ -247,6 +247,51 @@ public partial class MakeStaticOperationTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    private const string MakeStaticChainedConditionalExtensionReceiverSource = """
+        using System.Runtime.CompilerServices;
+        public static class Ext
+        {
+            public static string? ChkR(this string v, [CallerArgumentExpression(nameof(v))] string e = "")
+            {
+                System.Console.WriteLine("chkR: " + e);
+                return v;
+            }
+
+            public static string? OtherR(this string v) => v;
+        }
+        public class Calc { public string Name(int v) => v.ToString(); }
+        public class Shop
+        {
+            private readonly Calc _calc = new();
+            public void Run() => _calc.Name(3)?.ChkR()?.OtherR();
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MakeStatic_CallSiteInsideChainedConditionalExtensionReceiverCapturedByCallerArgumentExpression_Refuses(bool preview)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MakeStaticChainedConditionalExtensionReceiverSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new MakeStaticOperation(workspace.Context);
+        var span = FindSpan(MakeStaticChainedConditionalExtensionReceiverSource, "Name");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new MakeStaticParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            SymbolName = "Name",
+            Preview = preview
+        }));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
 }
 
 public partial class MakeNonStaticOperationTests
@@ -427,6 +472,55 @@ public partial class MakeNonStaticOperationTests
         var before = await File.ReadAllTextAsync(workspace.SourcePath);
         var operation = new MakeNonStaticOperation(workspace.Context);
         var span = FindSpan(MakeNonStaticConditionalExtensionReceiverSource, "Nm");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new MakeNonStaticParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            SymbolName = "Nm",
+            Preview = preview
+        }));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    private const string MakeNonStaticChainedConditionalExtensionReceiverSource = """
+        using System.Runtime.CompilerServices;
+        public static class Ext
+        {
+            public static string? ChkR(this string v, [CallerArgumentExpression(nameof(v))] string e = "")
+            {
+                System.Console.WriteLine("chkR: " + e);
+                return v;
+            }
+
+            public static string? OtherR(this string v) => v;
+        }
+        public class Calc
+        {
+            public static string Nm(int v) => v.ToString();
+            public void Run() { Calc.Nm(2)?.ChkR()?.OtherR(); }
+        }
+        public class Shop
+        {
+            private readonly Calc _calc = new();
+            public void Run() { Calc.Nm(3)?.ChkR()?.OtherR(); }
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MakeNonStatic_CallSiteInsideChainedConditionalExtensionReceiverCapturedByCallerArgumentExpression_Refuses(bool preview)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MakeNonStaticChainedConditionalExtensionReceiverSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new MakeNonStaticOperation(workspace.Context);
+        var span = FindSpan(MakeNonStaticChainedConditionalExtensionReceiverSource, "Nm");
 
         var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new MakeNonStaticParams
         {

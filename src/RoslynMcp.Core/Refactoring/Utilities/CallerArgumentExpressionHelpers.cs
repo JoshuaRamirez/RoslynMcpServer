@@ -138,6 +138,12 @@ internal static class CallerArgumentExpressionHelpers
                 case ElementAccessExpressionSyntax elementAccess:
                     current = SkipWrappersDown(elementAccess.Expression);
                     continue;
+                case ConditionalAccessExpressionSyntax conditional:
+                    // Chained null-conditional, for example x?.Ext()?.Other(): the
+                    // WhenNotNull side is itself a conditional access whose Expression
+                    // is the leading binding (.Ext()).
+                    current = SkipWrappersDown(conditional.Expression);
+                    continue;
                 default:
                     return null;
             }
