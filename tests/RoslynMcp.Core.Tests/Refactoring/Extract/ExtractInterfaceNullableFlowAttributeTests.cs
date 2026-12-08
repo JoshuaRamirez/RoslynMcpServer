@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
@@ -44,23 +45,99 @@ public class ExtractInterfaceNullableFlowAttributeTests
     [SkippableFact]
     public async Task ExtractInterface_CopiesNullableFlowAttributesOntoInterfaceMembers()
     {
-        await using var workspace = await TempWorkspace.CreateAsync(ExtractSource);
-        var result = await new ExtractInterfaceOperation(workspace.Context).ExecuteAsync(new ExtractInterfaceParams
-        {
-            SourceFile = workspace.SourcePath,
-            TypeName = "Cache",
-            InterfaceName = "ICache",
-            AddInterfaceToType = true,
-            SeparateFile = false
-        });
+        var iface = await ExtractInterfaceTextAsync(ExtractSource, "Cache", "ICache");
 
-        Assert.True(result.Success, result.Error?.Message);
-        var after = await File.ReadAllTextAsync(workspace.SourcePath);
-        var iface = after[after.IndexOf("interface ICache", StringComparison.Ordinal)..after.IndexOf("class Cache", StringComparison.Ordinal)];
-        Assert.Contains("NotNullWhen(true)", iface, StringComparison.Ordinal);
-        Assert.Contains("NotNullIfNotNull", iface, StringComparison.Ordinal);
-        Assert.Contains("AllowNull", iface, StringComparison.Ordinal);
-        Assert.Contains("DisallowNull", iface, StringComparison.Ordinal);
+        Assert.Equal("""
+            public interface ICache
+            {
+                bool TryGet(int key, [global::System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? value);
+                [return: global::System.Diagnostics.CodeAnalysis.NotNullIfNotNull("fallback")]
+                string? Find(int key, string? fallback);
+                [global::System.Diagnostics.CodeAnalysis.AllowNull]
+                string Label { get; set; }
+
+                void Put(int key, [global::System.Diagnostics.CodeAnalysis.DisallowNull] string? value);
+            }
+            """, iface);
+    }
+
+    [SkippableFact]
+    public async Task ExtractInterface_CopiesNullableFlowAttributesOntoIndexers()
+    {
+        const string source = """
+            using System.Diagnostics.CodeAnalysis;
+
+            public class Store
+            {
+                [AllowNull] public string this[long l] { get => "x"; set { } }
+                public string this[int i] { [return: MaybeNull] get; }
+            }
+            """;
+
+        var iface = await ExtractInterfaceTextAsync(source, "Store", "IStore");
+
+        Assert.Equal("""
+            public interface IStore
+            {
+                [global::System.Diagnostics.CodeAnalysis.AllowNull]
+                string this[long l] { get; set; }
+
+                string this[int i] {[return: global::System.Diagnostics.CodeAnalysis.MaybeNull]
+                    get; }
+            }
+            """, iface);
+    }
+
+    [SkippableFact]
+    public async Task ExtractInterface_CopiesGetterLevelReturnAttributeOntoAccessor()
+    {
+        const string source = """
+            using System.Diagnostics.CodeAnalysis;
+
+            public class Store
+            {
+                public string P3 { [return: MaybeNull] get; set; }
+            }
+            """;
+
+        var iface = await ExtractInterfaceTextAsync(source, "Store", "IStore");
+
+        Assert.Equal("""
+            public interface IStore
+            {
+                string P3 {[return: global::System.Diagnostics.CodeAnalysis.MaybeNull]
+                    get; set; }
+            }
+            """, iface);
+    }
+
+    [SkippableFact]
+    public async Task ExtractInterface_CopiesNullableFlowAttributesOnGenericMembers()
+    {
+        const string source = """
+            using System.Diagnostics.CodeAnalysis;
+
+            public class Box<T>
+            {
+                [MaybeNull] public T Current { get; set; }
+                public bool TryGet<U>(int k, [MaybeNullWhen(false)] out U value) { value = default; return false; }
+                [return: MaybeNull] public U Conv<U>(U u) => u;
+            }
+            """;
+
+        var iface = await ExtractInterfaceTextAsync(source, "Box", "IBox");
+
+        Assert.Equal("""
+            public interface IBox<T>
+            {
+                [global::System.Diagnostics.CodeAnalysis.MaybeNull]
+                T Current { get; set; }
+
+                bool TryGet<U>(int k, [global::System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out U value);
+                [return: global::System.Diagnostics.CodeAnalysis.MaybeNull]
+                U Conv<U>(U u);
+            }
+            """, iface);
     }
 
     [SkippableFact]
@@ -75,12 +152,58 @@ public class ExtractInterfaceNullableFlowAttributeTests
         });
 
         Assert.True(result.Success, result.Error?.Message);
-        var after = await File.ReadAllTextAsync(workspace.SourcePath);
-        var impl = after[after.IndexOf("class Cache", StringComparison.Ordinal)..];
-        Assert.Contains("NotNullWhen(true)", impl, StringComparison.Ordinal);
-        Assert.Contains("MaybeNull", impl, StringComparison.Ordinal);
-        Assert.Contains("DisallowNull", impl, StringComparison.Ordinal);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+        var impl = after[after.IndexOf("class Cache", StringComparison.Ordinal)..].Trim();
+
+        Assert.Equal("""
+            class Cache : ICache { 
+
+            public bool TryGet(int key, [global::System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? value)
+            {
+                throw new NotImplementedException();
+            }
+
+
+            [return: global::System.Diagnostics.CodeAnalysis.MaybeNull]
+            public string Peek()
+            {
+                throw new NotImplementedException();
+            }
+
+
+            public void Put([global::System.Diagnostics.CodeAnalysis.DisallowNull] string? value)
+            {
+                throw new NotImplementedException();
+            }
+            }
+            """, impl);
     }
+
+    private static async Task<string> ExtractInterfaceTextAsync(string source, string typeName, string interfaceName)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await new ExtractInterfaceOperation(workspace.Context).ExecuteAsync(new ExtractInterfaceParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = typeName,
+            InterfaceName = interfaceName,
+            AddInterfaceToType = true,
+            SeparateFile = false
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = Normalize(await File.ReadAllTextAsync(workspace.SourcePath));
+
+        // The generated interface is the declaration whose identifier is
+        // interfaceName; compare its exact text (targets and placement).
+        var root = CSharpSyntaxTree.ParseText(after).GetRoot();
+        var iface = root.DescendantNodes()
+            .OfType<InterfaceDeclarationSyntax>()
+            .Single(i => i.Identifier.ValueText == interfaceName);
+        return iface.ToFullString().Trim();
+    }
+
+    private static string Normalize(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);
 
     private sealed class TempWorkspace : IAsyncDisposable
     {
