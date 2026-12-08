@@ -198,6 +198,44 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
             }
         }
 
+        // Implicit DisposeAsync calls from await using and enumerator Dispose calls from foreach are
+        // not reported by SymbolFinder.FindCallersAsync; add them here so the same filters apply. #3363
+        foreach (var site in await ImplicitDisposeSiteFinder.FindAsync(symbol, Context.Solution, cancellationToken))
+        {
+            // Same calling-symbol mapping as Roslyn's own callers (accessor -> property / indexer /
+            // event, lambda -> enclosing member), so CallerName and the filters match explicit calls.
+            var siteCaller = DeclaringSiteSymbol.ResolveCallingSymbol(site.EnclosingSymbol);
+            if (siteCaller == null || !callingSymbolFilter.Matches(siteCaller))
+                continue;
+
+            var siteLineSpan = site.Location.GetLineSpan();
+            var siteFile = site.Document.FilePath ?? siteLineSpan.Path;
+            if (candidates.Any(c => c.Line == siteLineSpan.StartLinePosition.Line + 1 &&
+                                    c.Column == siteLineSpan.StartLinePosition.Character + 1 &&
+                                    string.Equals(c.File, siteFile, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            if (callerFileKey != null &&
+                !string.Equals(PathResolver.GetPathComparisonKey(siteFile), callerFileKey, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (projectScope != null && !projectScope.Contains(site.Document.Id.ProjectId))
+                continue;
+
+            if (namespaceScope != null
+                && !await namespaceScope.ContainsAsync(
+                    site.Location.SourceTree, site.Document, site.Location.SourceSpan.Start, cancellationToken))
+                continue;
+
+            totalCount++;
+            candidates.Add((site.Location, siteCaller, siteFile, siteLineSpan.StartLinePosition.Line + 1,
+                siteLineSpan.StartLinePosition.Character + 1, siteCaller.ToDisplayString()));
+        }
+
         // Implicit op_True / op_False invocations have no token, so SymbolFinder misses them; add the
         // enclosing member of each implicit site as a caller, through the same filters (#3362).
         if (ImplicitTrueFalseOperatorUsages.IsTrueOrFalseOperator(symbol))
@@ -213,21 +251,11 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
 
                 var enclosing = await implicitSiteResolver.GetEnclosingSymbolAsync(
                     implicitLocation.SourceTree, implicitDocument, implicitLocation.SourceSpan.Start, cancellationToken);
-                // Look through lambdas / anonymous methods to the declaring member (or field / property
-                // initializer), as SymbolFinder reports ordinary calls; local functions stay their own
-                // calling symbol, matching the regular find_callers path.
-                while (enclosing is IMethodSymbol { MethodKind: MethodKind.AnonymousFunction })
-                    enclosing = enclosing.ContainingSymbol;
-                // A property / indexer / event accessor body is attributed to the property or event.
-                if (enclosing is IMethodSymbol
-                    {
-                        MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd
-                            or MethodKind.EventRemove,
-                        AssociatedSymbol: IPropertySymbol or IEventSymbol
-                    } accessor)
-                    enclosing = accessor.AssociatedSymbol;
-                if (enclosing == null) continue;
-                var callingSymbol = DeclaringSiteSymbol.AssociateSynthesizedBackingField(enclosing) ?? enclosing;
+                // Same calling-symbol mapping as Roslyn's own callers and the implicit Dispose sites above
+                // (lambda -> enclosing member, accessor incl. event raise -> property / event, backing
+                // field -> property / event); local functions stay their own calling symbol.
+                var callingSymbol = DeclaringSiteSymbol.ResolveCallingSymbol(enclosing);
+                if (callingSymbol == null) continue;
                 if (!callingSymbolFilter.Matches(callingSymbol)) continue;
 
                 var lineSpan = implicitLocation.GetLineSpan();
