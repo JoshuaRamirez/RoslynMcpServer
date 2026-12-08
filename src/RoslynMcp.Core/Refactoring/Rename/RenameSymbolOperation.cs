@@ -131,6 +131,16 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                 $"Cannot rename '{symbol.Name}' to '{@params.NewName}' because a symbol with that name already exists in the same scope.");
         }
 
+        // An extension method renamed onto an instance member of its
+        // receiver type: method-group and ?. uses silently rebind to the
+        // instance member (#3314).
+        if (ExtensionRenameConflictsWithReceiverMember(symbol, @params.NewName))
+        {
+            throw new RefactoringException(
+                ErrorCodes.NameConflictScope,
+                $"Cannot rename extension method '{symbol.Name}' to '{@params.NewName}' because the receiver type or one of its base types has an instance member named '{@params.NewName}'; method-group and '?.' uses would silently bind to it.");
+        }
+
         // Find all references before rename
         var references = await ReferenceTracker.FindAllReferencesAsync(symbol, cancellationToken);
 
@@ -627,6 +637,9 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         if (HasSimpleNameConflict(symbol, @params.NewName))
             return (null, null);
 
+        if (ExtensionRenameConflictsWithReceiverMember(symbol, @params.NewName))
+            return (null, null);
+
         // When renameFile is requested for a type whose file matches the type
         // name, colliding destinations skip the entire symbol rewrite (not just
         // the physical move) so we never leave newName in the old-named file.
@@ -731,6 +744,61 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
 
         foreach (var overload in method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>())
             renamedSymbols.Add(overload);
+    }
+
+    /// <summary>
+    /// True when <paramref name="symbol"/> is an extension method and the
+    /// receiver type (first parameter), one of its base types, or an
+    /// implemented interface declares an instance member named
+    /// <paramref name="newName"/>. Instance members win over extension
+    /// methods in member lookup, so method-group and conditional-access
+    /// uses would rebind (#3314).
+    /// </summary>
+    internal static bool ExtensionRenameConflictsWithReceiverMember(ISymbol symbol, string newName)
+    {
+        if (symbol is not IMethodSymbol { IsExtensionMethod: true } method || method.Parameters.Length == 0)
+            return false;
+
+        newName = SyntaxIdentifierValidation.NormalizeIdentifier(newName);
+        var receiver = method.Parameters[0].Type;
+        if (receiver is ITypeParameterSymbol typeParameter)
+        {
+            foreach (var constraint in typeParameter.ConstraintTypes)
+            {
+                if (TypeOrBasesHaveInstanceMember(constraint, newName))
+                    return true;
+            }
+
+            return false;
+        }
+
+        return TypeOrBasesHaveInstanceMember(receiver, newName);
+    }
+
+    private static bool TypeOrBasesHaveInstanceMember(ITypeSymbol type, string newName)
+    {
+        var seen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+        var pending = new Stack<ITypeSymbol>();
+        pending.Push(type);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (!seen.Add(current))
+                continue;
+
+            foreach (var member in current.GetMembers(newName))
+            {
+                if (!member.IsStatic)
+                    return true;
+            }
+
+            if (current.BaseType != null)
+                pending.Push(current.BaseType);
+            foreach (var iface in current.Interfaces)
+                pending.Push(iface);
+        }
+
+        return false;
     }
 
     /// <summary>
