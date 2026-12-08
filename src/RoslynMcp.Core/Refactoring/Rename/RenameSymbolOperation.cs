@@ -158,13 +158,28 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
             }
         }
 
-        // Perform the rename
-        var newSolution = await Renamer.RenameSymbolAsync(
-            Context.Solution,
-            symbol,
-            options,
-            @params.NewName,
-            cancellationToken);
+        // Perform the rename. A C# 12 alias-any-type using alias (tuple / array / pointer target)
+        // is not followed by Renamer, so its uses are rewritten by AliasAnyTypeRenamer (#3317).
+        Solution newSolution;
+        int? aliasReferencesUpdated = null;
+        if (symbol is IAliasSymbol aliasSymbol && AliasAnyTypeRenamer.AppliesTo(aliasSymbol))
+        {
+            (newSolution, var aliasReferences) = await AliasAnyTypeRenamer.RenameAsync(
+                Context.Solution,
+                aliasSymbol,
+                @params.NewName,
+                cancellationToken);
+            aliasReferencesUpdated = aliasReferences;
+        }
+        else
+        {
+            newSolution = await Renamer.RenameSymbolAsync(
+                Context.Solution,
+                symbol,
+                options,
+                @params.NewName,
+                cancellationToken);
+        }
 
         if (!@params.RenameImplementations && interfaceMembersToPreserve.Count > 0)
         {
@@ -249,7 +264,7 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
             operationId,
             changes,
             CreateSymbolInfo(symbol, @params.NewName, document.FilePath, fileRenameSucceeded ? renamedFile : null),
-            references.TotalReferenceCount,
+            aliasReferencesUpdated ?? references.TotalReferenceCount,
             0);
 
         // Include warning in result if file rename failed
