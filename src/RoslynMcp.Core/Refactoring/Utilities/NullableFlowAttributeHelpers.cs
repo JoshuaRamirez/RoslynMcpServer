@@ -58,6 +58,56 @@ internal static class NullableFlowAttributeHelpers
         return syntax.WithAccessorList(WithGetterReturnAttributes(syntax.AccessorList, property, scope));
     }
 
+    /// <summary>
+    /// Copies the nullable flow attributes of a wrapped backing field
+    /// (<c>[MaybeNull]</c>, <c>[NotNull]</c>, <c>[AllowNull]</c>,
+    /// <c>[DisallowNull]</c>) onto the property generated over it, so the
+    /// property keeps the field's null contract (#3354).
+    /// </summary>
+    internal static PropertyDeclarationSyntax WithFieldNullableFlowAttributes(
+        PropertyDeclarationSyntax syntax,
+        IFieldSymbol field)
+    {
+        var lists = new List<AttributeListSyntax>();
+        foreach (var data in field.GetAttributes())
+        {
+            if (!IsFlowAttribute(data, "MaybeNullAttribute", "NotNullAttribute", "AllowNullAttribute", "DisallowNullAttribute"))
+                continue;
+
+            var attribute = TryCreateAttribute(data, default);
+            if (attribute != null)
+                lists.Add(SyntaxFactory.AttributeList(SyntaxFactory.SingletonSeparatedList(attribute)));
+        }
+
+        if (lists.Count == 0)
+            return syntax;
+
+        // Put each copied attribute on its own line and repeat the property's
+        // indentation in front of the declaration that follows.
+        var indent = syntax.GetLeadingTrivia()
+            .Reverse()
+            .TakeWhile(trivia => trivia.IsKind(SyntaxKind.WhitespaceTrivia))
+            .Reverse()
+            .ToList();
+        for (var i = 0; i < lists.Count; i++)
+        {
+            lists[i] = lists[i]
+                .WithLeadingTrivia(i == 0 ? lists[i].GetLeadingTrivia() : indent)
+                .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed);
+        }
+
+        var withAttributes = syntax.WithAttributeLists(syntax.AttributeLists.AddRange(lists));
+        var declarationToken = withAttributes.AttributeLists[^1].GetLastToken().GetNextToken();
+        if (declarationToken != default && !declarationToken.LeadingTrivia.Any(t => t.IsKind(SyntaxKind.WhitespaceTrivia)))
+        {
+            withAttributes = withAttributes.ReplaceToken(
+                declarationToken,
+                declarationToken.WithLeadingTrivia(declarationToken.LeadingTrivia.AddRange(indent)));
+        }
+
+        return withAttributes;
+    }
+
     internal static IndexerDeclarationSyntax WithNullableFlowAttributes(
         IndexerDeclarationSyntax syntax,
         IPropertySymbol indexer,
