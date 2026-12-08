@@ -192,9 +192,10 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
         // so the same filters apply. #3428
         foreach (var site in await CollectionSpreadEnumeratorSiteFinder.FindAsync(symbol, Context.Solution, cancellationToken))
         {
-            var siteCaller = site.EnclosingSymbol == null
-                ? null
-                : DeclaringSiteSymbol.AssociateSynthesizedBackingField(site.EnclosingSymbol) ?? site.EnclosingSymbol;
+            // Same calling symbol Roslyn's FindCallersAsync reports: out of lambdas / anonymous
+            // methods to the member, accessors to their property / indexer / event, backing fields
+            // to their property / event; the filters judge that symbol.
+            var siteCaller = DeclaringSiteSymbol.ResolveCallingSymbol(site.EnclosingSymbol);
             if (siteCaller == null || !callingSymbolFilter.Matches(siteCaller))
                 continue;
 

@@ -60,6 +60,42 @@ internal static class DeclaringSiteSymbol
         TryAssociateSynthesizedBackingField(symbol) ?? symbol;
 
     /// <summary>
+    /// The calling symbol <c>find_callers</c> reports for a call site whose enclosing symbol (from
+    /// <c>SemanticModel.GetEnclosingSymbol</c>) is <paramref name="enclosingSymbol"/>. Mirrors
+    /// how Roslyn's <c>SymbolFinder.FindCallersAsync</c> picks <c>CallingSymbol</c>
+    /// (<c>ReferenceLocationExtensions.GetEnclosingMethodOrPropertyOrField</c>): walk out through
+    /// lambdas / anonymous methods to the containing member (a local function stays its own calling
+    /// symbol); a property / indexer / event accessor maps to its associated property, indexer, or
+    /// event; a field or property is returned as-is. A compiler-synthesized auto-property /
+    /// field-like event backing field is then associated to its property or event, as on the normal
+    /// <c>find_callers</c> path. Used for implicit <c>Dispose</c> / <c>DisposeAsync</c> sites that
+    /// Roslyn's caller search does not report (#3363).
+    /// </summary>
+    public static ISymbol? ResolveCallingSymbol(ISymbol? enclosingSymbol)
+    {
+        for (var current = enclosingSymbol; current != null; current = current.ContainingSymbol)
+        {
+            if (current.Kind is SymbolKind.Field or SymbolKind.Property)
+                return AssociateSynthesizedBackingField(current);
+
+            if (current is IMethodSymbol method)
+            {
+                if (IsAccessor(method))
+                    return method.AssociatedSymbol;
+
+                if (method.MethodKind != MethodKind.AnonymousFunction)
+                    return method;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsAccessor(IMethodSymbol method) =>
+        method.MethodKind is MethodKind.PropertyGet or MethodKind.PropertySet
+            or MethodKind.EventAdd or MethodKind.EventRemove or MethodKind.EventRaise;
+
+    /// <summary>
     /// Whether <paramref name="method"/> is the compiler-synthesized entry point for top-level
     /// statements (<c>&lt;Main&gt;$</c>), which reports a <c>private</c> accessibility no source
     /// declaration gave it. Roslyn does not mark it <see cref="ISymbol.IsImplicitlyDeclared"/> (the

@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.FindSymbols;
 
 namespace RoslynMcp.Core.Query.Utilities;
 
@@ -9,9 +10,24 @@ namespace RoslynMcp.Core.Query.Utilities;
 /// through a C# 12 collection-expression spread (<c>..</c>), which Roslyn's
 /// <c>SymbolFinder.FindReferencesAsync</c> / <c>FindCallersAsync</c> do not report.
 /// Foreach sites for the same members are already reported by Roslyn and are not added here. #3428
+/// <list type="bullet">
+/// <item>The enumerator members are bound by the compiler: a speculative
+/// <c>foreach (var _ in operand)</c> at the spread position, read with
+/// <c>GetForEachStatementInfo</c>, so instance, extension (with the usings in scope, source or
+/// metadata), and interface pattern lookup match what the compiler picks.</item>
+/// <item>A spread whose operand the compiler copies instead of enumerating is skipped: an array
+/// always, and <c>Span&lt;T&gt;</c> / <c>ReadOnlySpan&lt;T&gt;</c> / <c>List&lt;T&gt;</c> /
+/// <c>ImmutableArray&lt;T&gt;</c> unless the target collection is built with <c>Add</c>
+/// (verified against the IL the .NET 9 SDK emits).</item>
+/// <item>The target matches the bound member through the same inheritance hierarchy Roslyn's
+/// reference search cascades through: up to overridden and implemented interface members, and down
+/// to overrides and implementations.</item>
+/// </list>
 /// </summary>
 internal static class CollectionSpreadEnumeratorSiteFinder
 {
+    private const string SpeculativeItemName = "__roslynMcpSpreadItem";
+
     internal sealed record SpreadEnumeratorSite(Document Document, Location Location, ISymbol? EnclosingSymbol);
 
     internal static async Task<IReadOnlyList<SpreadEnumeratorSite>> FindAsync(
@@ -23,6 +39,12 @@ internal static class CollectionSpreadEnumeratorSiteFinder
         if (!IsEnumeratorPatternTarget(target))
             return sites;
 
+        // A Current getter is matched through its property; Current is bound as a property.
+        var member = target is IMethodSymbol { AssociatedSymbol: IPropertySymbol { Name: "Current" } property }
+            ? property
+            : target;
+        var targets = await GetHierarchyAsync(member, solution, cancellationToken);
+
         var seen = new HashSet<(string Path, int Start)>();
         foreach (var project in solution.Projects)
         {
@@ -33,14 +55,17 @@ internal static class CollectionSpreadEnumeratorSiteFinder
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var root = await document.GetSyntaxRootAsync(cancellationToken);
+                if (root == null || !root.DescendantNodes().OfType<SpreadElementSyntax>().Any())
+                    continue;
+
                 var model = await document.GetSemanticModelAsync(cancellationToken);
-                if (root == null || model == null)
+                if (model == null)
                     continue;
 
                 foreach (var spread in root.DescendantNodes().OfType<SpreadElementSyntax>())
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (!SpreadBindsTarget(model, spread, target, cancellationToken))
+                    if (!SpreadBindsTarget(model, spread, targets, cancellationToken))
                         continue;
 
                     var location = spread.OperatorToken.GetLocation();
@@ -68,258 +93,204 @@ internal static class CollectionSpreadEnumeratorSiteFinder
         if (method.Name is "GetEnumerator" or "MoveNext")
             return true;
 
-        return method.AssociatedSymbol is IPropertySymbol { Name: "Current" }
-            || method.Name == "get_Current";
+        return method.AssociatedSymbol is IPropertySymbol { Name: "Current" };
     }
 
     private static bool SpreadBindsTarget(
         SemanticModel model,
         SpreadElementSyntax spread,
-        ISymbol target,
+        HashSet<ISymbol> targets,
         CancellationToken cancellationToken)
     {
-        var operandType = model.GetTypeInfo(spread.Expression, cancellationToken).Type;
-        if (operandType == null || operandType.TypeKind == TypeKind.Error || operandType.TypeKind == TypeKind.Pointer)
+        if (!OperandIsEnumerated(model, spread, cancellationToken))
             return false;
 
-        var compilation = model.Compilation;
-        var getEnumerator = BindGetEnumerator(compilation, operandType, cancellationToken);
-        if (getEnumerator == null)
+        var info = BindSpreadAsForEach(model, spread);
+        if (info == null)
             return false;
 
-        if (target is IMethodSymbol && SameMethod(getEnumerator, target))
-            return true;
+        return Matches(info.Value.GetEnumeratorMethod, targets)
+            || Matches(info.Value.MoveNextMethod, targets)
+            || Matches(info.Value.CurrentProperty, targets)
+            || Matches(info.Value.CurrentProperty?.GetMethod, targets);
+    }
 
-        var enumeratorType = getEnumerator.ReturnType;
-        if (enumeratorType.TypeKind == TypeKind.Error)
+    private static bool Matches(ISymbol? bound, HashSet<ISymbol> targets)
+    {
+        if (bound == null)
             return false;
 
-        var moveNext = BindMoveNext(enumeratorType);
-        if (moveNext != null && target is IMethodSymbol && SameMethod(moveNext, target))
-            return true;
+        if (bound is IMethodSymbol { ReducedFrom: { } reducedFrom })
+            bound = reducedFrom;
 
-        var current = BindCurrent(enumeratorType);
-        return current != null && SamePropertyOrGetter(current, target);
-    }
-
-    private static IMethodSymbol? BindGetEnumerator(
-        Compilation compilation,
-        ITypeSymbol type,
-        CancellationToken cancellationToken)
-    {
-        for (var current = type; current != null; current = current.BaseType)
-        {
-            var instance = FirstPublicInstanceMethod(current, "GetEnumerator", requireBool: false);
-            if (instance != null && compilation.IsSymbolAccessibleWithin(instance, compilation.Assembly))
-                return instance;
-        }
-
-        var enumerable = FindEnumerable(type);
-        if (enumerable != null)
-        {
-            var interfaceMethod = FirstPublicInstanceMethod(enumerable, "GetEnumerator", requireBool: false);
-            if (interfaceMethod != null)
-                return interfaceMethod;
-        }
-
-        return BindExtensionGetEnumerator(compilation, type, cancellationToken);
-    }
-
-    private static IMethodSymbol? BindExtensionGetEnumerator(
-        Compilation compilation,
-        ITypeSymbol type,
-        CancellationToken cancellationToken)
-    {
-        var candidates = new List<(IMethodSymbol Method, bool Identity)>();
-        foreach (var symbol in compilation.GetSymbolsWithName("GetEnumerator", SymbolFilter.Member, cancellationToken))
-        {
-            if (symbol is not IMethodSymbol method || !method.IsExtensionMethod || method.Parameters.Length == 0)
-                continue;
-            if (method.DeclaredAccessibility != Accessibility.Public)
-                continue;
-            if (method.Parameters.Skip(1).Any(p => !p.IsOptional && !p.IsParams))
-                continue;
-            if (!compilation.IsSymbolAccessibleWithin(method, compilation.Assembly))
-                continue;
-
-            var conversion = compilation.ClassifyConversion(type, method.Parameters[0].Type);
-            if (!conversion.Exists || !conversion.IsImplicit)
-                continue;
-
-            candidates.Add((method, conversion.IsIdentity));
-        }
-
-        if (candidates.Count == 0)
-            return null;
-        if (candidates.Count == 1)
-            return candidates[0].Method;
-
-        return candidates
-            .OrderByDescending(c => c.Identity)
-            .ThenBy(c => c.Method.Parameters[0].Type, TypeSpecificityComparer.Instance)
-            .First().Method;
-    }
-
-    private static INamedTypeSymbol? FindEnumerable(ITypeSymbol type)
-    {
-        if (type is INamedTypeSymbol self)
-        {
-            if (self.OriginalDefinition.SpecialType == SpecialType.System_Collections_Generic_IEnumerable_T
-                || self.SpecialType == SpecialType.System_Collections_IEnumerable)
-            {
-                return self;
-            }
-        }
-
-        INamedTypeSymbol? generic = null;
-        INamedTypeSymbol? nongeneric = null;
-        foreach (var iface in type.AllInterfaces)
-        {
-            if (generic == null && iface.OriginalDefinition.SpecialType == SpecialType.System_Collections_Generic_IEnumerable_T)
-                generic = iface;
-            else if (nongeneric == null && iface.SpecialType == SpecialType.System_Collections_IEnumerable)
-                nongeneric = iface;
-        }
-
-        return generic ?? nongeneric;
-    }
-
-    private static IMethodSymbol? BindMoveNext(ITypeSymbol enumeratorType)
-    {
-        for (var current = enumeratorType; current != null; current = current.BaseType)
-        {
-            var method = FirstPublicInstanceMethod(current, "MoveNext", requireBool: true);
-            if (method != null)
-                return method;
-        }
-
-        foreach (var iface in enumeratorType.AllInterfaces)
-        {
-            var method = FirstPublicInstanceMethod(iface, "MoveNext", requireBool: true);
-            if (method != null)
-                return method;
-        }
-
-        return null;
-    }
-
-    private static IPropertySymbol? BindCurrent(ITypeSymbol enumeratorType)
-    {
-        for (var current = enumeratorType; current != null; current = current.BaseType)
-        {
-            var property = FirstPublicInstanceProperty(current, "Current");
-            if (property != null)
-                return property;
-        }
-
-        foreach (var iface in enumeratorType.AllInterfaces)
-        {
-            var property = FirstPublicInstanceProperty(iface, "Current");
-            if (property != null)
-                return property;
-        }
-
-        return null;
-    }
-
-    private static IMethodSymbol? FirstPublicInstanceMethod(ITypeSymbol type, string name, bool requireBool)
-    {
-        foreach (var member in type.GetMembers(name).OfType<IMethodSymbol>())
-        {
-            if (member.IsStatic || member.DeclaredAccessibility != Accessibility.Public)
-                continue;
-            if (member.Parameters.Any(p => !p.IsOptional && !p.IsParams))
-                continue;
-            if (requireBool && member.ReturnType.SpecialType != SpecialType.System_Boolean)
-                continue;
-            return member;
-        }
-
-        return null;
-    }
-
-    private static IPropertySymbol? FirstPublicInstanceProperty(ITypeSymbol type, string name)
-    {
-        foreach (var member in type.GetMembers(name).OfType<IPropertySymbol>())
-        {
-            if (member.IsStatic || member.DeclaredAccessibility != Accessibility.Public)
-                continue;
-            if (member.Parameters.Length != 0)
-                continue;
-            return member;
-        }
-
-        return null;
-    }
-
-    private static bool SameMethod(IMethodSymbol bound, ISymbol target)
-    {
-        if (target is not IMethodSymbol method)
-            return false;
-
-        if (SymbolEqualityComparer.Default.Equals(bound, method)
-            || SymbolEqualityComparer.Default.Equals(bound.OriginalDefinition, method.OriginalDefinition))
-        {
-            return true;
-        }
-
-        var boundUnreduced = bound.ReducedFrom ?? bound;
-        var targetUnreduced = method.ReducedFrom ?? method;
-        return SymbolEqualityComparer.Default.Equals(boundUnreduced, targetUnreduced)
-            || SymbolEqualityComparer.Default.Equals(boundUnreduced.OriginalDefinition, targetUnreduced.OriginalDefinition);
-    }
-
-    private static bool SamePropertyOrGetter(IPropertySymbol bound, ISymbol target)
-    {
-        if (target is IPropertySymbol property)
-        {
-            return SymbolEqualityComparer.Default.Equals(bound, property)
-                || SymbolEqualityComparer.Default.Equals(bound.OriginalDefinition, property.OriginalDefinition);
-        }
-
-        return bound.GetMethod != null && SameMethod(bound.GetMethod, target);
+        return targets.Contains(bound.OriginalDefinition);
     }
 
     /// <summary>
-    /// Sorts types so a more specific first-parameter type (derived, or the operand itself) wins
-    /// when several extension <c>GetEnumerator</c> methods are applicable.
+    /// Binds the spread operand the way the compiler binds a spread: as the collection of a
+    /// <c>foreach</c> at the spread position. A statement is speculated where a statement can
+    /// appear; in an expression-bodied member or a field / property / parameter initializer the
+    /// <c>foreach</c> is speculated inside a lambda so the same scope (usings, locals, parameters)
+    /// applies.
     /// </summary>
-    private sealed class TypeSpecificityComparer : IComparer<ITypeSymbol>
+    private static ForEachStatementInfo? BindSpreadAsForEach(SemanticModel model, SpreadElementSyntax spread)
     {
-        internal static readonly TypeSpecificityComparer Instance = new();
+        var position = spread.SpanStart;
+        var statement = CreateForEach(spread);
+        if (model.TryGetSpeculativeSemanticModel(position, statement, out var statementModel))
+            return statementModel.GetForEachStatementInfo(statement);
 
-        public int Compare(ITypeSymbol? x, ITypeSymbol? y)
+        if (spread.FirstAncestorOrSelf<ArrowExpressionClauseSyntax>() != null)
         {
-            if (ReferenceEquals(x, y) || SymbolEqualityComparer.Default.Equals(x, y))
-                return 0;
-            if (x == null)
-                return 1;
-            if (y == null)
-                return -1;
-            if (InheritsOrImplements(x, y))
-                return -1;
-            if (InheritsOrImplements(y, x))
-                return 1;
-            return StringComparer.Ordinal.Compare(x.ToDisplayString(), y.ToDisplayString());
+            var arrow = SyntaxFactory.ArrowExpressionClause(WrapInLambda(spread));
+            if (model.TryGetSpeculativeSemanticModel(position, arrow, out var arrowModel))
+                return arrowModel.GetForEachStatementInfo(arrow.DescendantNodes().OfType<ForEachStatementSyntax>().First());
         }
 
-        private static bool InheritsOrImplements(ITypeSymbol derived, ITypeSymbol baseType)
-        {
-            for (var current = derived.BaseType; current != null; current = current.BaseType)
-            {
-                if (SymbolEqualityComparer.Default.Equals(current, baseType)
-                    || SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, baseType.OriginalDefinition))
-                    return true;
-            }
+        var initializer = SyntaxFactory.EqualsValueClause(WrapInLambda(spread));
+        if (model.TryGetSpeculativeSemanticModel(position, initializer, out var initializerModel))
+            return initializerModel.GetForEachStatementInfo(initializer.DescendantNodes().OfType<ForEachStatementSyntax>().First());
 
-            foreach (var iface in derived.AllInterfaces)
-            {
-                if (SymbolEqualityComparer.Default.Equals(iface, baseType)
-                    || SymbolEqualityComparer.Default.Equals(iface.OriginalDefinition, baseType.OriginalDefinition))
-                    return true;
-            }
+        return null;
+    }
 
+    private static ExpressionSyntax WrapInLambda(SpreadElementSyntax spread) =>
+        SyntaxFactory.ObjectCreationExpression(SyntaxFactory.ParseTypeName("global::System.Action"))
+            .WithArgumentList(SyntaxFactory.ArgumentList(SyntaxFactory.SingletonSeparatedList(
+                SyntaxFactory.Argument(SyntaxFactory.ParenthesizedLambdaExpression()
+                    .WithBlock(SyntaxFactory.Block(CreateForEach(spread)))))));
+
+    private static ForEachStatementSyntax CreateForEach(SpreadElementSyntax spread) =>
+        SyntaxFactory.ForEachStatement(
+            SyntaxFactory.IdentifierName("var"),
+            SyntaxFactory.Identifier(SpeculativeItemName),
+            SyntaxFactory.ParenthesizedExpression(spread.Expression.WithoutTrivia()),
+            SyntaxFactory.Block());
+
+    /// <summary>
+    /// Whether the compiler enumerates the spread operand (calls GetEnumerator / MoveNext / Current)
+    /// rather than copying it. Checked against the IL the .NET 9 SDK (Roslyn 4.12+) emits: an array
+    /// operand is never enumerated (span copy, <c>ToArray</c>, or an indexed loop); a
+    /// <c>Span&lt;T&gt;</c>, <c>ReadOnlySpan&lt;T&gt;</c>, <c>List&lt;T&gt;</c> (via
+    /// <c>CollectionsMarshal.AsSpan</c>), or <c>ImmutableArray&lt;T&gt;</c> operand is copied as a
+    /// span (<c>CopyTo</c> / <c>ToArray</c>) unless the target collection is built element by element
+    /// with <c>Add</c>, where it is enumerated. Every other operand is enumerated.
+    /// </summary>
+    private static bool OperandIsEnumerated(SemanticModel model, SpreadElementSyntax spread, CancellationToken cancellationToken)
+    {
+        var operandType = model.GetTypeInfo(spread.Expression, cancellationToken).Type;
+        if (operandType == null || operandType.TypeKind is TypeKind.Error or TypeKind.Pointer)
             return false;
+        if (operandType is IArrayTypeSymbol)
+            return false;
+        if (!IsSpanCopyable(operandType))
+            return true;
+
+        var collection = spread.Parent as CollectionExpressionSyntax;
+        var targetType = collection == null ? null : model.GetTypeInfo(collection, cancellationToken).ConvertedType;
+        return IsBuiltWithAdd(targetType);
+    }
+
+    private static bool IsSpanCopyable(ITypeSymbol type) =>
+        type is INamedTypeSymbol { IsGenericType: true } named
+        && named.OriginalDefinition.ToDisplayString() is
+            "System.Span<T>" or "System.ReadOnlySpan<T>" or "System.Collections.Generic.List<T>"
+            or "System.Collections.Immutable.ImmutableArray<T>";
+
+    private static bool IsBuiltWithAdd(ITypeSymbol? target)
+    {
+        if (target == null || target.TypeKind is TypeKind.Error or TypeKind.Array or TypeKind.Interface)
+            return false;
+        if (target is INamedTypeSymbol { IsGenericType: true } named
+            && named.OriginalDefinition.ToDisplayString() is
+                "System.Span<T>" or "System.ReadOnlySpan<T>" or "System.Collections.Generic.List<T>")
+        {
+            return false;
+        }
+
+        return !target.GetAttributes().Any(a =>
+            a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.CollectionBuilderAttribute");
+    }
+
+    /// <summary>
+    /// The target plus every member Roslyn's reference search cascades to for it: walking up through
+    /// overridden members and implemented interface members (implicit and explicit), and down
+    /// through overrides and implementations. Up and down do not mix, so a sibling implementation of
+    /// the same interface member is not included. Compared by <c>OriginalDefinition</c>.
+    /// </summary>
+    private static async Task<HashSet<ISymbol>> GetHierarchyAsync(
+        ISymbol member,
+        Solution solution,
+        CancellationToken cancellationToken)
+    {
+        var root = member.OriginalDefinition;
+        var set = new HashSet<ISymbol>(SymbolEqualityComparer.Default) { root };
+
+        var up = new Stack<ISymbol>([root]);
+        while (up.TryPop(out var current))
+        {
+            foreach (var baseMember in BaseMembers(current))
+            {
+                if (set.Add(baseMember.OriginalDefinition))
+                    up.Push(baseMember.OriginalDefinition);
+            }
+        }
+
+        if (root.IsStatic)
+            return set;
+
+        var down = new Stack<ISymbol>([root]);
+        while (down.TryPop(out var current))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var derived = new List<ISymbol>(await SymbolFinder.FindOverridesAsync(current, solution, cancellationToken: cancellationToken));
+            if (current.ContainingType?.TypeKind == TypeKind.Interface)
+                derived.AddRange(await SymbolFinder.FindImplementationsAsync(current, solution, cancellationToken: cancellationToken));
+
+            foreach (var symbol in derived)
+            {
+                if (set.Add(symbol.OriginalDefinition))
+                    down.Push(symbol.OriginalDefinition);
+            }
+        }
+
+        return set;
+    }
+
+    private static IEnumerable<ISymbol> BaseMembers(ISymbol member)
+    {
+        switch (member)
+        {
+            case IMethodSymbol method:
+                if (method.OverriddenMethod != null)
+                    yield return method.OverriddenMethod;
+                foreach (var explicitImpl in method.ExplicitInterfaceImplementations)
+                    yield return explicitImpl;
+                break;
+            case IPropertySymbol property:
+                if (property.OverriddenProperty != null)
+                    yield return property.OverriddenProperty;
+                foreach (var explicitImpl in property.ExplicitInterfaceImplementations)
+                    yield return explicitImpl;
+                break;
+            default:
+                yield break;
+        }
+
+        if (member.IsStatic || member.ContainingType is not { } type)
+            yield break;
+
+        foreach (var iface in type.AllInterfaces)
+        {
+            foreach (var interfaceMember in iface.GetMembers(member.Name))
+            {
+                var implementation = type.FindImplementationForInterfaceMember(interfaceMember);
+                if (implementation != null
+                    && SymbolEqualityComparer.Default.Equals(implementation.OriginalDefinition, member))
+                {
+                    yield return interfaceMember;
+                }
+            }
         }
     }
 }
