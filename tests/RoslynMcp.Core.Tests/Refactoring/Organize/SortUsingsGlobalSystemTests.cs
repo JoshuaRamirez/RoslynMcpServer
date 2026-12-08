@@ -166,4 +166,36 @@ public partial class SortUsingsOperationTests
             },
             GetUsingKeys(await File.ReadAllTextAsync(workspace.SourcePath)));
     }
+
+    private const string NonSystemGlobalSource = """
+        using global::Beta;
+        using Alpha;
+        using Gamma;
+
+        namespace Alpha { public class A { } }
+        namespace Beta { public class B { } }
+        namespace Gamma { public class G { } }
+        """;
+
+    [SkippableFact]
+    public async Task SortUsings_NonSystemGlobalQualified_KeepsMasterOrder()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NonSystemGlobalSource);
+        var operation = new SortUsingsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new SortUsingsParams
+        {
+            SourceFile = workspace.SourcePath
+        });
+
+        Assert.True(result.Success);
+        Assert.Equal(
+            new[]
+            {
+                "Alpha",
+                "Gamma",
+                "global::Beta"
+            },
+            GetUsingKeys(await File.ReadAllTextAsync(workspace.SourcePath)));
+    }
 }
