@@ -499,7 +499,7 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
                 $"Target type '{target.Type.Name}' is not part of the workspace.");
         DocumentEditableHelpers.ValidateDocumentIsEditable(targetDocument, Context.Workspace);
 
-        var parameters = InferParameters(invocation, semanticModel);
+        var parameters = InferParameters(invocation, semanticModel, typeParameters);
         var existingMethod = ResolveMethodToReplace(
             target.Type, methodName, parameters, typeParameters.Count, @params.ReplaceExisting);
         // A resolved call is the common replaceExisting case only when it
@@ -792,11 +792,17 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
         return syntax;
     }
 
+    /// <summary>
+    /// Infers the stub's parameters from the call-site arguments. Names in <paramref name="reservedTypeParameterNames"/>
+    /// (the method type parameters the stub will declare, <c>T</c>, <c>T2</c>, ...) are treated as taken, because an
+    /// inferred parameter that reuses one of them (<c>Go&lt;T&gt;(int T)</c>) fails to compile with CS0412 (#2686).
+    /// </summary>
     internal static IReadOnlyList<InferredParameter> InferParameters(
         InvocationExpressionSyntax invocation,
-        SemanticModel semanticModel)
+        SemanticModel semanticModel,
+        IReadOnlyList<string>? reservedTypeParameterNames = null)
     {
-        var usedNames = new HashSet<string>(StringComparer.Ordinal);
+        var usedNames = new HashSet<string>(reservedTypeParameterNames ?? Array.Empty<string>(), StringComparer.Ordinal);
         var parameters = new List<InferredParameter>();
         var index = 0;
 
