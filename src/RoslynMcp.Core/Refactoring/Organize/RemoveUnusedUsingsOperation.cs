@@ -473,6 +473,35 @@ public sealed class RemoveUnusedUsingsOperation : RefactoringOperationBase<Remov
             }
         }
 
+        // Implicitly bound extension methods have no identifier or invocation syntax: a fixed
+        // statement binds a pattern-based GetPinnableReference (fixed (int* p = block)) and a
+        // collection-expression spread binds GetEnumerator ([.. block]). The compiler counts the
+        // extension's namespace as used, but nothing above sees it, so such a nested-namespace
+        // using fell through to the "namespace not found at the global level" branch and was
+        // removed, breaking the build with CS8385 / CS9212 (#3280).
+        foreach (var node in root.DescendantNodes())
+        {
+            switch (node)
+            {
+                case FixedStatementSyntax { Declaration: { } declaration }:
+                    foreach (var declarator in declaration.Variables)
+                    {
+                        if (declarator.Initializer?.Value is { } pinned)
+                        {
+                            AddImplicitExtensionNamespaces(
+                                usedNamespaces, semanticModel, pinned, "GetPinnableReference", cancellationToken);
+                        }
+                    }
+
+                    break;
+
+                case SpreadElementSyntax spread:
+                    AddImplicitExtensionNamespaces(
+                        usedNamespaces, semanticModel, spread.Expression, "GetEnumerator", cancellationToken);
+                    break;
+            }
+        }
+
         // Also check type syntax
         foreach (var typeSyntax in root.DescendantNodes().OfType<TypeSyntax>())
         {
@@ -485,6 +514,34 @@ public sealed class RemoveUnusedUsingsOperation : RefactoringOperationBase<Remov
         }
 
         return usedNamespaces;
+    }
+
+    /// <summary>
+    /// Adds the namespaces of extension methods named <paramref name="methodName"/> that are in
+    /// scope on the type of <paramref name="expression"/> (reduced extension methods included).
+    /// Instance members are ignored: they need no using of their own beyond the receiver's type.
+    /// </summary>
+    private static void AddImplicitExtensionNamespaces(
+        HashSet<string> usedNamespaces,
+        SemanticModel semanticModel,
+        ExpressionSyntax expression,
+        string methodName,
+        CancellationToken cancellationToken)
+    {
+        var receiverType = semanticModel.GetTypeInfo(expression, cancellationToken).Type;
+        if (receiverType == null || receiverType.TypeKind == TypeKind.Error)
+            return;
+
+        foreach (var symbol in semanticModel.LookupSymbols(
+                     expression.SpanStart, receiverType, methodName, includeReducedExtensionMethods: true))
+        {
+            if (symbol is not IMethodSymbol method)
+                continue;
+
+            var extension = method.ReducedFrom ?? (method.IsExtensionMethod ? method : null);
+            if (extension?.ContainingType?.ContainingNamespace is { IsGlobalNamespace: false } ns)
+                usedNamespaces.Add(ns.ToDisplayString());
+        }
     }
 
     /// <summary>

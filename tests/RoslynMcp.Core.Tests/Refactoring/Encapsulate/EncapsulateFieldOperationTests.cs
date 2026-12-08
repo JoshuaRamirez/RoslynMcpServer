@@ -16,7 +16,7 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 /// <summary>
 /// Operation-level tests for <see cref="EncapsulateFieldOperation"/> (UC-EF1 updateReferences).
 /// </summary>
-public class EncapsulateFieldOperationTests
+public partial class EncapsulateFieldOperationTests
 {
     private const string PersonSource = """
         namespace TestApp;
