@@ -121,37 +121,6 @@ public class ExtractConstantOperationTests
     }
 
     [SkippableFact]
-    public async Task ExtractConstant_SingleSite_DefaultVisibility_OnInterface_ThrowsInvalidVisibility()
-    {
-        const string source = """
-            namespace TestApp;
-
-            public interface IHost
-            {
-                int Run() => 42;
-            }
-            """;
-
-        await using var workspace = await TempWorkspace.CreateAsync(source);
-        var operation = new ExtractConstantOperation(workspace.Context);
-        var span = FindSpan(source, "42");
-
-        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
-            operation.ExecuteAsync(new ExtractConstantParams
-            {
-                SourceFile = workspace.SourcePath,
-                StartLine = span.StartLine,
-                StartColumn = span.StartColumn,
-                EndLine = span.EndLine,
-                EndColumn = span.EndColumn,
-                ConstantName = "Default"
-            }));
-
-        Assert.Equal(ErrorCodes.InvalidVisibility, ex.ErrorCode);
-        Assert.Equal(NormalizeNewlines(source), NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath)));
-    }
-
-    [SkippableFact]
     public async Task ExtractConstant_OmittedAllFiles_KeepsSingleSiteExtract()
     {
         const string source = """
@@ -2101,32 +2070,6 @@ public class ExtractConstantOperationTests
     }
 
     [SkippableFact]
-    public async Task ExtractConstant_AllFilesTrue_SkipsInterfaceDefaultMemberLiterals()
-    {
-        const string source = """
-            namespace TestApp;
-
-            public interface IHost
-            {
-                int Run() => 42;
-            }
-            """;
-
-        await using var workspace = await TempWorkspace.CreateAsync(source);
-        var operation = new ExtractConstantOperation(workspace.Context);
-        var before = await File.ReadAllTextAsync(workspace.SourcePath);
-
-        var result = await operation.ExecuteAsync(new ExtractConstantParams
-        {
-            AllFiles = true
-        });
-
-        Assert.True(result.Success);
-        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
-        Assert.Empty(result.Changes!.FilesModified);
-    }
-
-    [SkippableFact]
     public async Task ExtractConstant_AllFilesTrue_Public_ExtractsInterfaceDefaultMemberLiterals()
     {
         const string source = """
@@ -2556,7 +2499,7 @@ public class ExtractConstantOperationTests
             Path.GetFullPath(right),
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
-    private static string NormalizeNewlines(string text) =>
+    internal static string NormalizeNewlines(string text) =>
         text.Replace("\r\n", "\n");
 
     private static int CountOccurrences(string text, string value)
@@ -2586,7 +2529,7 @@ public class ExtractConstantOperationTests
         return new string(chars);
     }
 
-    private static (int StartLine, int StartColumn, int EndLine, int EndColumn) FindSpan(string source, string snippet)
+    internal static (int StartLine, int StartColumn, int EndLine, int EndColumn) FindSpan(string source, string snippet)
     {
         var index = source.IndexOf(snippet, StringComparison.Ordinal);
         if (index < 0)
@@ -2616,7 +2559,7 @@ public class ExtractConstantOperationTests
         return (line, column);
     }
 
-    private sealed class TempWorkspace : IAsyncDisposable
+    internal sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }
         public required string ProjectPath { get; init; }
