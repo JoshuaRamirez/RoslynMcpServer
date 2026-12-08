@@ -258,10 +258,48 @@ public static class UsingDirectiveSorter
             }
         }
 
-        private static bool FollowsUsingOrStatic(SyntaxToken token) =>
-            token.GetPreviousToken(includeSkipped: true).Kind() is SyntaxKind.UsingKeyword or SyntaxKind.StaticKeyword;
+        private static bool FollowsUsingOrStatic(SyntaxToken token)
+        {
+            var previous = token.GetPreviousToken(includeSkipped: true);
+            if (previous.Kind() is SyntaxKind.UsingKeyword or SyntaxKind.StaticKeyword)
+            {
+                return true;
+            }
 
-        private static List<SimpleNameSyntax> DecomposeNameParts(NameSyntax name)
+            // #2902: in "using global::System" / "using static global::System.Math" the namespace's first
+            // segment follows "::", but global::System is the System namespace, so it gets System priority.
+            return previous.IsKind(SyntaxKind.ColonColonToken)
+                && previous.Parent is AliasQualifiedNameSyntax { Alias.Identifier.ValueText: "global" } aliasQualified
+                && IsLeadingNameOfUsing(aliasQualified);
+        }
+
+        private static bool IsLeadingGlobalAlias(AliasQualifiedNameSyntax aliased) =>
+            aliased.Alias.Identifier.ValueText == "global" && IsLeadingNameOfUsing(aliased);
+
+        private static bool IsSystemNamespaceName(NameSyntax name)
+        {
+            while (name is QualifiedNameSyntax qualified)
+            {
+                name = qualified.Left;
+            }
+
+            return name is SimpleNameSyntax simple && simple.Identifier.ValueText == "System";
+        }
+
+        // True when <paramref name="name"/> is the using's whole name or the leftmost part of it
+        // (global::System, global::System.Math, ...), i.e. it is not nested under another name's right side.
+        private static bool IsLeadingNameOfUsing(NameSyntax name)
+        {
+            SyntaxNode current = name;
+            while (current.Parent is QualifiedNameSyntax qualified && qualified.Left == current)
+            {
+                current = qualified;
+            }
+
+            return current.Parent is UsingDirectiveSyntax;
+        }
+
+        private List<SimpleNameSyntax> DecomposeNameParts(NameSyntax name)
         {
             var result = new List<SimpleNameSyntax>();
             Decompose(name);
@@ -276,7 +314,15 @@ public static class UsingDirectiveSorter
                         Decompose(qualified.Right);
                         break;
                     case AliasQualifiedNameSyntax aliased:
-                        result.Add(aliased.Alias);
+                        // #2902: with System-first, drop a leading "global::" only when the namespace is
+                        // System / System.*, so "global::System" sorts with "System". Non-System names
+                        // such as "global::Beta" keep the "global" segment and stay in master's order
+                        // (Alpha, Gamma, global::Beta).
+                        if (!(systemFirst && IsLeadingGlobalAlias(aliased) && IsSystemNamespaceName(aliased.Name)))
+                        {
+                            result.Add(aliased.Alias);
+                        }
+
                         Decompose(aliased.Name);
                         break;
                     case SimpleNameSyntax simple:
