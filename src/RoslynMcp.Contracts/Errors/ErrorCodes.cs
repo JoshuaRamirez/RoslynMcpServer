@@ -279,6 +279,13 @@ public static class ErrorCodes
     /// <summary>Cannot convert iterator method to async.</summary>
     public const string CannotConvertIterator = "3082";
 
+    /// <summary>
+    /// An inserted <c>await</c> would sit inside a <c>using</c> statement/declaration
+    /// holding a ref-like resource, or inside a <c>foreach</c> over a ref-like
+    /// collection or ref-struct enumerator (CS4007). #3358
+    /// </summary>
+    public const string AwaitInsideRefLikeScope = "3083";
+
     // --------------------------------------------
     // Inline/Variable Errors (3090-3099)
     // --------------------------------------------

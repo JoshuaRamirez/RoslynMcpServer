@@ -15,7 +15,7 @@ namespace RoslynMcp.Core.Tests.Refactoring;
 /// <summary>
 /// Operation-level tests for <see cref="ConvertToAsyncOperation"/> (UC-CV1 column).
 /// </summary>
-public class ConvertToAsyncOperationTests
+public partial class ConvertToAsyncOperationTests
 {
     private const string WorkerSource = """
         using System;
