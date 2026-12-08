@@ -73,8 +73,3 @@ internal sealed class TempWorkspace : IAsyncDisposable
         });
     }
 }
-
-internal static class B12Helpers
-{
-
-}

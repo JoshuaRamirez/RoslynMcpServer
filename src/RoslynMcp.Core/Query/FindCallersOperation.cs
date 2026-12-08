@@ -202,6 +202,19 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
 
                 var enclosing = await implicitSiteResolver.GetEnclosingSymbolAsync(
                     implicitLocation.SourceTree, implicitDocument, implicitLocation.SourceSpan.Start, cancellationToken);
+                // Look through lambdas / anonymous methods to the declaring member (or field / property
+                // initializer), as SymbolFinder reports ordinary calls; local functions stay their own
+                // calling symbol, matching the regular find_callers path.
+                while (enclosing is IMethodSymbol { MethodKind: MethodKind.AnonymousFunction })
+                    enclosing = enclosing.ContainingSymbol;
+                // A property / indexer / event accessor body is attributed to the property or event.
+                if (enclosing is IMethodSymbol
+                    {
+                        MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd
+                            or MethodKind.EventRemove,
+                        AssociatedSymbol: IPropertySymbol or IEventSymbol
+                    } accessor)
+                    enclosing = accessor.AssociatedSymbol;
                 if (enclosing == null) continue;
                 var callingSymbol = DeclaringSiteSymbol.AssociateSynthesizedBackingField(enclosing) ?? enclosing;
                 if (!callingSymbolFilter.Matches(callingSymbol)) continue;

@@ -1,6 +1,5 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Operations;
-using Microsoft.CodeAnalysis.Text;
 
 namespace RoslynMcp.Core.Query.Utilities;
 
@@ -40,7 +39,7 @@ internal static class ImplicitTrueFalseOperatorUsages
             return results;
 
         var original = target.OriginalDefinition;
-        var seen = new HashSet<(SyntaxTree Tree, TextSpan Span)>();
+        var seen = new HashSet<(SyntaxTree Tree, int Start)>();
         var operatorCache = new Dictionary<(INamedTypeSymbol Type, string Name), IMethodSymbol?>();
 
         foreach (var project in solution.Projects)
@@ -74,14 +73,10 @@ internal static class ImplicitTrueFalseOperatorUsages
                     if (operation == null || operation.Syntax != node)
                         continue;
 
-                    // The implicit "is true" test is an implicit IUnaryOperation that is the parent
-                    // of the condition's own operation (GetOperation on the condition returns the
-                    // operand, e.g. LocalReference), so look at the operation and at its parent.
                     // One node can invoke both operators, e.g. `if (on && off)`: op_False(on) for the
                     // short-circuit test and op_True(result) for the if condition.
                     var invokedOperators = new List<IMethodSymbol>();
-                    var trueTest = operation as IUnaryOperation ?? operation.Parent as IUnaryOperation;
-                    if (trueTest is { OperatorKind: UnaryOperatorKind.True, OperatorMethod: { } trueTestMethod })
+                    if (FindImplicitTrueTest(operation) is { OperatorMethod: { } trueTestMethod })
                         invokedOperators.Add(trueTestMethod);
 
                     if (operation is IBinaryOperation
@@ -102,8 +97,10 @@ internal static class ImplicitTrueFalseOperatorUsages
                     if (!invokedOperators.Any(invoked => Matches(invoked, original)))
                         continue;
 
+                    // Nested short-circuits (`a && b && a`) put two genuine invocations on nodes that
+                    // start at the same position; report one site per start position (#3362).
                     var location = node.GetLocation();
-                    if (!location.IsInSource || !seen.Add((location.SourceTree!, location.SourceSpan)))
+                    if (!location.IsInSource || !seen.Add((location.SourceTree!, location.SourceSpan.Start)))
                         continue;
 
                     results.Add((document, location));
@@ -112,6 +109,30 @@ internal static class ImplicitTrueFalseOperatorUsages
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// The implicit "is true" test applied to <paramref name="operation"/>'s node, if any.
+    /// <c>GetOperation</c> on a condition returns the condition's own operation (a local reference, an
+    /// explicit user-defined <c>!f</c> / <c>-f</c>, ...); the compiler-inserted test sits above it, possibly
+    /// behind an implicit conversion (<c>Derived</c> to the <c>Base</c> declaring <c>operator true</c>).
+    /// Walk up through implicit parents (conversions, parentheses-only wrappers) and stop at the first
+    /// non-implicit one, so an explicit user operator is never mistaken for the test (the operand of an
+    /// explicit <c>!f</c> stops at that <c>!</c>; the <c>!f</c> node itself reaches the test above it).
+    /// Parentheses have no operation of their own, so the test's syntax may be a parenthesized
+    /// expression around this node.
+    /// </summary>
+    private static IUnaryOperation? FindImplicitTrueTest(IOperation operation)
+    {
+        for (IOperation? current = operation; current != null; current = current.Parent)
+        {
+            if (current is IUnaryOperation { IsImplicit: true, OperatorKind: UnaryOperatorKind.True } trueTest)
+                return trueTest;
+            if (current != operation && !current.IsImplicit)
+                return null;
+        }
+
+        return null;
     }
 
     private static bool Matches(IMethodSymbol invoked, ISymbol target) =>
