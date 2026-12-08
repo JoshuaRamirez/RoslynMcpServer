@@ -236,12 +236,13 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         // already has the new name (silent rebinding).
         var shadowed = await FindShadowedRewriteAsync(
             PlannedReferenceRewrites(externalReferences, internalReferences, propertyName, newFieldName, fieldRenamed, @params.UpdateReferences),
-            cancellationToken);
+            cancellationToken,
+            fieldSymbol);
         if (shadowed is { } hit)
         {
             throw new RefactoringException(
                 ErrorCodes.NameCollision,
-                $"Cannot rewrite references to '{hit.Name}': a local, parameter or lambda parameter named '{hit.Name}' is already in scope at {Path.GetFileName(hit.FilePath)}:{hit.Line}, so the use would bind to it instead.");
+                $"Cannot rewrite references to '{hit.Name}': a local, parameter, lambda parameter or type member named '{hit.Name}' is already in scope at {Path.GetFileName(hit.FilePath)}:{hit.Line}, so the use would bind to it instead.");
         }
 
         if (@params.UpdateReferences)
@@ -582,7 +583,8 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
 
         var shadowed = await FindShadowedRewriteAsync(
             PlannedReferenceRewrites(externalReferences, internalReferences, propertyName, newFieldName, fieldRenamed, updateReferences),
-            cancellationToken);
+            cancellationToken,
+            fieldSymbol);
         if (shadowed != null)
             return null;
 
@@ -614,13 +616,21 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
     /// to a local, parameter, lambda parameter, range variable or local
     /// function already in scope there, instead of the field or property
     /// (<c>int _foo = 100; return _foo + foo;</c> would silently become
-    /// <c>_foo + _foo</c>). Qualified uses (<c>this.foo</c>, <c>obj.foo</c>,
-    /// <c>?.foo</c>) cannot be captured and are skipped. Returns null when
-    /// every rewrite is safe.
+    /// <c>_foo + _foo</c>). When <paramref name="fieldSymbol"/> is given, a
+    /// rewritten use is also reported when the new name would bind to another
+    /// type member (field, property or event), for example a derived class's
+    /// own <c>Foo</c> (#3482). That check covers unqualified uses, qualified
+    /// <c>receiver.foo</c> and <c>this.foo</c> uses, null-conditional
+    /// <c>receiver?.foo</c> uses, and object-initializer / <c>with</c>-initializer
+    /// targets (<c>new Derived { foo = 5 }</c>). Qualified <c>base.</c> uses look
+    /// up from the base type and are exempt, as are namespace-qualified names.
+    /// Qualified uses and initializer targets skip the local / parameter check,
+    /// because locals cannot capture them. Returns null when every rewrite is safe.
     /// </summary>
     internal static async Task<(string Name, string FilePath, int Line)?> FindShadowedRewriteAsync(
         IEnumerable<(ReferenceLocation Reference, string Replacement)> rewrites,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IFieldSymbol? fieldSymbol = null)
     {
         var semanticModels = new Dictionary<DocumentId, SemanticModel?>();
         foreach (var (reference, replacement) in rewrites)
@@ -642,14 +652,32 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                 continue;
             }
 
-            if (identifier.Parent is MemberAccessExpressionSyntax memberAccess && memberAccess.Name == identifier ||
-                identifier.Parent is MemberBindingExpressionSyntax ||
-                identifier.Parent is QualifiedNameSyntax qualified && qualified.Right == identifier)
+            var qualifiedReceiver = GetQualifiedReceiver(identifier);
+            var isInitializerTarget = qualifiedReceiver == null &&
+                TryGetObjectOrWithInitializerTargetType(identifier, semanticModel, out _);
+
+            if (qualifiedReceiver == null &&
+                !isInitializerTarget &&
+                (identifier.Parent is MemberBindingExpressionSyntax ||
+                 identifier.Parent is QualifiedNameSyntax qualified && qualified.Right == identifier))
             {
                 continue;
             }
 
             var name = SyntaxIdentifierValidation.NormalizeIdentifier(replacement);
+
+            // #3482: a rewritten (possibly qualified) use can bind to a same-named
+            // member of the receiver / enclosing type (for example a derived class's
+            // own Foo) instead of the encapsulated field's property.
+            if (fieldSymbol != null &&
+                IsCapturedByTypeMember(identifier, qualifiedReceiver, name, fieldSymbol, semanticModel))
+            {
+                var capturedLine = reference.Location.GetLineSpan().StartLinePosition.Line + 1;
+                return (name, document.FilePath ?? document.Name, capturedLine);
+            }
+
+            if (qualifiedReceiver != null || isInitializerTarget)
+                continue;
             var shadowing = semanticModel.LookupSymbols(identifier.SpanStart, name: name)
                 .Any(symbol => symbol is ILocalSymbol or IParameterSymbol or IRangeVariableSymbol ||
                                symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction });
@@ -661,6 +689,174 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// For <c>receiver.name</c> returns the receiver expression. For a
+    /// null-conditional <c>receiver?.name</c> (a <see cref="MemberBindingExpressionSyntax"/>)
+    /// returns the expression to the left of the <c>?.</c> that binds it; in
+    /// <c>d?.foo?.bar</c> the binding <c>.foo</c> is the Expression of the inner
+    /// conditional access, so the receiver is the outer one's Expression (<c>d</c>).
+    /// Null for unqualified uses and for namespace qualifications.
+    /// </summary>
+    private static ExpressionSyntax? GetQualifiedReceiver(IdentifierNameSyntax identifier)
+    {
+        if (identifier.Parent is MemberAccessExpressionSyntax memberAccess &&
+            memberAccess.Name == identifier &&
+            memberAccess.IsKind(SyntaxKind.SimpleMemberAccessExpression))
+        {
+            return memberAccess.Expression;
+        }
+
+        if (identifier.Parent is MemberBindingExpressionSyntax binding && binding.Name == identifier)
+        {
+            for (SyntaxNode current = binding; current.Parent is { } parent; current = parent)
+            {
+                if (parent is ConditionalAccessExpressionSyntax conditional &&
+                    conditional.WhenNotNull == current)
+                {
+                    return conditional.Expression;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// True when <paramref name="name"/> is the left side of an assignment in an
+    /// object initializer or <c>with</c> initializer, and returns the type of the
+    /// object being initialized. Such names bind to members of that type, not to
+    /// the enclosing scope: <c>new Derived { foo = 5 }</c>, <c>d with { foo = 1 }</c>,
+    /// and nested member initializers (<c>new Holder { Child = { foo = 2 } }</c>,
+    /// where the type is that of <c>Child</c>).
+    /// </summary>
+    private static bool TryGetObjectOrWithInitializerTargetType(
+        IdentifierNameSyntax name,
+        SemanticModel semanticModel,
+        out ITypeSymbol? targetType)
+    {
+        targetType = null;
+
+        if (name.Parent is not AssignmentExpressionSyntax assignment ||
+            assignment.Left != name ||
+            assignment.Parent is not InitializerExpressionSyntax initializer ||
+            !(initializer.IsKind(SyntaxKind.ObjectInitializerExpression) ||
+              initializer.IsKind(SyntaxKind.WithInitializerExpression)))
+        {
+            return false;
+        }
+
+        switch (initializer.Parent)
+        {
+            case BaseObjectCreationExpressionSyntax creation:
+                targetType = semanticModel.GetTypeInfo(creation).Type;
+                return true;
+            case WithExpressionSyntax withExpression:
+                targetType = semanticModel.GetTypeInfo(withExpression.Expression).Type;
+                return true;
+            case AssignmentExpressionSyntax outer when outer.Right == initializer:
+                var memberSymbol = semanticModel.GetSymbolInfo(outer.Left).Symbol;
+                targetType = memberSymbol switch
+                {
+                    IFieldSymbol field => field.Type,
+                    IPropertySymbol property => property.Type,
+                    _ => semanticModel.GetTypeInfo(outer.Left).Type
+                };
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Unwraps <c>Nullable&lt;T&gt;</c> (a null-conditional receiver such as
+    /// <c>d?.foo</c> on a <c>Derived?</c> struct) to <c>T</c>.
+    /// </summary>
+    private static ITypeSymbol UnwrapNullableValueType(ITypeSymbol type) =>
+        type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable &&
+        nullable.TypeArguments.Length == 1
+            ? nullable.TypeArguments[0]
+            : type;
+
+    /// <summary>
+    /// #3482: true when the rewritten reference would bind to a type member (field,
+    /// property or event) named <paramref name="name"/> other than the encapsulated
+    /// field. Qualified <c>base.</c> uses look up from the base type and cannot be
+    /// captured by a derived member. The encapsulated field itself is excluded by
+    /// original definition, so constructed generic receivers (<c>Box&lt;int&gt;.Foo</c>
+    /// for a field of <c>Box&lt;T&gt;</c>) are not mistaken for captures. Members
+    /// declared on the field's containing type or one of its base types are not
+    /// captures either: the generated property is declared on the containing type
+    /// and hides them.
+    /// </summary>
+    private static bool IsCapturedByTypeMember(
+        IdentifierNameSyntax identifier,
+        ExpressionSyntax? qualifiedReceiver,
+        string name,
+        IFieldSymbol fieldSymbol,
+        SemanticModel semanticModel)
+    {
+        System.Collections.Immutable.ImmutableArray<ISymbol> symbols;
+        if (qualifiedReceiver != null)
+        {
+            if (qualifiedReceiver is BaseExpressionSyntax)
+                return false;
+
+            var receiverType = semanticModel.GetTypeInfo(qualifiedReceiver).Type;
+            if (receiverType == null)
+                return false;
+
+            symbols = semanticModel.LookupSymbols(
+                identifier.SpanStart, container: UnwrapNullableValueType(receiverType), name: name);
+        }
+        else if (TryGetObjectOrWithInitializerTargetType(identifier, semanticModel, out var initializerTargetType))
+        {
+            if (initializerTargetType == null)
+                return false;
+
+            symbols = semanticModel.LookupSymbols(
+                identifier.SpanStart, container: UnwrapNullableValueType(initializerTargetType), name: name);
+        }
+        else
+        {
+            symbols = semanticModel.LookupSymbols(identifier.SpanStart, name: name);
+        }
+
+        var containingType = fieldSymbol.ContainingType;
+        foreach (var symbol in symbols)
+        {
+            if (symbol is not (IFieldSymbol or IPropertySymbol or IEventSymbol))
+                continue;
+
+            if (SymbolEqualityComparer.Default.Equals(symbol.OriginalDefinition, fieldSymbol.OriginalDefinition))
+                continue;
+
+            if (containingType != null && IsTypeOrBaseOf(symbol.ContainingType, containingType))
+                continue;
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="candidate"/> is <paramref name="type"/> or one of
+    /// its base classes (compared by original definition).
+    /// </summary>
+    private static bool IsTypeOrBaseOf(INamedTypeSymbol? candidate, INamedTypeSymbol type)
+    {
+        if (candidate == null)
+            return false;
+
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, candidate.OriginalDefinition))
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>
