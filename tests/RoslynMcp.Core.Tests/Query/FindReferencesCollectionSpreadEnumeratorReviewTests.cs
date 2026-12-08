@@ -16,6 +16,7 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
     private const string TypesFile = "Types.cs";
     private const string UsesFile = "Uses.cs";
     private const string TagsFile = "Tags.cs";
+    private const string MoreFile = "More.cs";
 
     private static readonly Dictionary<string, string> Files = new()
     {
@@ -122,6 +123,110 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
                 {
                     public string[] Spread(Lib.Tags t) => [.. t];
                     public void Loop(Lib.Tags t) { foreach (var s in t) { _ = s; } }
+                }
+            }
+            """,
+        [MoreFile] = """
+            using System;
+            using System.Collections;
+            using System.Collections.Generic;
+            using System.Collections.Immutable;
+            using System.Runtime.CompilerServices;
+
+            namespace App;
+            public struct PCur { private int _i; public int Current => _i; public bool MoveNext() => ++_i <= 2; }
+            public class PSeq { public PCur GetEnumerator() => new PCur(); }
+            public ref struct RSeq { public PCur GetEnumerator() => new PCur(); }
+            public class PPat : IEnumerable<int>
+            {
+                public PCur GetEnumerator() => new PCur(); // PPat pattern
+                IEnumerator<int> IEnumerable<int>.GetEnumerator() { yield break; }
+                IEnumerator IEnumerable.GetEnumerator() { yield break; }
+            }
+            public class PubImpl : IEnumerable<int>
+            {
+                public IEnumerator<int> GetEnumerator() { yield break; } // PubImpl public
+                IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+            }
+            public interface ICur { int Current { get; } bool MoveNext(); }
+            public interface IXSeq { ICur GetEnumerator(); }
+            public class XCur : ICur
+            {
+                int ICur.Current => 0;
+                bool ICur.MoveNext() => false;
+            }
+            public class XSeq : IXSeq { ICur IXSeq.GetEnumerator() => new XCur(); }
+            public class EIE : IEnumerable<int>
+            {
+                IEnumerator<int> IEnumerable<int>.GetEnumerator() { yield break; } // EIE explicit
+                IEnumerator IEnumerable.GetEnumerator() { yield break; }
+            }
+            [CollectionBuilder(typeof(MyCollBuilder), nameof(MyCollBuilder.Create))]
+            public class MyColl<T> : IEnumerable<T>
+            {
+                public IEnumerator<T> GetEnumerator() { yield break; }
+                IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+            }
+            public static class MyCollBuilder { public static MyColl<T> Create<T>(ReadOnlySpan<T> items) => new MyColl<T>(); }
+            public class More
+            {
+                public More(int[] x) { }
+                public More() : this([.. new PSeq()]) { } // ctorSpread
+                public int[] this[int i] => [.. new PSeq()]; // indexerSpread
+                public static int[] operator +(More a, More b) => [.. new PSeq()]; // operatorSpread
+                public void InterfaceTargets(List<int> list, PPat pp)
+                {
+                    IEnumerable<int> ifaceSeq = [0, .. new PSeq()];
+                    IList<int> ilistSeq = [0, .. new PSeq()];
+                    IEnumerable<int> ifaceList = [0, .. list];
+                    IList<int> ilistList = [0, .. list];
+                    IEnumerable<int> ifacePat = [0, .. pp];
+                    int[] patArr = [.. pp];
+                }
+                public void Builders(List<int> list, ImmutableArray<int> imm)
+                {
+                    MyColl<int> builtSeq = [0, .. new PSeq()];
+                    MyColl<int> builtList = [0, .. list];
+                    ImmutableArray<int> builtImm = [0, .. list];
+                    Bag immBag = [0, .. imm];
+                    _ = imm.GetEnumerator();
+                    _ = list.GetEnumerator();
+                }
+                public void Strings(string str)
+                {
+                    HashSet<char> strSet = [.. str];
+                    char[] strArr = [.. str];
+                    List<char> strList = [.. str];
+                    _ = str.GetEnumerator();
+                }
+                public void Collections(PubImpl pi, HashSet<int> hs)
+                {
+                    int[] pubSolo = [.. pi];
+                    int[] pubPre = [0, .. pi];
+                    List<int> pubList = [.. pi];
+                    Bag pubBag = [0, .. pi];
+                    int[] hsArr = [.. hs];
+                    List<int> hsList = [.. hs];
+                    Bag hsBag = [.. hs];
+                    _ = hs.GetEnumerator();
+                }
+                public void RefStructs(RSeq rs)
+                {
+                    int[] refArr = [.. rs];
+                    Bag refBag = [.. rs];
+                }
+                public void Gen<TS, TE>(TS s, TE e) where TS : PSeq where TE : IEnumerable<int>
+                {
+                    int[] genSeq = [.. s];
+                    int[] genEnum = [.. e];
+                    Bag genBag = [.. e];
+                }
+                public void Explicit(IXSeq xs, XSeq ex, IEnumerable<int> ie)
+                {
+                    int[] explViaIface = [.. xs];
+                    int[] explViaCast = [.. (IXSeq)ex];
+                    foreach (var x in xs) { _ = x; }
+                    Bag explIe = [.. ie];
                 }
             }
             """
@@ -336,6 +441,133 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
         foreach (var marker in new[] { "lambdaSpread", "anonSpread", "viaIface", "viaDerived" })
             Assert.Contains((UsesFile, Spread(marker).Line, Spread(marker).Column), refs);
     }
+
+    /// <summary>Every spread (<c>..</c>) token in every file, so asserts can compare exact site sets.</summary>
+    private static List<(string File, int Line, int Column)> AllSpreadTokens()
+    {
+        var sites = new List<(string File, int Line, int Column)>();
+        foreach (var (file, text) in Files)
+        {
+            var lines = text.Replace("\r\n", "\n").Split('\n');
+            for (var i = 0; i < lines.Length; i++)
+            {
+                var index = -1;
+                while ((index = lines[i].IndexOf("[..", index + 1, StringComparison.Ordinal)) >= 0)
+                    sites.Add((file, i + 1, index + 2));
+                index = -1;
+                while ((index = lines[i].IndexOf(", ..", index + 1, StringComparison.Ordinal)) >= 0)
+                    sites.Add((file, i + 1, index + 3));
+            }
+        }
+
+        return sites;
+    }
+
+    private static (string File, int Line, int Column) MoreSpread(string marker)
+    {
+        var position = Position(MoreFile, marker, "..");
+        return (MoreFile, position.Line, position.Column);
+    }
+
+    private static async Task AssertExactSpreadSitesAsync(
+        string targetFile, (int Line, int Column) target, string expectedMarkers, string? expectedCallerNames = null)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(Files);
+        var spreads = AllSpreadTokens();
+        var expected = expectedMarkers.Length == 0
+            ? new List<(string File, int Line, int Column)>()
+            : expectedMarkers.Split(',').Select(MoreSpread).OrderBy(s => s.Line).ToList();
+
+        var refs = await ReferencesAsync(workspace, targetFile, target);
+        Assert.Equal(expected, refs.Where(spreads.Contains).OrderBy(s => s.File).ThenBy(s => s.Line).ToList());
+
+        var callers = await CallersAsync(workspace, targetFile, target);
+        var callerSites = callers
+            .Select(c => (File: Path.GetFileName(c.File), c.Line, c.Column, c.CallerName))
+            .Where(c => spreads.Contains((c.File, c.Line, c.Column)))
+            .OrderBy(c => c.File).ThenBy(c => c.Line).ToList();
+        Assert.Equal(expected, callerSites.Select(c => (c.File, c.Line, c.Column)).ToList());
+        if (expectedCallerNames != null)
+            Assert.Equal(expectedCallerNames.Split(','), callerSites.Select(c => c.CallerName).ToArray());
+    }
+
+    [SkippableTheory]
+    [InlineData("ICur IXSeq.GetEnumerator()", "GetEnumerator")]
+    [InlineData("bool ICur.MoveNext()", "MoveNext")]
+    [InlineData("int ICur.Current", "Current")]
+    public async Task ExplicitImplementationTarget_ReportsSpreadsThroughTheInterface(string marker, string token)
+    {
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, marker, token),
+            "explViaIface,explViaCast", "Explicit,Explicit");
+
+        await using var workspace = await TempWorkspace.CreateAsync(Files);
+        var refs = await ReferencesAsync(workspace, MoreFile, Position(MoreFile, marker, token));
+        var foreachSite = Position(MoreFile, "foreach (var x in xs)", "foreach");
+        Assert.Contains((MoreFile, foreachSite.Line, foreachSite.Column), refs);
+    }
+
+    [SkippableFact]
+    public async Task ExplicitIEnumerableOfTImplementationTarget_ReportsAddBuiltInterfaceSpreadsOnly() =>
+        // [.. ie] / [.. e] into Bag (Add-built) enumerate through IEnumerable<int>.GetEnumerator.
+        // [.. e] into int[] (TE : IEnumerable<int>) is a conservative miss: an IEnumerable operand
+        // whose enumerator is an IEnumerator may go to a bulk helper, so it is not reported.
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "// EIE explicit", "GetEnumerator"),
+            "genBag,explIe", "Gen,Explicit");
+
+    [SkippableFact]
+    public async Task PatternOperand_InterfaceBuilderConstrainedGenericAndFallbackPositions_Reported() =>
+        // IEnumerable<T> / IList<T> targets, a [CollectionBuilder] target, a TS : PSeq operand, and the
+        // constructor-initializer / indexer / operator positions (speculative lambda fallback).
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "public class PSeq", "GetEnumerator"),
+            "ctorSpread,indexerSpread,operatorSpread,ifaceSeq,ilistSeq,builtSeq,genSeq",
+            ".ctor,this[],op_Addition,InterfaceTargets,InterfaceTargets,Builders,Gen");
+
+    [SkippableFact]
+    public async Task IEnumerableOperandWithNonIEnumeratorPattern_ReportedIntoInterfaceAndArrayTargets() =>
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "// PPat pattern", "GetEnumerator"),
+            "ifacePat,patArr", "InterfaceTargets,InterfaceTargets");
+
+    [SkippableFact]
+    public async Task ListOperand_IntoInterfaceAndBuilderTargets_NotReported()
+    {
+        // List<T> into IEnumerable<T> / IList<T> / MyColl / ImmutableArray targets is a span copy; only
+        // the Add-built HashSet<int> target in Uses.cs enumerates it.
+        await using var workspace = await TempWorkspace.CreateAsync(Files);
+        var refs = await ReferencesAsync(workspace, MoreFile, Position(MoreFile, "_ = list.GetEnumerator()", "GetEnumerator"));
+        var spreads = AllSpreadTokens();
+        var enumList = Spread("enumList");
+        Assert.Equal(new[] { (UsesFile, enumList.Line, enumList.Column) }, refs.Where(spreads.Contains).ToArray());
+    }
+
+    [SkippableFact]
+    public async Task ImmutableArrayOperand_ReportedOnlyIntoAddBuiltTarget() =>
+        // copyImm in Uses.cs (int[] target) is a span copy and is not reported.
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "_ = imm.GetEnumerator()", "GetEnumerator"),
+            "immBag", "Builders");
+
+    [SkippableFact]
+    public async Task StringOperand_ReportedOnlyIntoAddBuiltTarget() =>
+        // char[] / List<char> = [.. str] lower to Enumerable.ToArray / ToList.
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "_ = str.GetEnumerator()", "GetEnumerator"),
+            "strSet", "Strings");
+
+    [SkippableFact]
+    public async Task IEnumerableImplementerOperand_BulkLoweredIntoArrayAndList_NotReported() =>
+        // [.. pi] -> Enumerable.ToArray, [0, .. pi] -> List<int>.AddRange, List<int> = [.. pi] -> ToList.
+        // PubImpl.GetEnumerator implements IEnumerable<int>.GetEnumerator, so (as for foreach) the
+        // Add-built [.. e] / [.. ie] spreads that bind the interface member are reported too.
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "// PubImpl public", "GetEnumerator"),
+            "pubBag,genBag,explIe", "Collections,Gen,Explicit");
+
+    [SkippableFact]
+    public async Task HashSetOperand_BulkLoweredIntoArrayAndList_NotReported() =>
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "_ = hs.GetEnumerator()", "GetEnumerator"),
+            "hsBag", "Collections");
+
+    [SkippableFact]
+    public async Task RefStructReceiver_Reported() =>
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "public ref struct RSeq", "GetEnumerator"),
+            "refArr,refBag", "RefStructs,RefStructs");
 
     private sealed class TempWorkspace : IAsyncDisposable
     {
