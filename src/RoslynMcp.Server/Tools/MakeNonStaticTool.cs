@@ -33,7 +33,7 @@ public sealed class MakeNonStaticTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Make a selected static method an instance method when a valid instance receiver exists. Removes the static modifier and updates type-name call sites and method-group conversions to an instance receiver (or this in the same type). allFiles: true walks every C# file and makes every eligible ordinary static method an instance method (sourceFile optional when true; cannot be combined with startLine, startColumn, endLine, endColumn, or symbolName).";
+        "Make a selected static method an instance method when a valid instance receiver exists. Removes the static modifier and updates type-name call sites and method-group conversions to an instance receiver (or this in the same type). allFiles: true walks every C# file and makes every eligible ordinary static method an instance method (sourceFile optional when true; cannot be combined with startLine, startColumn, endLine, endColumn, or symbolName). A call site whose rewrite would change the receiver text inside an argument (or reduced extension-method receiver) captured by [CallerArgumentExpression] is refused with 4004 CompilationError, and allFiles skips that method.";
 
     /// <inheritdoc />
     public object InputSchema => new

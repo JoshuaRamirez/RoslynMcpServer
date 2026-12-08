@@ -675,6 +675,11 @@ public sealed class MakeStaticOperation : RefactoringOperationBase<MakeStaticPar
                 if (target == null)
                     continue;
 
+                // #3389: rewriting the receiver inside an argument captured by
+                // [CallerArgumentExpression] would silently change the captured text.
+                if (CallerArgumentExpressionHelpers.IsInsideCapturedArgument(target, model))
+                    throw CreateCallerArgumentExpressionException(method);
+
                 var receiver = GetReceiver(nameNode);
                 var replacement = CreateStaticMemberAccess(
                     method.ContainingType,
@@ -707,6 +712,18 @@ public sealed class MakeStaticOperation : RefactoringOperationBase<MakeStaticPar
                 ["symbolName"] = method.Name
             },
             ["Update or remove null-conditional call sites (invocations and method groups), then retry."]);
+    }
+
+    private static RefactoringException CreateCallerArgumentExpressionException(IMethodSymbol method)
+    {
+        return new RefactoringException(
+            ErrorCodes.CompilationError,
+            $"Cannot make '{method.Name}' static because a call site is inside an argument captured by [CallerArgumentExpression]; rewriting its receiver would silently change the captured caller text.",
+            new Dictionary<string, object>
+            {
+                ["symbolName"] = method.Name
+            },
+            ["Move the call out of the [CallerArgumentExpression]-captured argument, then retry."]);
     }
 
     private static SyntaxNode? GetRewriteTarget(SimpleNameSyntax name)
