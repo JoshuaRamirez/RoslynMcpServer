@@ -1088,6 +1088,61 @@ public sealed class ExtractMethodOperation : RefactoringOperationBase<ExtractMet
         }
     }
 
+    /// <summary>
+    /// Display string for an extracted input parameter. When the variable's
+    /// declared type is an annotated reference type (<c>string?</c>) but the
+    /// nullable flow state at its first read inside the selection is
+    /// <c>NullableFlowState.NotNull</c>, the annotation is dropped so
+    /// the extracted body does not get new CS8602 (#3348). Otherwise the
+    /// declared type is kept.
+    /// </summary>
+    private static string StripAnnotationWhenFlowNotNull(
+        ITypeSymbol type,
+        ISymbol param,
+        List<SyntaxNode> selectedNodes,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        var declared = type.ToDisplayString();
+        if (!type.IsReferenceType || type.NullableAnnotation != NullableAnnotation.Annotated)
+            return declared;
+
+        IdentifierNameSyntax? firstUse = null;
+        foreach (var node in selectedNodes)
+        {
+            foreach (var identifier in node.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+            {
+                if (firstUse != null && identifier.SpanStart >= firstUse.SpanStart)
+                    continue;
+                var symbol = semanticModel.GetSymbolInfo(identifier, cancellationToken).Symbol;
+                if (SymbolEqualityComparer.Default.Equals(symbol, param))
+                    firstUse = identifier;
+            }
+        }
+
+        if (firstUse == null)
+            return declared;
+
+        // Written inside the selection before its first read: the flow state
+        // at the read reflects the write, which the caller cannot rely on.
+        foreach (var node in selectedNodes)
+        {
+            foreach (var assignment in node.DescendantNodesAndSelf().OfType<AssignmentExpressionSyntax>())
+            {
+                if (assignment.SpanStart < firstUse.SpanStart
+                    && assignment.Left is IdentifierNameSyntax left
+                    && SymbolEqualityComparer.Default.Equals(
+                        semanticModel.GetSymbolInfo(left, cancellationToken).Symbol, param))
+                    return declared;
+            }
+        }
+
+        var flow = semanticModel.GetTypeInfo(firstUse, cancellationToken).Nullability.FlowState;
+        return flow == NullableFlowState.NotNull
+            ? type.WithNullableAnnotation(NullableAnnotation.NotAnnotated).ToDisplayString()
+            : declared;
+    }
+
     private static (MethodDeclarationSyntax Method, ExpressionSyntax Call) BuildExtractedMethod(
         ExtractMethodParams @params,
         List<SyntaxNode> selectedNodes,
@@ -1111,8 +1166,13 @@ public sealed class ExtractMethodOperation : RefactoringOperationBase<ExtractMet
 
             if (type != null)
             {
+                // A guarded string? parameter / local is not-null at the
+                // selection; type the extracted parameter from that flow
+                // state instead of the declared annotation (#3348).
+                var parameterType = StripAnnotationWhenFlowNotNull(
+                    type, param, selectedNodes, semanticModel, cancellationToken);
                 parameters.Add(SyntaxFactory.Parameter(SyntaxFactory.Identifier(param.Name))
-                    .WithType(SyntaxFactory.ParseTypeName(type.ToDisplayString())));
+                    .WithType(SyntaxFactory.ParseTypeName(parameterType)));
                 arguments.Add(SyntaxFactory.Argument(SyntaxFactory.IdentifierName(param.Name)));
             }
         }

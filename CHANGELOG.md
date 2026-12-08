@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `extract_method` now types an extracted parameter from the variable's nullable flow state at its first read inside the selection (#3348). When an explicitly declared `string?` parameter or local had already been null-checked (a null guard before the selection), the extracted method still got `string?`; the moved statements dereferenced it and the tool reported success while adding CS8602 (an error under WarningsAsErrors=nullable). The extracted parameter is now `string` when that flow state is not-null, in apply and preview; an unguarded nullable variable, and a variable written inside the selection before its first read, keep the declared annotation.
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed
