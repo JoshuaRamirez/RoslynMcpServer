@@ -772,6 +772,9 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
                         continue;
                     }
 
+                    if (SignatureReferenceHelpers.IsSuppressionTargetLiteral(node))
+                        continue;
+
                     if (SignatureReferenceHelpers.IsNameOfArgument(node))
                         continue;
 

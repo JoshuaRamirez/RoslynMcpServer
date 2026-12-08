@@ -757,6 +757,10 @@ public sealed class InlineConstantOperation : RefactoringOperationBase<InlineCon
                     continue;
                 }
 
+                // A SuppressMessage Target documentation-ID literal only names the constant (#3383).
+                if (Signature.SignatureReferenceHelpers.IsSuppressionTargetLiteral(node))
+                    continue;
+
                 if (IsInAttribute(node))
                 {
                     results.Add(new ConstantReference(document, location.Location.SourceSpan, CanReplace: false, InAttribute: true));
