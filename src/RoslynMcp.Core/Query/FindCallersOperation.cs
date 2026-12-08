@@ -225,6 +225,59 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
                 siteLineSpan.StartLinePosition.Character + 1, siteCaller.ToDisplayString()));
         }
 
+        // Implicit op_True / op_False invocations have no token, so SymbolFinder misses them; add the
+        // enclosing member of each implicit site as a caller, through the same filters (#3362).
+        if (ImplicitTrueFalseOperatorUsages.IsTrueOrFalseOperator(symbol))
+        {
+            var seen = candidates
+                .Select(c => (c.Location.SourceTree, c.Location.SourceSpan))
+                .ToHashSet();
+            var implicitSiteResolver = new SiteEnclosingSymbolResolver(Context);
+            foreach (var (implicitDocument, implicitLocation) in await ImplicitTrueFalseOperatorUsages.FindAsync(
+                         symbol, Context.Solution, cancellationToken))
+            {
+                if (!seen.Add((implicitLocation.SourceTree, implicitLocation.SourceSpan))) continue;
+
+                var enclosing = await implicitSiteResolver.GetEnclosingSymbolAsync(
+                    implicitLocation.SourceTree, implicitDocument, implicitLocation.SourceSpan.Start, cancellationToken);
+                // Same calling-symbol mapping as Roslyn's own callers and the implicit Dispose sites above
+                // (lambda -> enclosing member, accessor incl. event raise -> property / event, backing
+                // field -> property / event); local functions stay their own calling symbol.
+                var callingSymbol = DeclaringSiteSymbol.ResolveCallingSymbol(enclosing);
+                if (callingSymbol == null) continue;
+                if (!callingSymbolFilter.Matches(callingSymbol)) continue;
+
+                var lineSpan = implicitLocation.GetLineSpan();
+                if (callerFileKey != null)
+                {
+                    var locationPath = lineSpan.Path;
+                    if (!locationKeyCache!.TryGetValue(locationPath, out var locationKey))
+                    {
+                        locationKey = string.IsNullOrWhiteSpace(locationPath)
+                            ? locationPath
+                            : PathResolver.GetPathComparisonKey(locationPath);
+                        locationKeyCache[locationPath] = locationKey;
+                    }
+
+                    if (!string.Equals(locationKey, callerFileKey, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+
+                if (projectScope != null && !projectScope.Contains(implicitDocument.Id.ProjectId))
+                    continue;
+
+                if (namespaceScope != null
+                    && !await namespaceScope.ContainsAsync(
+                        implicitLocation.SourceTree, implicitDocument, implicitLocation.SourceSpan.Start,
+                        cancellationToken))
+                    continue;
+
+                totalCount++;
+                candidates.Add((implicitLocation, callingSymbol, lineSpan.Path, lineSpan.StartLinePosition.Line + 1,
+                    lineSpan.StartLinePosition.Character + 1, callingSymbol.ToDisplayString()));
+            }
+        }
+
         // SymbolFinder.FindCallersAsync makes no ordering promise (the order changes from run to run), so
         // sort every matching call site deterministically before maxResults keeps the first N (#3044):
         // file path (ordinal), then line, then column, then the caller's fully qualified name. Snippets
