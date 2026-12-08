@@ -537,6 +537,10 @@ public static class SyntaxGenerationHelper
             .WithParameterList(SyntaxFactory.ParameterList(SyntaxFactory.SeparatedList(parameters)))
             .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
 
+        // Copy nullable flow attributes (member-level and [return: ...]) so
+        // the class still matches its new interface (CS8767) (#3399).
+        methodDecl = NullableFlowAttributeHelpers.WithNullableFlowAttributes(methodDecl, method);
+
         if (method.TypeParameters.Length > 0)
         {
             // EscapedIdentifier so M<@class> is emitted as M<@class>, not M<class> (#1310).
@@ -597,6 +601,9 @@ public static class SyntaxGenerationHelper
             .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors)));
         if (HasUnscopedRef(property))
             propertyDecl = propertyDecl.WithAttributeLists(UnscopedRefAttributeLists(property));
+
+        // Copy nullable flow attributes ([AllowNull], [MaybeNull], ...) (#3399).
+        propertyDecl = NullableFlowAttributeHelpers.WithNullableFlowAttributes(propertyDecl, property);
         return propertyDecl;
     }
 
@@ -636,10 +643,13 @@ public static class SyntaxGenerationHelper
             return null;
 
         var parameters = indexer.Parameters.Select(CreateParameter);
-        return SyntaxFactory.IndexerDeclaration(
+        // Copy nullable flow attributes onto the interface indexer (#3399).
+        return NullableFlowAttributeHelpers.WithNullableFlowAttributes(
+            SyntaxFactory.IndexerDeclaration(
                 CreateMemberType(indexer.Type, indexer.ReturnsByRef, indexer.ReturnsByRefReadonly))
             .WithParameterList(SyntaxFactory.BracketedParameterList(SyntaxFactory.SeparatedList(parameters)))
-            .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors)));
+            .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors))),
+            indexer);
     }
 
     private static bool IsPublicInterfaceAccessor(IMethodSymbol? accessor) =>
