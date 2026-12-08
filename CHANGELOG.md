@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `move_type_to_file` now keeps the file-level `#pragma warning disable` state that governed the moved type (#3349). The new file was built from the type plus the source's using directives, so a `#pragma warning disable` on the namespace token (the usual layout with ImplicitUsings) or after the usings stayed in the source file; the moved type then lost its suppression and, for example, a Legacy API use failed with CS0618 under TreatWarningsAsErrors while the tool reported success. A new target file now starts with the matching `#pragma warning disable` lines (disable of the ids in effect at the type, a bare disable with the ids restored again, numeric ids written as CS0618); a type whose leading trivia already restores the warning gets none, and a pragma already carried by the first using or the type is not repeated. allFiles uses the same path. Adding the type to an existing target file is unchanged (the existing file's own warning state applies).
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed

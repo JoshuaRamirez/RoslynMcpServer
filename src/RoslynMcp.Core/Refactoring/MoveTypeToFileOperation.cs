@@ -600,8 +600,11 @@ public sealed class MoveTypeToFileOperation
             .OfType<UsingDirectiveSyntax>()
             .ToList();
 
+        // File-level #pragma warning state in effect at the moved type (#3349).
+        var sourcePragma = PragmaWarningState.At(sourceRoot, typeNode.SpanStart);
+
         // Create the target file content
-        var targetContent = CreateTargetFileContent(typeNode, namespaceName, usings);
+        var targetContent = CreateTargetFileContent(typeNode, namespaceName, usings, sourcePragma.BuildDisableLines());
 
         // Check if target document exists
         var targetDoc = _context.GetDocumentByPath(@params.TargetFile!);
@@ -664,10 +667,19 @@ public sealed class MoveTypeToFileOperation
     private string CreateTargetFileContent(
         TypeDeclarationSyntax typeNode,
         string? namespaceName,
-        List<UsingDirectiveSyntax> usings)
+        List<UsingDirectiveSyntax> usings,
+        string pragmaPrefix = "")
     {
         // Build using directives
         var usingStatements = string.Join("\n", usings.Select(u => u.ToFullString().TrimEnd()));
+
+        // A pragma already carried by a using's leading trivia (pragma above
+        // the first using) must not be emitted twice.
+        // The same goes for a pragma in the moved type's own leading trivia.
+        if (pragmaPrefix.Length > 0
+            && (usingStatements.Contains(pragmaPrefix.Trim(), StringComparison.Ordinal)
+                || typeNode.ToFullString().Contains(pragmaPrefix.Trim(), StringComparison.Ordinal)))
+            pragmaPrefix = "";
 
         // Get the type declaration with original formatting
         var typeDecl = typeNode.ToFullString();
@@ -689,7 +701,8 @@ public sealed class MoveTypeToFileOperation
                 : $"{usingStatements}\n\n{namespaceDecl}\n\n{typeDecl}";
         }
 
-        return content.TrimStart();
+        content = content.TrimStart();
+        return pragmaPrefix.Length == 0 ? content : pragmaPrefix + content;
     }
 
     private SyntaxNode AddTypeToExistingFile(
