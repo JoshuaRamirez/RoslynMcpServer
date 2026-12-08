@@ -189,7 +189,9 @@ public sealed class GeneratePropertyOperation : RefactoringOperationBase<Generat
 
         var visibility = string.IsNullOrWhiteSpace(@params.Visibility) ? "public" : @params.Visibility.Trim();
         var property = backingField != null
-            ? CreatePropertyWithBackingField(propertyName, propertyType, backingField, visibility, @params.InitOnly)
+            ? NullableFlowAttributeHelpers.WithFieldNullableFlowAttributes(
+                CreatePropertyWithBackingField(propertyName, propertyType, backingField, visibility, @params.InitOnly),
+                backingField)
             : CreateAutoProperty(propertyName, propertyType, visibility, @params.InitOnly);
 
         if (ShouldBeStatic(typeSymbol, backingField))
@@ -451,7 +453,9 @@ public sealed class GeneratePropertyOperation : RefactoringOperationBase<Generat
 
         var visibility = string.IsNullOrWhiteSpace(@params.Visibility) ? "public" : @params.Visibility.Trim();
         var property = backingField != null
-            ? CreatePropertyWithBackingField(propertyName, propertyType, backingField, visibility, @params.InitOnly)
+            ? NullableFlowAttributeHelpers.WithFieldNullableFlowAttributes(
+                CreatePropertyWithBackingField(propertyName, propertyType, backingField, visibility, @params.InitOnly),
+                backingField)
             : CreateAutoProperty(propertyName, propertyType, visibility, @params.InitOnly);
 
         if (ShouldBeStatic(typeSymbol, backingField))

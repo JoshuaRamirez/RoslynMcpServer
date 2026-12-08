@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Fixed
+- `generate_property` now copies the wrapped field's nullable flow attributes (`[MaybeNull]`, `[NotNull]`, `[AllowNull]`, `[DisallowNull]` from `System.Diagnostics.CodeAnalysis`) onto the generated property (#3354). Wrapping a `[MaybeNull] T` field in `Cursor<T>` previously reported success and emitted `public T Current { get => current; set => current = value; }`, which added CS8603 (an error under `WarningsAsErrors=nullable`); a `[DisallowNull] string?` field likewise added CS8601 in the setter. Single-site, `allFiles` and preview now emit the attribute on its own line above the property, so the property keeps the field's null contract. Fields without these attributes are unchanged.
 - `inline_variable` no longer reports success when a local initialized with a lambda or anonymous method is used as an invocation, member-access, element-access, or `?.` receiver (#3326). It used to paste `(() => 7)()` or `(delegate { return 7; }).Invoke()`, which fails with CS0149 / CS0023 because an anonymous function has no type until it is converted to a delegate. A delegate cast is not always possible (a natural-type `var` lambda with default or `params` parameters), so the single-site call now refuses with 3030 InvalidSelection and `allFiles` skips that local. Lambda locals passed as arguments and method-group locals (`var m = Math.Abs; m(-2)`) still inline.
 
 ## [0.19.1] - 2026-12-07
