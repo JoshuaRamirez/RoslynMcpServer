@@ -10,7 +10,7 @@ namespace RoslynMcp.Core.Tests.Refactoring.Extract;
 /// <summary>
 /// Operation-level tests for <see cref="ExtractVariableOperation"/>, including <c>replaceAll</c>.
 /// </summary>
-public class ExtractVariableOperationTests
+public partial class ExtractVariableOperationTests
 {
     private const string DuplicateExpressionSource = """
         namespace TestApp;
