@@ -131,6 +131,17 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
                 $"Cannot rename '{symbol.Name}' to '{@params.NewName}' because a symbol with that name already exists in the same scope.");
         }
 
+        // An extension method renamed onto an instance member of its
+        // receiver type: method-group and ?. uses silently rebind to the
+        // instance member (#3314).
+        if (await ExtensionRenameConflictsAsync(
+                symbol, @params.NewName, @params.RenameOverloads, Context.Solution, cancellationToken))
+        {
+            throw new RefactoringException(
+                ErrorCodes.NameConflictScope,
+                $"Cannot rename extension method '{symbol.Name}' to '{@params.NewName}' because the receiver type, one of its base types, or the static receiver type at a use site has an instance member named '{@params.NewName}'; method-group and '?.' uses would silently bind to it.");
+        }
+
         // Find all references before rename
         var references = await ReferenceTracker.FindAllReferencesAsync(symbol, cancellationToken);
 
@@ -642,6 +653,10 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         if (HasSimpleNameConflict(symbol, @params.NewName))
             return (null, null);
 
+        if (await ExtensionRenameConflictsAsync(
+                symbol, @params.NewName, @params.RenameOverloads, document.Project.Solution, cancellationToken))
+            return (null, null);
+
         // When renameFile is requested for a type whose file matches the type
         // name, colliding destinations skip the entire symbol rewrite (not just
         // the physical move) so we never leave newName in the old-named file.
@@ -759,6 +774,223 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
 
         foreach (var overload in method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>())
             renamedSymbols.Add(overload);
+    }
+
+    /// <summary>
+    /// True when <paramref name="symbol"/> is an extension method and the
+    /// receiver type (first parameter), one of its base types, or an
+    /// implemented interface declares an instance member named
+    /// <paramref name="newName"/>. Instance members win over extension
+    /// methods in member lookup, so method-group and conditional-access
+    /// uses would rebind (#3314).
+    /// </summary>
+    internal static bool ExtensionRenameConflictsWithReceiverMember(ISymbol symbol, string newName)
+    {
+        if (symbol is not IMethodSymbol { IsExtensionMethod: true } method || method.Parameters.Length == 0)
+            return false;
+
+        newName = SyntaxIdentifierValidation.NormalizeIdentifier(newName);
+        var receiver = method.Parameters[0].Type;
+        if (receiver is ITypeParameterSymbol typeParameter)
+        {
+            foreach (var constraint in typeParameter.ConstraintTypes)
+            {
+                if (TypeOrBasesHaveInstanceMember(constraint, newName))
+                    return true;
+            }
+
+            return false;
+        }
+
+        return TypeOrBasesHaveInstanceMember(receiver, newName);
+    }
+
+    /// <summary>
+    /// Use-site-aware form of <see cref="ExtensionRenameConflictsWithReceiverMember"/>
+    /// (#3314). Extension-method binding happens at each use site's static
+    /// receiver type, so besides the declared receiver this finds every
+    /// reduced-form use (<c>x.M()</c>, <c>x.M</c> method group, <c>x?.M()</c>) and
+    /// refuses when that receiver type (with its bases, interfaces, or a type
+    /// parameter's constraints and <c>object</c>) has an accessible instance member
+    /// named <paramref name="newName"/>. With <paramref name="renameOverloads"/>
+    /// every sibling extension overload that would be renamed is checked too.
+    /// </summary>
+    internal static async Task<bool> ExtensionRenameConflictsAsync(
+        ISymbol symbol,
+        string newName,
+        bool renameOverloads,
+        Solution solution,
+        CancellationToken cancellationToken)
+    {
+        if (symbol is not IMethodSymbol method)
+            return false;
+
+        var candidates = new List<IMethodSymbol> { method };
+        if (renameOverloads && method.ContainingType != null)
+        {
+            foreach (var overload in method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>())
+            {
+                if (!SymbolEqualityComparer.Default.Equals(overload, method))
+                    candidates.Add(overload);
+            }
+        }
+
+        var normalized = SyntaxIdentifierValidation.NormalizeIdentifier(newName);
+        foreach (var candidate in candidates)
+        {
+            if (!candidate.IsExtensionMethod || candidate.Parameters.Length == 0)
+                continue;
+
+            if (ExtensionRenameConflictsWithReceiverMember(candidate, newName))
+                return true;
+
+            if (await ReceiverInheritsObjectMemberAsync(candidate, normalized, solution, cancellationToken))
+                return true;
+
+            var references = await SymbolFinder.FindReferencesAsync(candidate, solution, cancellationToken);
+            foreach (var referenced in references)
+            {
+                foreach (var location in referenced.Locations)
+                {
+                    if (location.IsImplicit || !location.Location.IsInSource)
+                        continue;
+
+                    if (await UseSiteReceiverHasInstanceMemberAsync(location, normalized, cancellationToken))
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// An interface receiver or a type-parameter receiver also exposes
+    /// <c>object</c>'s instance members (<c>ToString</c>, <c>Equals</c>, ...).
+    /// </summary>
+    private static async Task<bool> ReceiverInheritsObjectMemberAsync(
+        IMethodSymbol method,
+        string newName,
+        Solution solution,
+        CancellationToken cancellationToken)
+    {
+        var receiver = method.Parameters[0].Type;
+        if (receiver.TypeKind is not (TypeKind.Interface or TypeKind.TypeParameter))
+            return false;
+
+        var project = solution.GetProject(method.ContainingAssembly);
+        var compilation = project == null ? null : await project.GetCompilationAsync(cancellationToken);
+        var objectType = compilation?.GetSpecialType(SpecialType.System_Object);
+        return objectType != null && objectType.GetMembers(newName).Any(m => !m.IsStatic);
+    }
+
+    private static async Task<bool> UseSiteReceiverHasInstanceMemberAsync(
+        ReferenceLocation location,
+        string newName,
+        CancellationToken cancellationToken)
+    {
+        var tree = location.Location.SourceTree;
+        if (tree == null)
+            return false;
+
+        var root = await tree.GetRootAsync(cancellationToken);
+        var model = await location.Document.GetSemanticModelAsync(cancellationToken);
+        if (model == null)
+            return false;
+
+        var node = root.FindNode(location.Location.SourceSpan, getInnermostNodeForTie: true);
+        if (node is not SimpleNameSyntax name)
+            return false;
+
+        ExpressionSyntax? receiver = null;
+        if (name.Parent is MemberAccessExpressionSyntax access && access.Name == name)
+        {
+            receiver = access.Expression;
+        }
+        else if (name.Parent is MemberBindingExpressionSyntax binding && binding.Name == name)
+        {
+            receiver = binding.Ancestors().OfType<ConditionalAccessExpressionSyntax>()
+                .FirstOrDefault(c => c.WhenNotNull.Span.Contains(binding.Span))?.Expression;
+        }
+
+        if (receiver == null)
+            return false;
+
+        // 'Ext.M(x)': the receiver is a type, so this is a plain static call that cannot rebind.
+        var receiverSymbol = model.GetSymbolInfo(receiver, cancellationToken).Symbol;
+        if (receiverSymbol is INamedTypeSymbol or INamespaceSymbol)
+            return false;
+
+        var type = model.GetTypeInfo(receiver, cancellationToken).Type;
+        if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable)
+            type = nullable.TypeArguments[0];
+        if (type == null || type.TypeKind == TypeKind.Error)
+            return false;
+
+        var position = name.SpanStart;
+        var seen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+        var pending = new Stack<ITypeSymbol>();
+        pending.Push(type);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (!seen.Add(current))
+                continue;
+
+            if (current is ITypeParameterSymbol typeParameter)
+            {
+                foreach (var constraint in typeParameter.ConstraintTypes)
+                    pending.Push(constraint);
+                continue;
+            }
+
+            foreach (var member in current.GetMembers(newName))
+            {
+                if (!member.IsStatic && model.IsAccessible(position, member))
+                    return true;
+            }
+
+            if (current.BaseType != null)
+                pending.Push(current.BaseType);
+            foreach (var iface in current.Interfaces)
+                pending.Push(iface);
+        }
+
+        // Interface and type-parameter receivers also see object's members.
+        if (type.TypeKind is TypeKind.Interface or TypeKind.TypeParameter)
+        {
+            var objectType = model.Compilation.GetSpecialType(SpecialType.System_Object);
+            if (objectType.GetMembers(newName).Any(m => !m.IsStatic))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool TypeOrBasesHaveInstanceMember(ITypeSymbol type, string newName)
+    {
+        var seen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+        var pending = new Stack<ITypeSymbol>();
+        pending.Push(type);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (!seen.Add(current))
+                continue;
+
+            foreach (var member in current.GetMembers(newName))
+            {
+                if (!member.IsStatic)
+                    return true;
+            }
+
+            if (current.BaseType != null)
+                pending.Push(current.BaseType);
+            foreach (var iface in current.Interfaces)
+                pending.Push(iface);
+        }
+
+        return false;
     }
 
     /// <summary>
