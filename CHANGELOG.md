@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `generate_property` now copies the wrapped field's nullable flow attributes (`[MaybeNull]`, `[NotNull]`, `[AllowNull]`, `[DisallowNull]` from `System.Diagnostics.CodeAnalysis`) onto the generated property (#3354). Wrapping a `[MaybeNull] T` field in `Cursor<T>` previously reported success and emitted `public T Current { get => current; set => current = value; }`, which added CS8603 (an error under `WarningsAsErrors=nullable`); a `[DisallowNull] string?` field likewise added CS8601 in the setter. Single-site, `allFiles` and preview now emit the attribute on its own line above the property, so the property keeps the field's null contract. Fields without these attributes are unchanged.
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed
