@@ -91,21 +91,74 @@ internal static class CallerArgumentExpressionHelpers
         if (receiver is not ExpressionSyntax)
             return false;
 
-        if (receiver.Parent is not MemberAccessExpressionSyntax memberAccess || memberAccess.Expression != receiver)
+        IMethodSymbol? method;
+        if (receiver.Parent is MemberAccessExpressionSyntax memberAccess && memberAccess.Expression == receiver)
+        {
+            // receiver.Ext(...)
+            var outer = SkipWrappersUp(memberAccess);
+            if (outer.Parent is not InvocationExpressionSyntax invocation || SkipWrappersDown(invocation.Expression) != memberAccess)
+                return false;
+
+            method = GetMethodSymbol(model.GetSymbolInfo(invocation));
+        }
+        else if (receiver.Parent is ConditionalAccessExpressionSyntax conditional && conditional.Expression == receiver)
+        {
+            // receiver?.Ext(...): the WhenNotNull side starts with a MemberBindingExpression.
+            var binding = FindLeadingMemberBinding(conditional.WhenNotNull);
+            method = binding == null ? null : GetMethodSymbol(model.GetSymbolInfo(binding));
+        }
+        else
+        {
             return false;
+        }
 
-        var outer = SkipWrappersUp(memberAccess);
-        if (outer.Parent is not InvocationExpressionSyntax invocation || SkipWrappersDown(invocation.Expression) != memberAccess)
-            return false;
+        return method != null && IsReceiverParameterCaptured(method);
+    }
 
-        var info = model.GetSymbolInfo(invocation);
-        var method = info.Symbol as IMethodSymbol;
-        if (method == null && info.CandidateSymbols.Length == 1)
-            method = info.CandidateSymbols[0] as IMethodSymbol;
+    /// <summary>
+    /// Finds the <see cref="MemberBindingExpressionSyntax"/> that a conditional-access
+    /// <c>WhenNotNull</c> expression starts with, for example <c>.Chk()</c> in
+    /// <c>x?.Chk()</c> or <c>x?.Chk().Other()</c>, looking through parentheses and <c>!</c>.
+    /// </summary>
+    private static MemberBindingExpressionSyntax? FindLeadingMemberBinding(ExpressionSyntax whenNotNull)
+    {
+        ExpressionSyntax current = SkipWrappersDown(whenNotNull);
+        while (true)
+        {
+            switch (current)
+            {
+                case MemberBindingExpressionSyntax binding:
+                    return binding;
+                case InvocationExpressionSyntax invocation:
+                    current = SkipWrappersDown(invocation.Expression);
+                    continue;
+                case MemberAccessExpressionSyntax memberAccess:
+                    current = SkipWrappersDown(memberAccess.Expression);
+                    continue;
+                case ElementAccessExpressionSyntax elementAccess:
+                    current = SkipWrappersDown(elementAccess.Expression);
+                    continue;
+                default:
+                    return null;
+            }
+        }
+    }
 
-        if (method == null)
-            return false;
+    private static IMethodSymbol? GetMethodSymbol(SymbolInfo info)
+    {
+        if (info.Symbol is IMethodSymbol method)
+            return method;
 
+        return info.CandidateSymbols.Length == 1 ? info.CandidateSymbols[0] as IMethodSymbol : null;
+    }
+
+    /// <summary>
+    /// True when <paramref name="method"/> is a reduced classic extension method (or a
+    /// C# 14 extension-block member) whose receiver parameter is named by a
+    /// <c>[CallerArgumentExpression]</c> parameter.
+    /// </summary>
+    private static bool IsReceiverParameterCaptured(IMethodSymbol method)
+    {
         string receiverParameterName;
         if (method.ReducedFrom is { } reducedFrom)
         {

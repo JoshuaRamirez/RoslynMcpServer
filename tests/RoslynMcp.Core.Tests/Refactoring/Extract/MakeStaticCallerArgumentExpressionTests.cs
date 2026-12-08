@@ -187,6 +187,66 @@ public partial class MakeStaticOperationTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    private const string MakeStaticConditionalExtensionReceiverSource = """
+        using System.Runtime.CompilerServices;
+        public static class Ext
+        {
+            public static void Chk(this string v, [CallerArgumentExpression(nameof(v))] string e = "")
+                => System.Console.WriteLine("checked: " + e);
+        }
+        public class Calc { public string Name(int v) => v.ToString(); }
+        public class Shop
+        {
+            private readonly Calc _calc = new();
+            public void Run() => _calc.Name(3)?.Chk();
+        }
+        """;
+
+    private const string MakeStaticParenthesizedConditionalExtensionReceiverSource = """
+        using System.Runtime.CompilerServices;
+        public static class Ext
+        {
+            public static void Chk(this string v, [CallerArgumentExpression(nameof(v))] string e = "")
+                => System.Console.WriteLine("checked: " + e);
+        }
+        public class Calc { public string Name(int v) => v.ToString(); }
+        public class Shop
+        {
+            private readonly Calc _calc = new();
+            public void Run() => (_calc.Name(3))?.Chk();
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task MakeStatic_CallSiteInsideConditionalExtensionReceiverCapturedByCallerArgumentExpression_Refuses(bool preview, bool parenthesized)
+    {
+        var source = parenthesized
+            ? MakeStaticParenthesizedConditionalExtensionReceiverSource
+            : MakeStaticConditionalExtensionReceiverSource;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new MakeStaticOperation(workspace.Context);
+        var span = FindSpan(source, "Name");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new MakeStaticParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            SymbolName = "Name",
+            Preview = preview
+        }));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
 }
 
 public partial class MakeNonStaticOperationTests
@@ -332,6 +392,50 @@ public partial class MakeNonStaticOperationTests
             EndLine = span.EndLine,
             EndColumn = span.EndColumn,
             SymbolName = "Triple",
+            Preview = preview
+        }));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    private const string MakeNonStaticConditionalExtensionReceiverSource = """
+        using System.Runtime.CompilerServices;
+        public static class Ext
+        {
+            public static void Chk(this string v, [CallerArgumentExpression(nameof(v))] string e = "")
+                => System.Console.WriteLine("checked: " + e);
+        }
+        public class Calc
+        {
+            public static string Nm(int v) => v.ToString();
+            public void Run() { Calc.Nm(2)?.Chk(); }
+        }
+        public class Shop
+        {
+            private readonly Calc _calc = new();
+            public void Run() { Calc.Nm(3)?.Chk(); }
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MakeNonStatic_CallSiteInsideConditionalExtensionReceiverCapturedByCallerArgumentExpression_Refuses(bool preview)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MakeNonStaticConditionalExtensionReceiverSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new MakeNonStaticOperation(workspace.Context);
+        var span = FindSpan(MakeNonStaticConditionalExtensionReceiverSource, "Nm");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new MakeNonStaticParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            SymbolName = "Nm",
             Preview = preview
         }));
 
