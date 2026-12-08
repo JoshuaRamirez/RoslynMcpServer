@@ -417,4 +417,29 @@ public class RenameSymbolAliasAnyTypeCrossFileTests
         Assert.Equal(ErrorCodes.SymbolNotFound, exception.ErrorCode);
         Assert.Equal(Normalize(source), Normalize(await File.ReadAllTextAsync(workspace.SourcePath)));
     }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SingleSite_UnusedGlobalTupleAlias_CrossFileGlobalAliasCollision_IsRefusedWith3010(bool preview)
+    {
+        const string a = "global using Pt = (int X, int Y);\n";
+        const string b = "global using Point2 = long[];\n";
+        await using var workspace = await TempWorkspace.CreateAsync(("A.cs", a), ("B.cs", b));
+        var beforeA = await File.ReadAllBytesAsync(workspace.PathOf("A.cs"));
+        var beforeB = await File.ReadAllBytesAsync(workspace.PathOf("B.cs"));
+
+        var exception = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+            {
+                SourceFile = workspace.PathOf("A.cs"),
+                SymbolName = "Pt",
+                NewName = "Point2",
+                Preview = preview
+            }));
+
+        Assert.Equal(ErrorCodes.NameConflictScope, exception.ErrorCode);
+        Assert.Equal(beforeA, await File.ReadAllBytesAsync(workspace.PathOf("A.cs")));
+        Assert.Equal(beforeB, await File.ReadAllBytesAsync(workspace.PathOf("B.cs")));
+    }
 }
