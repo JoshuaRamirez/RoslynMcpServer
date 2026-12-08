@@ -1088,6 +1088,155 @@ public sealed class ExtractMethodOperation : RefactoringOperationBase<ExtractMet
         }
     }
 
+    /// <summary>
+    /// Display string for an extracted input parameter. When the variable's
+    /// declared type is an annotated reference type (<c>string?</c>) but the
+    /// nullable flow state at its first read inside the selection is
+    /// <c>NullableFlowState.NotNull</c>, the annotation is dropped so
+    /// the extracted body does not get new CS8602 (#3348). Otherwise the
+    /// declared type is kept. The declared annotation is also kept when the
+    /// selection writes the variable anywhere (<see cref="DataFlowAnalysis.WrittenInside"/>),
+    /// because the extracted body can then assign null to a parameter the
+    /// caller saw as not-null (CS8600). Identifiers inside <c>nameof(...)</c>
+    /// are not reads.
+    /// </summary>
+    private static string StripAnnotationWhenFlowNotNull(
+        ITypeSymbol type,
+        ISymbol param,
+        List<SyntaxNode> selectedNodes,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        var declared = type.ToDisplayString();
+        if (!type.IsReferenceType || type.NullableAnnotation != NullableAnnotation.Annotated)
+            return declared;
+
+        if (IsWrittenInsideSelection(param, selectedNodes, semanticModel))
+            return declared;
+
+        IdentifierNameSyntax? firstRead = null;
+        foreach (var node in selectedNodes)
+        {
+            foreach (var identifier in node.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+            {
+                if (firstRead != null && identifier.SpanStart >= firstRead.SpanStart)
+                    continue;
+                if (IsInsideNameofArgument(identifier))
+                    continue;
+                var symbol = semanticModel.GetSymbolInfo(identifier, cancellationToken).Symbol;
+                if (SymbolEqualityComparer.Default.Equals(symbol, param))
+                    firstRead = identifier;
+            }
+        }
+
+        if (firstRead == null)
+            return declared;
+
+        var flow = semanticModel.GetTypeInfo(firstRead, cancellationToken).Nullability.FlowState;
+        return flow == NullableFlowState.NotNull
+            ? type.WithNullableAnnotation(NullableAnnotation.NotAnnotated).ToDisplayString()
+            : declared;
+    }
+
+    /// <summary>
+    /// True when <paramref name="param"/> is written anywhere inside the
+    /// selection, by any means (assignment, deconstruction, <c>out</c>/<c>ref</c>
+    /// argument, <c>??=</c>, increment). Uses Roslyn's data flow analysis and
+    /// falls back to a conservative syntax scan when it is unavailable.
+    /// </summary>
+    private static bool IsWrittenInsideSelection(
+        ISymbol param,
+        List<SyntaxNode> selectedNodes,
+        SemanticModel semanticModel)
+    {
+        var dataFlow = TryAnalyzeDataFlowWithRoslyn(selectedNodes, semanticModel);
+        if (dataFlow is { Succeeded: true })
+        {
+            return dataFlow.WrittenInside.Any(symbol =>
+                SymbolEqualityComparer.Default.Equals(symbol, param));
+        }
+
+        foreach (var node in selectedNodes)
+        {
+            foreach (var identifier in node.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+            {
+                if (IsInsideNameofArgument(identifier))
+                    continue;
+
+                var symbol = semanticModel.GetSymbolInfo(identifier).Symbol;
+                if (SymbolEqualityComparer.Default.Equals(symbol, param)
+                    && IsWriteTarget(identifier))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Conservative syntax check: true when <paramref name="identifier"/> may be
+    /// the target of a write (left side of an assignment or deconstruction,
+    /// <c>out</c>/<c>ref</c> argument, increment/decrement, or <c>foreach</c> variable).
+    /// </summary>
+    private static bool IsWriteTarget(IdentifierNameSyntax identifier)
+    {
+        for (SyntaxNode? current = identifier; current.Parent != null; current = current.Parent)
+        {
+            switch (current.Parent)
+            {
+                case AssignmentExpressionSyntax assignment when assignment.Left == current:
+                case ArgumentSyntax argument
+                    when argument.Expression == current
+                         && argument.RefKindKeyword.Kind() is SyntaxKind.OutKeyword or SyntaxKind.RefKeyword:
+                case PrefixUnaryExpressionSyntax prefix
+                    when prefix.Operand == current
+                         && prefix.Kind() is SyntaxKind.PreIncrementExpression or SyntaxKind.PreDecrementExpression:
+                case PostfixUnaryExpressionSyntax postfix
+                    when postfix.Operand == current
+                         && postfix.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression:
+                case ForEachVariableStatementSyntax forEachVariable when forEachVariable.Variable == current:
+                    return true;
+
+                // Keep climbing through tuple / parenthesized targets such as
+                // `(s, var t) = ...`, `((s, t), u) = ...`, or `foreach ((s, t) in ...)`.
+                case TupleExpressionSyntax:
+                case ForEachVariableStatementSyntax:
+                case ArgumentSyntax:
+                case ParenthesizedExpressionSyntax:
+                    continue;
+
+                default:
+                    return false;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="node"/> occurs inside a real <c>nameof(...)</c>
+    /// operator argument. Uses <see cref="SyntaxToken.Text"/> so an escaped
+    /// <c>@nameof(...)</c> method call is not treated as unevaluated.
+    /// </summary>
+    private static bool IsInsideNameofArgument(SyntaxNode node)
+    {
+        foreach (var ancestor in node.Ancestors())
+        {
+            // Text == "nameof" excludes verbatim @nameof (ValueText is still "nameof").
+            if (ancestor is InvocationExpressionSyntax
+                {
+                    Expression: IdentifierNameSyntax { Identifier.Text: "nameof" }
+                })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static (MethodDeclarationSyntax Method, ExpressionSyntax Call) BuildExtractedMethod(
         ExtractMethodParams @params,
         List<SyntaxNode> selectedNodes,
@@ -1111,8 +1260,13 @@ public sealed class ExtractMethodOperation : RefactoringOperationBase<ExtractMet
 
             if (type != null)
             {
+                // A guarded string? parameter / local is not-null at the
+                // selection; type the extracted parameter from that flow
+                // state instead of the declared annotation (#3348).
+                var parameterType = StripAnnotationWhenFlowNotNull(
+                    type, param, selectedNodes, semanticModel, cancellationToken);
                 parameters.Add(SyntaxFactory.Parameter(SyntaxFactory.Identifier(param.Name))
-                    .WithType(SyntaxFactory.ParseTypeName(type.ToDisplayString())));
+                    .WithType(SyntaxFactory.ParseTypeName(parameterType)));
                 arguments.Add(SyntaxFactory.Argument(SyntaxFactory.IdentifierName(param.Name)));
             }
         }
