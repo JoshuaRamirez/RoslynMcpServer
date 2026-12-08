@@ -15,7 +15,7 @@ namespace RoslynMcp.Core.Tests.Refactoring.Organize;
 /// Unit tests for RemoveUnusedUsingsOperation semantic validation, plus
 /// operation-level <c>allFiles</c> optional <c>sourceFile</c> coverage.
 /// </summary>
-public class RemoveUnusedUsingsOperationTests
+public partial class RemoveUnusedUsingsOperationTests
 {
     #region All Usings Used Tests
 
