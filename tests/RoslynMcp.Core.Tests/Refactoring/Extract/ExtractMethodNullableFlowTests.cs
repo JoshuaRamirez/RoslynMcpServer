@@ -51,8 +51,7 @@ public class ExtractMethodNullableFlowTests
 
         Assert.True(result.Success, result.Error?.Message);
         var after = await File.ReadAllTextAsync(workspace.SourcePath);
-        Assert.Contains("void Report(string s)", after, StringComparison.Ordinal);
-        Assert.DoesNotContain("Report(string? s)", after, StringComparison.Ordinal);
+        Assert.Equal("private static void Report(string s)", SignatureLine(after, "Report"));
         Assert.Empty(await workspace.GetNullableDiagnosticsAsync());
     }
 
@@ -64,8 +63,7 @@ public class ExtractMethodNullableFlowTests
 
         Assert.True(result.Success, result.Error?.Message);
         var after = await File.ReadAllTextAsync(workspace.SourcePath);
-        Assert.Contains("void PrintHit(string hit)", after, StringComparison.Ordinal);
-        Assert.DoesNotContain("PrintHit(string? hit)", after, StringComparison.Ordinal);
+        Assert.Equal("private static void PrintHit(string hit)", SignatureLine(after, "PrintHit"));
         Assert.Empty(await workspace.GetNullableDiagnosticsAsync());
     }
 
@@ -79,7 +77,7 @@ public class ExtractMethodNullableFlowTests
         Assert.True(result.Success, result.Error?.Message);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
         var snippets = string.Join("\n", result.PendingChanges?.Select(c => c.AfterSnippet) ?? []);
-        Assert.Contains("void Report(string s)", snippets, StringComparison.Ordinal);
+        Assert.Equal("private static void Report(string s)", SignatureLine(snippets, "Report"));
     }
 
     [SkippableFact]
@@ -91,7 +89,156 @@ public class ExtractMethodNullableFlowTests
 
         Assert.True(result.Success, result.Error?.Message);
         var after = await File.ReadAllTextAsync(workspace.SourcePath);
-        Assert.Contains("void Forgiving(string? s)", after, StringComparison.Ordinal);
+        Assert.Equal("private static void Forgiving(string? s)", SignatureLine(after, "Forgiving"));
+    }
+
+    // Each case: a guarded string? that is written later inside the selection.
+    // Selection markers: << start, >> end (stripped before compiling).
+    private const string LaterNullSource = """
+        using System;
+        public static class W {
+            public static void LaterNull(string? s) {
+                if (s == null) return;
+                <<Console.WriteLine(s);
+                s = null;
+                Console.WriteLine(s ?? "gone");>>
+            }
+
+            public static void Main() { }
+        }
+        """;
+
+    private const string ConditionalNullSource = """
+        using System;
+        public static class W {
+            public static void ConditionalNull(string? s, bool b) {
+                if (s == null) return;
+                <<Console.WriteLine(s);
+                if (b) s = null;
+                Console.WriteLine(s ?? "gone");>>
+            }
+
+            public static void Main() { }
+        }
+        """;
+
+    private const string OutWriteSource = """
+        using System;
+        public static class W {
+            static bool TryGet(out string? v) { v = null; return false; }
+
+            public static void OutWrite(string? s) {
+                if (s == null) return;
+                <<Console.WriteLine(s);
+                TryGet(out s);
+                Console.WriteLine(s ?? "gone");>>
+            }
+
+            public static void Main() { }
+        }
+        """;
+
+    private const string DeconstructWriteSource = """
+        using System;
+        public static class W {
+            public static void DeconstructWrite(string? s) {
+                if (s == null) return;
+                <<Console.WriteLine(s);
+                (s, var t) = ((string?)null, 1);
+                Console.WriteLine((s ?? "gone") + t);>>
+            }
+
+            public static void Main() { }
+        }
+        """;
+
+    private const string NameofFirstSource = """
+        using System;
+        public static class W {
+            public static void NameofFirst(string? s) {
+                <<Console.WriteLine(nameof(s));
+                Console.WriteLine(s ?? "x");>>
+            }
+
+            public static void Main() { }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task ExtractMethod_GuardedNullableLaterNullWrite_KeepsNullableAnnotation()
+    {
+        await AssertExtractedSignatureAsync(LaterNullSource, "WriteLater", "private static void WriteLater(string? s)");
+    }
+
+    [SkippableFact]
+    public async Task ExtractMethod_GuardedNullableConditionalNullWrite_KeepsNullableAnnotation()
+    {
+        await AssertExtractedSignatureAsync(ConditionalNullSource, "WriteConditional", "private static void WriteConditional(string? s, bool b)");
+    }
+
+    [SkippableFact]
+    public async Task ExtractMethod_GuardedNullableOutWrite_KeepsNullableAnnotation()
+    {
+        await AssertExtractedSignatureAsync(OutWriteSource, "WriteOut", "private static void WriteOut(string? s)");
+    }
+
+    [SkippableFact]
+    public async Task ExtractMethod_GuardedNullableDeconstructionWrite_KeepsNullableAnnotation()
+    {
+        await AssertExtractedSignatureAsync(DeconstructWriteSource, "WriteDeconstruct", "private static void WriteDeconstruct(string? s)");
+    }
+
+    [SkippableFact]
+    public async Task ExtractMethod_NameofFirstOnUnguardedNullable_KeepsNullableAnnotation()
+    {
+        await AssertExtractedSignatureAsync(NameofFirstSource, "NameofThenRead", "private static void NameofThenRead(string? s)");
+    }
+
+    private static async Task AssertExtractedSignatureAsync(string markedSource, string methodName, string expectedSignature)
+    {
+        var start = markedSource.IndexOf("<<", StringComparison.Ordinal);
+        var end = markedSource.IndexOf(">>", StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start, "selection markers missing");
+        var source = markedSource.Remove(end, 2).Remove(start, 2);
+        end -= 2;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var result = await ExtractRange(workspace, source, start, end, methodName);
+
+        Assert.True(result.Success, result.Error?.Message);
+        var after = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Equal(expectedSignature, SignatureLine(after, methodName));
+        Assert.Empty(await workspace.GetNullableDiagnosticsAsync());
+    }
+
+    private static string SignatureLine(string text, string methodName)
+    {
+        var lines = text.Replace("\r", string.Empty).Split('\n')
+            .Select(line => line.Trim())
+            .Where(line => line.Contains(" void " + methodName + "(", StringComparison.Ordinal))
+            .ToList();
+        Assert.Single(lines);
+        return lines[0];
+    }
+
+    private static Task<RefactoringResult> ExtractRange(
+        TempWorkspace workspace,
+        string source,
+        int startIndex,
+        int endIndex,
+        string methodName)
+    {
+        var (startLine, startColumn) = Position(source, startIndex);
+        var (endLine, endColumn) = Position(source, endIndex);
+        return new ExtractMethodOperation(workspace.Context).ExecuteAsync(new ExtractMethodParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = startLine,
+            StartColumn = startColumn,
+            EndLine = endLine,
+            EndColumn = endColumn,
+            MethodName = methodName
+        });
     }
 
     private static Task<RefactoringResult> Extract(
