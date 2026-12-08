@@ -143,6 +143,12 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
                 IEnumerator<int> IEnumerable<int>.GetEnumerator() { yield break; }
                 IEnumerator IEnumerable.GetEnumerator() { yield break; }
             }
+            public struct PPatS : IEnumerable<int>
+            {
+                public PCur GetEnumerator() => new PCur(); // PPatS pattern
+                IEnumerator<int> IEnumerable<int>.GetEnumerator() { yield break; }
+                IEnumerator IEnumerable.GetEnumerator() { yield break; }
+            }
             public class PubImpl : IEnumerable<int>
             {
                 public IEnumerator<int> GetEnumerator() { yield break; } // PubImpl public
@@ -174,7 +180,7 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
                 public More() : this([.. new PSeq()]) { } // ctorSpread
                 public int[] this[int i] => [.. new PSeq()]; // indexerSpread
                 public static int[] operator +(More a, More b) => [.. new PSeq()]; // operatorSpread
-                public void InterfaceTargets(List<int> list, PPat pp)
+                public void InterfaceTargets(List<int> list, PPat pp, PPatS ps)
                 {
                     IEnumerable<int> ifaceSeq = [0, .. new PSeq()];
                     IList<int> ilistSeq = [0, .. new PSeq()];
@@ -182,6 +188,8 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
                     IList<int> ilistList = [0, .. list];
                     IEnumerable<int> ifacePat = [0, .. pp];
                     int[] patArr = [.. pp];
+                    IEnumerable<int> ifacePatS = [0, .. ps];
+                    int[] patSArr = [.. ps];
                 }
                 public void Builders(List<int> list, ImmutableArray<int> imm)
                 {
@@ -523,7 +531,18 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
             ".ctor,this[],op_Addition,InterfaceTargets,InterfaceTargets,Builders,Gen");
 
     [SkippableFact]
-    public async Task IEnumerableOperandWithNonIEnumeratorPattern_ReportedIntoInterfaceAndArrayTargets() =>
+    public async Task StructOperandWithNonIEnumeratorPattern_ReportedIntoInterfaceAndArrayTargets() =>
+        // A struct that implements IEnumerable<int> and also has a public pattern GetEnumerator
+        // returning a non-IEnumerator type (PCur): [0, .. ps] / [.. ps] call the pattern method.
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "// PPatS pattern", "GetEnumerator"),
+            "ifacePatS,patSArr", "InterfaceTargets,InterfaceTargets");
+
+    [SkippableFact]
+    public async Task ClassOperandWithNonIEnumeratorPattern_ReportedIntoInterfaceAndArrayTargets() =>
+        // The class counterpart of the struct case. Run on .NET SDK 9.0.320 (compiler 4.14.0-3.26064.1)
+        // against int[], List<int>, IEnumerable<int>, IList<int>, Span<int> and HashSet<int> targets, a
+        // class operand with a public pattern GetEnumerator also has that method called (never the
+        // IEnumerable<int> one, never Enumerable.ToArray / ToList), so [0, .. pp] / [.. pp] are sites.
         await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "// PPat pattern", "GetEnumerator"),
             "ifacePat,patArr", "InterfaceTargets,InterfaceTargets");
 
