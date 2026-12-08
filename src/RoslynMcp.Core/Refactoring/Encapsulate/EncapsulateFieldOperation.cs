@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
@@ -1253,6 +1254,26 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
             }
         }
 
+        // Inactive preprocessor branches are disabled trivia, invisible to
+        // SymbolFinder, so the semantic rewrites above leave them stale: a
+        // same-type use in `#if !DEBUG` stayed `foo` after the backing field
+        // became `_foo`, breaking the Release build (#3477). Rewrite whole-word
+        // `foo` / `@foo` there with the same replacement the semantic rewrite
+        // would pick: the renamed backing field inside the containing type, the
+        // property (or the renamed backing field when updateReferences is false)
+        // elsewhere.
+        var inactiveInternalReplacement = fieldRenamed ? newFieldName : null;
+        if (inactiveInternalReplacement != null || referenceReplacement != null)
+        {
+            newSolution = await RewriteInactiveFieldTextAsync(
+                newSolution,
+                fieldSymbol.ContainingType,
+                fieldName,
+                inactiveInternalReplacement,
+                referenceReplacement,
+                cancellationToken);
+        }
+
         return newSolution;
     }
 
@@ -1541,6 +1562,187 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                 ? $"{externalRefCount} external references will follow the renamed backing field"
                 : "external references will not be updated";
         return $"Encapsulate field '{fieldName}' as property '{propertyName}' ({referenceClause})";
+    }
+
+
+    /// <summary>
+    /// Rewrites whole-word uses of <paramref name="fieldName"/> (plain or
+    /// verbatim <c>@foo</c>) inside disabled preprocessor trivia (#3477).
+    /// Disabled text inside the selected field's containing type (same rule as
+    /// <see cref="IsInsideContainingType"/>: innermost enclosing type
+    /// declaration) takes <paramref name="internalReplacement"/>; disabled text
+    /// elsewhere takes <paramref name="externalReplacement"/>. A null
+    /// replacement leaves that region untouched. Comments and string / char
+    /// literals are separate trivia / tokens and are never touched;
+    /// interpolation holes are scanned too.
+    /// </summary>
+    private static async Task<Solution> RewriteInactiveFieldTextAsync(
+        Solution solution,
+        INamedTypeSymbol containingType,
+        string fieldName,
+        string? internalReplacement,
+        string? externalReplacement,
+        CancellationToken cancellationToken)
+    {
+        var bareFieldName = SyntaxIdentifierValidation.NormalizeIdentifier(fieldName);
+        var containingMetadataName = GetMetadataName(containingType);
+
+        foreach (var project in solution.Projects)
+        {
+            foreach (var document in project.Documents)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!document.SupportsSyntaxTree || document is SourceGeneratedDocument)
+                    continue;
+
+                var root = await document.GetSyntaxRootAsync(cancellationToken);
+                if (root == null)
+                    continue;
+
+                SemanticModel? model = null;
+                var originals = new List<SyntaxTrivia>();
+                var replacements = new List<SyntaxTrivia>();
+                foreach (var trivia in root.DescendantTrivia(descendIntoTrivia: true))
+                {
+                    if (!trivia.IsKind(SyntaxKind.DisabledTextTrivia))
+                        continue;
+
+                    var original = trivia.ToFullString();
+                    if (!original.Contains(bareFieldName, StringComparison.Ordinal))
+                        continue;
+
+                    model ??= await document.GetSemanticModelAsync(cancellationToken);
+                    var insideContainingType = model != null &&
+                        IsTriviaInsideContainingType(trivia, model, containingMetadataName, cancellationToken);
+                    var replacement = insideContainingType ? internalReplacement : externalReplacement;
+                    if (replacement == null)
+                        continue;
+
+                    var rewritten = ReplaceIdentifierInDisabledText(original, bareFieldName, replacement);
+                    if (rewritten == original)
+                        continue;
+
+                    originals.Add(trivia);
+                    replacements.Add(SyntaxFactory.DisabledText(rewritten));
+                }
+
+                if (originals.Count == 0)
+                    continue;
+
+                var index = 0;
+                root = root.ReplaceTrivia(originals, (_, _) => replacements[index++]);
+                solution = solution.WithDocumentSyntaxRoot(document.Id, root);
+            }
+        }
+
+        return solution;
+    }
+
+    /// <summary>
+    /// True when the token owning <paramref name="trivia"/> sits in a type
+    /// declaration whose declared type has metadata name
+    /// <paramref name="containingMetadataName"/> (innermost enclosing type).
+    /// </summary>
+    private static bool IsTriviaInsideContainingType(
+        SyntaxTrivia trivia,
+        SemanticModel model,
+        string containingMetadataName,
+        CancellationToken cancellationToken)
+    {
+        if (model.SyntaxTree != trivia.SyntaxTree)
+            return false;
+
+        var innermost = trivia.Token.Parent?
+            .AncestorsAndSelf()
+            .OfType<TypeDeclarationSyntax>()
+            .FirstOrDefault();
+        if (innermost == null)
+            return false;
+
+        return model.GetDeclaredSymbol(innermost, cancellationToken) is INamedTypeSymbol declared &&
+               GetMetadataName(declared) == containingMetadataName;
+    }
+
+    /// <summary>
+    /// Lexes disabled text and replaces identifier tokens whose unescaped
+    /// value is <paramref name="bareFieldName"/> with
+    /// <paramref name="replacement"/>, keeping each token's trivia. String and
+    /// char literals are single tokens and are skipped; comments are trivia.
+    /// Interpolated strings are one token, so their holes are re-parsed.
+    /// </summary>
+    private static string ReplaceIdentifierInDisabledText(
+        string text,
+        string bareFieldName,
+        string replacement)
+    {
+        var tokens = SyntaxFactory.ParseTokens(text)
+            .Where(token => !token.IsKind(SyntaxKind.EndOfFileToken))
+            .ToList();
+
+        var edits = new List<(TextSpan Span, string Replacement)>();
+        foreach (var token in tokens)
+        {
+            if (token.IsKind(SyntaxKind.IdentifierToken))
+            {
+                if (token.ValueText == bareFieldName && token.Text != replacement)
+                    edits.Add((token.Span, replacement));
+            }
+            else if (token.IsKind(SyntaxKind.InterpolatedStringToken))
+            {
+                AddInterpolationHoleIdentifierEdits(token, bareFieldName, replacement, edits);
+            }
+        }
+
+        if (edits.Count == 0)
+            return text;
+
+        var builder = new System.Text.StringBuilder(text);
+        foreach (var (span, edit) in edits.OrderByDescending(edit => edit.Span.Start))
+        {
+            builder.Remove(span.Start, span.Length);
+            builder.Insert(span.Start, edit);
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// <c>ParseTokens</c> lexes a whole interpolated string as one token, so
+    /// identifiers in its holes are invisible to the token scan. Re-parses the
+    /// token and scans each hole expression (and alignment) recursively, so
+    /// nested interpolated strings are covered. A token that does not re-parse
+    /// cleanly is left untouched.
+    /// </summary>
+    private static void AddInterpolationHoleIdentifierEdits(
+        SyntaxToken token,
+        string bareFieldName,
+        string replacement,
+        List<(TextSpan Span, string Replacement)> edits)
+    {
+        var tokenText = token.Text;
+        if (SyntaxFactory.ParseExpression(tokenText) is not InterpolatedStringExpressionSyntax interpolated ||
+            interpolated.FullSpan.Length != tokenText.Length ||
+            interpolated.ContainsDiagnostics)
+        {
+            return;
+        }
+
+        foreach (var hole in interpolated.Contents.OfType<InterpolationSyntax>())
+        {
+            AddHolePartEdit(hole.Expression);
+            if (hole.AlignmentClause != null)
+                AddHolePartEdit(hole.AlignmentClause.Value);
+        }
+
+        void AddHolePartEdit(ExpressionSyntax part)
+        {
+            var partText = part.ToString();
+            var rewritten = ReplaceIdentifierInDisabledText(partText, bareFieldName, replacement);
+            if (rewritten == partText)
+                return;
+
+            edits.Add((new TextSpan(token.SpanStart + part.SpanStart, partText.Length), rewritten));
+        }
     }
 
 }
