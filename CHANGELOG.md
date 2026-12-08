@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `inline_variable` no longer reports success when a local initialized with a lambda or anonymous method is used as an invocation, member-access, element-access, or `?.` receiver (#3326). It used to paste `(() => 7)()` or `(delegate { return 7; }).Invoke()`, which fails with CS0149 / CS0023 because an anonymous function has no type until it is converted to a delegate. A delegate cast is not always possible (a natural-type `var` lambda with default or `params` parameters), so the single-site call now refuses with 3030 InvalidSelection and `allFiles` skips that local. Lambda locals passed as arguments and method-group locals (`var m = Math.Abs; m(-2)`) still inline.
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed

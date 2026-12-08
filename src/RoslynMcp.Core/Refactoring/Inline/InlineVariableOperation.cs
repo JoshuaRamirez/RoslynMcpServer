@@ -223,6 +223,17 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
             }
         }
 
+        // A lambda / anonymous method has no type until converted to a delegate, so pasting it
+        // as the receiver of (), .M, [i], ?. or a postfix operator yields CS0149 / CS0023 even
+        // when parenthesized. A natural-type var lambda cannot always be cast either, so
+        // refuse instead of writing broken code. #3326
+        if (IsAnonymousFunctionReceiverInline(initializerExpression, usages))
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSelection,
+                $"Cannot inline variable '{variableName}': its initializer is a lambda or anonymous method and a use is an invocation, member-access, element-access, or conditional-access receiver.");
+        }
+
         if (IsReassigned(usageScope, variableName, variableSymbol, initializerExpression, semanticModel, cancellationToken))
         {
             throw new RefactoringException(
@@ -546,6 +557,9 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
             }
         }
 
+        if (IsAnonymousFunctionReceiverInline(initializerExpression, usages))
+            return null;
+
         if (IsReassigned(usageScope, variableName, variableSymbol, initializerExpression, semanticModel, cancellationToken))
             return null;
 
@@ -641,6 +655,46 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="initializer"/> is (a parenthesized) lambda or anonymous
+    /// method and at least one use is the receiver of an invocation, member access, element
+    /// access, conditional access (<c>?.</c>), or postfix operator, looking through parentheses
+    /// around the use. Parentheses alone do not make an anonymous function invocable. #3326
+    /// </summary>
+    private static bool IsAnonymousFunctionReceiverInline(
+        ExpressionSyntax initializer,
+        IEnumerable<IdentifierNameSyntax> usages)
+    {
+        var expression = initializer;
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+            expression = parenthesized.Expression;
+
+        if (expression is not AnonymousFunctionExpressionSyntax)
+            return false;
+
+        return usages.Any(IsReceiverUse);
+    }
+
+    private static bool IsReceiverUse(IdentifierNameSyntax usage)
+    {
+        SyntaxNode current = usage;
+        while (current.Parent is ParenthesizedExpressionSyntax parenthesized &&
+               parenthesized.Expression == current)
+        {
+            current = parenthesized;
+        }
+
+        return current.Parent switch
+        {
+            MemberAccessExpressionSyntax member => member.Expression == current,
+            ElementAccessExpressionSyntax element => element.Expression == current,
+            InvocationExpressionSyntax invocation => invocation.Expression == current,
+            ConditionalAccessExpressionSyntax conditional => conditional.Expression == current,
+            PostfixUnaryExpressionSyntax postfix => postfix.Operand == current,
+            _ => false
+        };
     }
 
     /// <summary>
