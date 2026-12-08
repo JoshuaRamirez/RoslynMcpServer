@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `make_static` and `make_non_static` now refuse, with 4004 CompilationError, when a call site they would rewrite sits inside an argument captured by `[CallerArgumentExpression]` (#3389). `ArgumentOutOfRangeException.ThrowIfNegative(calc.Offset(3))` previously became `ThrowIfNegative(Calc.Offset(3))`, changing `ParamName` from `calc.Offset(3)` to `Calc.Offset(3)`, and a custom guard `Guard.That(_calc.Double(3) == 6)` (or `Guard.That(Calc.Triple(2) == 6)` for `make_non_static`, rewritten to `this.Triple(2)` / `_calc.Triple(3)`) silently changed its captured text while the build stayed clean. Apply and preview now refuse and write nothing; `allFiles` skips those methods. Call sites outside a captured argument are still rewritten.
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed
