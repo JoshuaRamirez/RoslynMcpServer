@@ -191,9 +191,9 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
         // not reported by SymbolFinder.FindCallersAsync; add them here so the same filters apply. #3363
         foreach (var site in await ImplicitDisposeSiteFinder.FindAsync(symbol, Context.Solution, cancellationToken))
         {
-            var siteCaller = site.EnclosingSymbol == null
-                ? null
-                : DeclaringSiteSymbol.AssociateSynthesizedBackingField(site.EnclosingSymbol) ?? site.EnclosingSymbol;
+            // Same calling-symbol mapping as Roslyn's own callers (accessor -> property / indexer /
+            // event, lambda -> enclosing member), so CallerName and the filters match explicit calls.
+            var siteCaller = DeclaringSiteSymbol.ResolveCallingSymbol(site.EnclosingSymbol);
             if (siteCaller == null || !callingSymbolFilter.Matches(siteCaller))
                 continue;
 

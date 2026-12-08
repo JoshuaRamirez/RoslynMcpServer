@@ -193,6 +193,215 @@ public class FindReferencesImplicitDisposeTests
         Assert.Single(callers, r => r == Position("static void UseDecl()", "using"));
     }
 
+    // Calling-symbol shapes for #3363: the same shapes hold an explicit `Dispose()` call and an
+    // implicit `foreach` / `await using` site. find_callers must report the same CallerName for both.
+    private const string ShapesSource = """
+        using System;
+        using System.Threading.Tasks;
+
+        public sealed class Bag { public En GetEnumerator() => new En(); }
+        public sealed class En : IDisposable
+        {
+            int i;
+            public int Current => i;
+            public bool MoveNext() => i++ < 1;
+            public void Dispose() { }
+        }
+        public sealed class ARes : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() => default;
+        }
+        public class Shapes
+        {
+            public Action FieldLambda = () => { foreach (var x in new Bag()) { } /*FL-implicit*/ new En().Dispose(); /*FL-explicit*/ };
+
+            public Shapes()
+            {
+                foreach (var x in new Bag()) { } /*C-implicit*/
+                new En().Dispose(); /*C-explicit*/
+            }
+
+            public int Total
+            {
+                get
+                {
+                    foreach (var x in new Bag()) { } /*P-implicit*/
+                    new En().Dispose(); /*P-explicit*/
+                    return 0;
+                }
+            }
+
+            public int this[int index]
+            {
+                get
+                {
+                    foreach (var x in new Bag()) { } /*I-implicit*/
+                    new En().Dispose(); /*I-explicit*/
+                    return index;
+                }
+            }
+
+            public event Action Ev
+            {
+                add
+                {
+                    foreach (var x in new Bag()) { } /*E-implicit*/
+                    new En().Dispose(); /*E-explicit*/
+                }
+                remove { }
+            }
+
+            public void Local()
+            {
+                void Inner()
+                {
+                    foreach (var x in new Bag()) { } /*LF-implicit*/
+                    new En().Dispose(); /*LF-explicit*/
+                }
+                Inner();
+            }
+
+            public async Task AsyncMethod()
+            {
+                Func<Task> a = async () =>
+                {
+                    foreach (var x in new Bag()) { } /*L-implicit*/
+                    await using var r = new ARes(); /*L-implicit-await*/
+                    new En().Dispose(); /*L-explicit*/
+                };
+                await a();
+            }
+        }
+        """;
+
+    private static (int Line, int Column) Marker(string source, string marker, string token)
+    {
+        var lines = source.Replace("\r\n", "\n").Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var comment = lines[i].IndexOf("/*" + marker + "*/", StringComparison.Ordinal);
+            if (comment < 0)
+                continue;
+            var index = lines[i].LastIndexOf(token, comment, StringComparison.Ordinal);
+            return (i + 1, index + 1);
+        }
+
+        throw new InvalidOperationException($"marker not found: {marker}");
+    }
+
+    private static async Task<(List<(string Name, int Line, int Column)> Callers, int Total)> CallersDetailedAsync(
+        TempWorkspace workspace,
+        (int Line, int Column) target,
+        string? nameFilter = null,
+        string? kindFilter = null)
+    {
+        var result = await new FindCallersOperation(workspace.Context).ExecuteAsync(new FindCallersParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = target.Line,
+            Column = target.Column,
+            NameFilter = nameFilter,
+            KindFilter = kindFilter
+        });
+        Assert.True(result.Success, result.Error?.Message);
+        return (result.Data!.Callers.Select(c => (c.CallerName, c.Line, c.Column)).ToList(), result.Data.TotalCount);
+    }
+
+    private static (int Line, int Column) EnDisposeTarget() => TargetOn("public void Dispose()", "Dispose");
+
+    private static (int Line, int Column) TargetOn(string declaration, string name)
+    {
+        var (line, column) = PositionIn(ShapesSource, declaration);
+        return (line, column + declaration.IndexOf(name, StringComparison.Ordinal));
+    }
+
+    private static (int Line, int Column) PositionIn(string source, string marker)
+    {
+        var lines = source.Replace("\r\n", "\n").Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var index = lines[i].IndexOf(marker, StringComparison.Ordinal);
+            if (index >= 0)
+                return (i + 1, index + 1);
+        }
+
+        throw new InvalidOperationException($"marker not found: {marker}");
+    }
+
+    [SkippableFact]
+    public async Task FindCallers_ImplicitForeachSites_ReportSameCallerNameAsExplicitDisposeCalls()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ShapesSource);
+        var (callers, _) = await CallersDetailedAsync(workspace, EnDisposeTarget());
+
+        string NameAt(string marker, string token)
+        {
+            var (line, column) = Marker(ShapesSource, marker, token);
+            var matches = callers.Where(c => c.Line == line && c.Column == column).ToList();
+            Assert.Single(matches);
+            return matches[0].Name;
+        }
+
+        var shapes = new[] { "FL", "C", "P", "I", "E", "LF", "L" };
+        foreach (var shape in shapes)
+        {
+            var explicitName = NameAt(shape + "-explicit", "Dispose");
+            var implicitName = NameAt(shape + "-implicit", "foreach");
+            Assert.Equal(explicitName, implicitName);
+        }
+
+        Assert.Equal("FieldLambda", NameAt("FL-implicit", "foreach"));
+        Assert.Equal(".ctor", NameAt("C-implicit", "foreach"));
+        Assert.Equal("Total", NameAt("P-implicit", "foreach"));
+        Assert.Equal("this[]", NameAt("I-implicit", "foreach"));
+        Assert.Equal("Ev", NameAt("E-implicit", "foreach"));
+        Assert.Equal("Inner", NameAt("LF-implicit", "foreach"));
+        Assert.Equal("AsyncMethod", NameAt("L-implicit", "foreach"));
+        Assert.Equal(14, callers.Count);
+    }
+
+    [SkippableTheory]
+    [InlineData("Total", null, new[] { "P-explicit", "P-implicit" })]
+    [InlineData("this[]", null, new[] { "I-explicit", "I-implicit" })]
+    [InlineData("Ev", null, new[] { "E-explicit", "E-implicit" })]
+    [InlineData("AsyncMethod", null, new[] { "L-explicit", "L-implicit" })]
+    [InlineData("FieldLambda", null, new[] { "FL-explicit", "FL-implicit" })]
+    [InlineData("get_", null, new string[] { })]
+    [InlineData("add_", null, new string[] { })]
+    [InlineData(null, "Property", new[] { "P-explicit", "P-implicit", "I-explicit", "I-implicit" })]
+    [InlineData(null, "Event", new[] { "E-explicit", "E-implicit" })]
+    [InlineData(null, "Field", new[] { "FL-explicit", "FL-implicit" })]
+    public async Task FindCallers_ImplicitSites_NameAndKindFiltersJudgeCallingSymbol(
+        string? nameFilter, string? kindFilter, string[] expectedMarkers)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ShapesSource);
+        var (callers, total) = await CallersDetailedAsync(
+            workspace, EnDisposeTarget(), nameFilter, kindFilter);
+
+        var expected = expectedMarkers
+            .Select(m => Marker(ShapesSource, m, m.EndsWith("implicit", StringComparison.Ordinal) ? "foreach" : "Dispose"))
+            .OrderBy(p => p.Line).ThenBy(p => p.Column)
+            .ToList();
+        var actual = callers.Select(c => (c.Line, c.Column)).OrderBy(p => p.Line).ThenBy(p => p.Column).ToList();
+        Assert.Equal(expected, actual);
+        Assert.Equal(expected.Count, total);
+    }
+
+    [SkippableFact]
+    public async Task FindCallers_AwaitUsingInLambda_ReportsEnclosingMethod()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ShapesSource);
+        var target = TargetOn("public ValueTask DisposeAsync()", "DisposeAsync");
+        var (callers, _) = await CallersDetailedAsync(workspace, target);
+
+        var site = Marker(ShapesSource, "L-implicit-await", "using");
+        var match = Assert.Single(callers, c => (c.Line, c.Column) == site);
+        Assert.Equal("AsyncMethod", match.Name);
+
+        var (filtered, _) = await CallersDetailedAsync(workspace, target, nameFilter: "AsyncMethod");
+        Assert.Contains(filtered, c => (c.Line, c.Column) == site);
+    }
+
     private sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }
