@@ -604,7 +604,8 @@ public sealed class MoveTypeToFileOperation
         var sourcePragma = PragmaWarningState.At(sourceRoot, typeNode.SpanStart);
 
         // Create the target file content
-        var targetContent = CreateTargetFileContent(typeNode, namespaceName, usings, sourcePragma.BuildDisableLines());
+        var carriedPragma = PragmaWarningState.CarriedInto(usings, typeNode);
+        var targetContent = CreateTargetFileContent(typeNode, namespaceName, usings, sourcePragma, carriedPragma);
 
         // Check if target document exists
         var targetDoc = _context.GetDocumentByPath(@params.TargetFile!);
@@ -668,18 +669,11 @@ public sealed class MoveTypeToFileOperation
         TypeDeclarationSyntax typeNode,
         string? namespaceName,
         List<UsingDirectiveSyntax> usings,
-        string pragmaPrefix = "")
+        PragmaWarningState sourcePragma,
+        PragmaWarningState carriedPragma)
     {
         // Build using directives
         var usingStatements = string.Join("\n", usings.Select(u => u.ToFullString().TrimEnd()));
-
-        // A pragma already carried by a using's leading trivia (pragma above
-        // the first using) must not be emitted twice.
-        // The same goes for a pragma in the moved type's own leading trivia.
-        if (pragmaPrefix.Length > 0
-            && (usingStatements.Contains(pragmaPrefix.Trim(), StringComparison.Ordinal)
-                || typeNode.ToFullString().Contains(pragmaPrefix.Trim(), StringComparison.Ordinal)))
-            pragmaPrefix = "";
 
         // Get the type declaration with original formatting
         var typeDecl = typeNode.ToFullString();
@@ -702,7 +696,41 @@ public sealed class MoveTypeToFileOperation
         }
 
         content = content.TrimStart();
-        return pragmaPrefix.Length == 0 ? content : pragmaPrefix + content;
+
+        // The #pragma warning directives copied verbatim (using trivia and the
+        // type's leading trivia) already put the new file in the source state:
+        // nothing to reconstruct. Compared structurally, so a comment or a
+        // pragma later in the type body that mentions the same text, a bare
+        // disable vs "disable CS0168", or CS06180 vs CS0618 cannot hide a
+        // missing suppression (review on #3670).
+        if (carriedPragma.SameAs(sourcePragma))
+            return content;
+
+        var pragmaPrefix = sourcePragma.BuildDisableLines();
+        if (pragmaPrefix.Length == 0)
+            return content;
+
+        // Place the reconstructed state after the copied usings and their
+        // directive trivia, so a restore carried above a using cannot cancel it.
+        return InsertAfterCopiedUsings(content, pragmaPrefix);
+    }
+
+    private static string InsertAfterCopiedUsings(string content, string pragmaPrefix)
+    {
+        var root = CSharpSyntaxTree.ParseText(content).GetCompilationUnitRoot();
+        if (root.Usings.Count == 0)
+            return pragmaPrefix + content;
+
+        // SpanStart of the next token is after that token's leading trivia.
+        var insertAt = root.Usings[^1].GetLastToken().GetNextToken().SpanStart;
+        if (insertAt >= content.Length)
+            return content + "\n" + pragmaPrefix;
+
+        var prefix = pragmaPrefix;
+        if (insertAt > 0 && content[insertAt - 1] != '\n')
+            prefix = "\n" + prefix;
+
+        return content.Insert(insertAt, prefix);
     }
 
     private SyntaxNode AddTypeToExistingFile(

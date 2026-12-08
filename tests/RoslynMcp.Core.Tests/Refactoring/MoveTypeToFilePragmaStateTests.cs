@@ -155,6 +155,233 @@ public class MoveTypeToFilePragmaStateTests
         Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
     }
 
+    // Reviewer FINDINGS at 79098af5 on #3670. Finding 1: the "already carried"
+    // check was a substring search over the using text and the whole moved type.
+    // Finding 2: the reconstructed prefix was put before the copied usings.
+
+    [SkippableFact]
+    public async Task MoveTypeToFile_CommentMentioningPragmaInTypeLeadingTrivia_StillCopiesPragma()
+    {
+        var source = $$"""
+            #pragma warning disable CS0618
+            namespace Shop;
+
+            {{Legacy}}
+
+            // TODO: drop #pragma warning disable CS0618 once migrated
+            {{WidgetType}}
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var target = await MoveAsync(workspace, "Widget");
+
+        var moved = Normalize(await File.ReadAllTextAsync(target));
+        Assert.Equal(
+            """
+            #pragma warning disable CS0618
+
+            namespace Shop;
+
+
+            // TODO: drop #pragma warning disable CS0618 once migrated
+            public class Widget
+            {
+                public int Compute(int v) => Legacy.Old(v) * 2;
+            }
+            """,
+            moved);
+        Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
+    }
+
+    [SkippableFact]
+    public async Task MoveTypeToFile_LaterPragmaInTypeBody_StillCopiesFileLevelPragma()
+    {
+        var source = $$"""
+            #pragma warning disable CS0618
+            namespace Shop;
+
+            {{Legacy}}
+
+            public class Widget
+            {
+                public int Compute(int v) => Legacy.Old(v) * 2;
+
+            #pragma warning disable CS0618
+                public int Other() => 1;
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var target = await MoveAsync(workspace, "Widget");
+
+        var moved = Normalize(await File.ReadAllTextAsync(target));
+        Assert.Equal(
+            """
+            #pragma warning disable CS0618
+
+            namespace Shop;
+
+
+            public class Widget
+            {
+                public int Compute(int v) => Legacy.Old(v) * 2;
+
+            #pragma warning disable CS0618
+                public int Other() => 1;
+            }
+            """,
+            moved);
+        Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
+    }
+
+    [SkippableFact]
+    public async Task MoveTypeToFile_BareDisableOnNamespace_OtherIdAboveUsing_CopiesBareDisableAfterUsings()
+    {
+        var source = $$"""
+            #pragma warning disable CS0168
+            using System;
+
+            #pragma warning disable
+            namespace Shop;
+
+            {{Legacy}}
+
+            {{WidgetType}}
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var target = await MoveAsync(workspace, "Widget");
+
+        var moved = Normalize(await File.ReadAllTextAsync(target));
+        Assert.Equal(
+            """
+            #pragma warning disable CS0168
+            using System;
+
+            #pragma warning disable
+
+            namespace Shop;
+
+
+            public class Widget
+            {
+                public int Compute(int v) => Legacy.Old(v) * 2;
+            }
+            """,
+            moved);
+        Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
+    }
+
+    [SkippableFact]
+    public async Task MoveTypeToFile_LongerIdAboveUsing_ShorterIdOnNamespace_CopiesShorterIdAfterUsings()
+    {
+        var source = $$"""
+            #pragma warning disable CS06180
+            using System;
+
+            #pragma warning disable CS0618
+            namespace Shop;
+
+            {{Legacy}}
+
+            {{WidgetType}}
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var target = await MoveAsync(workspace, "Widget");
+
+        var moved = Normalize(await File.ReadAllTextAsync(target));
+        Assert.Equal(
+            """
+            #pragma warning disable CS06180
+            using System;
+
+            #pragma warning disable CS0618, CS06180
+
+            namespace Shop;
+
+
+            public class Widget
+            {
+                public int Compute(int v) => Legacy.Old(v) * 2;
+            }
+            """,
+            moved);
+        Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
+    }
+
+    [SkippableFact]
+    public async Task MoveTypeToFile_RestoreAboveUsing_DisableOnNamespace_PutsDisableAfterUsings()
+    {
+        var source = $$"""
+            #pragma warning restore CS0618
+            using System;
+
+            #pragma warning disable CS0618
+            namespace Shop;
+
+            {{Legacy}}
+
+            {{WidgetType}}
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var target = await MoveAsync(workspace, "Widget");
+
+        var moved = Normalize(await File.ReadAllTextAsync(target));
+        Assert.Equal(
+            """
+            #pragma warning restore CS0618
+            using System;
+
+            #pragma warning disable CS0618
+
+            namespace Shop;
+
+
+            public class Widget
+            {
+                public int Compute(int v) => Legacy.Old(v) * 2;
+            }
+            """,
+            moved);
+        Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
+    }
+
+    [SkippableFact]
+    public async Task MoveTypeToFile_NoNamespace_RestoreAboveUsing_DisableInTypeLeadingTrivia_PutsDisableBeforeType()
+    {
+        var source = """
+            #pragma warning restore CS0618
+            using System;
+
+            [System.Obsolete("Use NewApi")]
+            public static class Legacy
+            {
+                public static int Old(int v) => v + 1;
+            }
+
+            #pragma warning disable CS0618
+            public class Widget
+            {
+                public int Compute(int v) => Legacy.Old(v) * 2;
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var target = await MoveAsync(workspace, "Widget");
+
+        var moved = Normalize(await File.ReadAllTextAsync(target));
+        Assert.Equal(
+            """
+            #pragma warning restore CS0618
+            using System;
+
+
+            #pragma warning disable CS0618
+            public class Widget
+            {
+                public int Compute(int v) => Legacy.Old(v) * 2;
+            }
+            """,
+            moved);
+        Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
+    }
+
     private static async Task<string> MoveAsync(TempWorkspace workspace, string symbol)
     {
         var target = Path.Combine(workspace.DirectoryPath, symbol + ".cs");
