@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `find_references` and `find_callers` now report implicit uses of a user-defined `operator true` / `operator false` (#3362). These operators are invoked with no token of their own, in a boolean context (`if (flag)`, `flag ? a : b`, `while` / `do` / `for` conditions) and as the short-circuit test of a user-defined `&&` (`op_False`) or `||` (`op_True`), so Roslyn's `SymbolFinder` missed them and both tools returned only the definition (`find_callers`: no callers) with `success: true`. An extra `IOperation` pass, run only when the target is `op_True` / `op_False`, adds those sites; they go through the same file / project / site filters, sorting and `maxResults` as the other results. Other symbols are unaffected.
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed
