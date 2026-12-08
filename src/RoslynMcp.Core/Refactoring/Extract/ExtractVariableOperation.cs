@@ -739,7 +739,8 @@ public sealed class ExtractVariableOperation : RefactoringOperationBase<ExtractV
             : new List<ExpressionSyntax> { expression };
 
         // #3319: a hole of an interpolated string lowered through an
-        // [InterpolatedStringHandler] with an out bool shouldAppend parameter is
+        // [InterpolatedStringHandler] that can skip holes (out bool shouldAppend
+        // constructor, or bool-returning AppendLiteral/AppendFormatted) is
         // evaluated only when the handler accepts it; hoisting it would make it
         // run unconditionally.
         if (replacements.Any(replacement =>
@@ -747,7 +748,7 @@ public sealed class ExtractVariableOperation : RefactoringOperationBase<ExtractV
         {
             throw new RefactoringException(
                 ErrorCodes.InvalidSelection,
-                "Cannot extract an expression from an interpolation hole of an [InterpolatedStringHandler] argument whose handler can skip holes (out bool shouldAppend); hoisting it would evaluate it unconditionally.");
+                "Cannot extract an expression from an interpolation hole of an [InterpolatedStringHandler] argument whose handler can skip holes (out bool shouldAppend, or a bool-returning AppendLiteral/AppendFormatted); hoisting it would evaluate it unconditionally.");
         }
 
         // ReplaceAll from a plain 2147483648 must not also rewrite the operand

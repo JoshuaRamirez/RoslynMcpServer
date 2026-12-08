@@ -43,6 +43,47 @@ public partial class ExtractVariableOperationTests
 
         """;
 
+    // #3319 follow-up: a handler whose AppendLiteral / AppendFormatted return bool is
+    // also conditional; a false return skips every later part of the string.
+    internal const string BoolAppendHandlerPrelude = """
+        using System;
+        using System.Runtime.CompilerServices;
+
+        class Stop
+        {
+            public static void Log(ref StopHandler h) { }
+        }
+
+        [InterpolatedStringHandler]
+        ref struct StopHandler
+        {
+            public StopHandler(int literalLength, int formattedCount) { }
+            public bool AppendLiteral(string s) => false;
+            public bool AppendFormatted<T>(T v) => false;
+        }
+
+        """;
+
+    internal const string VoidAppendHandlerPrelude = """
+        using System;
+        using System.Runtime.CompilerServices;
+
+        class Always
+        {
+            public static void Log(ref AlwaysHandler h) { }
+        }
+
+        [InterpolatedStringHandler]
+        ref struct AlwaysHandler
+        {
+            public AlwaysHandler(int literalLength, int formattedCount) { }
+            public void AppendLiteral(string s) { }
+            public void AppendFormatted<T>(T v) { }
+        }
+
+        """;
+
+
     private const string HandlerHoleSource = HandlerPrelude + """
         class P
         {
@@ -117,6 +158,82 @@ public partial class ExtractVariableOperationTests
         Assert.Contains("var v = Expensive();", updated);
         Assert.Contains("Log($\"value = {v}\")", updated);
     }
+
+    private const string BoolAppendHoleSource = BoolAppendHandlerPrelude + """
+        class P
+        {
+            static int calls;
+            static int Expensive() { calls++; return 42; }
+            static void Main()
+            {
+                Stop.Log($"{1}{Expensive()}");
+                Console.WriteLine($"calls={calls}");
+            }
+        }
+        """;
+
+    private const string VoidAppendHoleSource = VoidAppendHandlerPrelude + """
+        class P
+        {
+            static int calls;
+            static int Expensive() { calls++; return 42; }
+            static void Main()
+            {
+                Always.Log($"{1}{Expensive()}");
+                Console.WriteLine($"calls={calls}");
+            }
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExtractVariable_HoleInBoolReturningAppendInterpolatedStringHandler_Refuses(bool preview)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(BoolAppendHoleSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(BoolAppendHoleSource, "Expensive()", 2);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "v",
+            Preview = preview
+        }));
+
+        Assert.Equal(ErrorCodes.InvalidSelection, ex.ErrorCode);
+        Assert.Contains("InterpolatedStringHandler", ex.Message);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ExtractVariable_HoleInVoidReturningAppendInterpolatedStringHandler_StillExtracts()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(VoidAppendHoleSource);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(VoidAppendHoleSource, "Expensive()", 2);
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "v"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("var v = Expensive();", updated);
+        Assert.Contains("Always.Log($\"{1}{v}\")", updated);
+    }
+
 }
 
 public partial class IntroduceFieldOperationTests
@@ -216,5 +333,45 @@ public partial class IntroduceFieldOperationTests
             else endColumn++;
         }
         return (line, column, endLine, endColumn);
+    }
+
+    private const string BoolAppendHoleSource = ExtractVariableOperationTests.BoolAppendHandlerPrelude + """
+        class P
+        {
+            static int calls;
+            static int Expensive() { calls++; return 42; }
+            static void Main()
+            {
+                Stop.Log($"{1}{Expensive()}");
+                Console.WriteLine($"calls={calls}");
+            }
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IntroduceField_Static_HoleInBoolReturningAppendInterpolatedStringHandler_Refuses(bool preview)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(BoolAppendHoleSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new IntroduceFieldOperation(workspace.Context);
+        var span = FindSpanOccurrence(BoolAppendHoleSource, "Expensive()", 2);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new IntroduceFieldParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            FieldName = "_v",
+            IsStatic = true,
+            Preview = preview
+        }));
+
+        Assert.Equal(ErrorCodes.ExpressionNotFieldInitializable, ex.ErrorCode);
+        Assert.Contains("InterpolatedStringHandler", ex.Message);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 }

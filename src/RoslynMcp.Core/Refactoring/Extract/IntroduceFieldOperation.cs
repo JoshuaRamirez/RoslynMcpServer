@@ -636,7 +636,7 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             {
                 throw new RefactoringException(
                     ErrorCodes.ExpressionNotFieldInitializable,
-                    "Cannot introduce a field from an interpolation hole of an [InterpolatedStringHandler] argument whose handler can skip holes (out bool shouldAppend); the field initializer would evaluate it unconditionally.");
+                    "Cannot introduce a field from an interpolation hole of an [InterpolatedStringHandler] argument whose handler can skip holes (out bool shouldAppend, or a bool-returning AppendLiteral/AppendFormatted); the field initializer would evaluate it unconditionally.");
             }
         }
 
