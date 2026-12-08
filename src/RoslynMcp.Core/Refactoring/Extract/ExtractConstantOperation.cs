@@ -175,9 +175,9 @@ public sealed class ExtractConstantOperation : RefactoringOperationBase<ExtractC
             throw new RefactoringException(ErrorCodes.TypeNotFound, "Literal must be inside a type declaration.");
         }
 
-        // Interfaces remain valid single-site targets (public const is legal in
-        // default interface members). Bulk allFiles allows public const into
-        // interfaces and skips non-public visibility there (Codex P2).
+        // Interfaces remain valid targets. C# 8+ allows every accessibility on an
+        // interface const when the runtime supports default interface members
+        // (#3359); older targets still require public const.
         if (IsSpecialMinValueUnaryOperand(literal, semanticModel, cancellationToken))
         {
             throw new RefactoringException(
@@ -185,7 +185,7 @@ public sealed class ExtractConstantOperation : RefactoringOperationBase<ExtractC
                 "Cannot extract the operand of a special minimum-value unary expression (e.g. -2147483648 / -9223372036854775808 / -0x80000000); extract the full expression or choose another literal.");
         }
 
-        if (IsVisibilityIncompatibleWithContainingType(@params.Visibility, containingType))
+        if (IsVisibilityIncompatibleWithContainingType(@params.Visibility, containingType, semanticModel.Compilation))
         {
             throw new RefactoringException(
                 ErrorCodes.InvalidVisibility,
@@ -604,7 +604,7 @@ public sealed class ExtractConstantOperation : RefactoringOperationBase<ExtractC
         if (IsSpecialMinValueUnaryOperand(literal, semanticModel, cancellationToken))
             return null;
 
-        if (IsVisibilityIncompatibleWithContainingType(bulkParams.Visibility, containingType))
+        if (IsVisibilityIncompatibleWithContainingType(bulkParams.Visibility, containingType, semanticModel.Compilation))
             return null;
 
         var bareName = SyntaxIdentifierValidation.NormalizeIdentifier(constantName);
@@ -717,17 +717,20 @@ public sealed class ExtractConstantOperation : RefactoringOperationBase<ExtractC
 
     /// <summary>
     /// True when <paramref name="visibility"/> cannot be applied to
-    /// <paramref name="containingType"/> (interfaces require public const;
-    /// static classes / structs reject protected-family members) — bulk must
-    /// skip those sites (Codex P2).
+    /// <paramref name="containingType"/> (static classes / structs reject
+    /// protected-family members; interfaces require public const only when
+    /// non-public interface members are unavailable, i.e. before C# 8 or on a
+    /// runtime without default interface members, #3359) — bulk must skip
+    /// those sites (Codex P2).
     /// </summary>
     internal static bool IsVisibilityIncompatibleWithContainingType(
         string visibility,
-        TypeDeclarationSyntax containingType)
+        TypeDeclarationSyntax containingType,
+        Compilation? compilation = null)
     {
         var normalized = visibility.ToLowerInvariant();
         if (containingType is InterfaceDeclarationSyntax)
-            return normalized != "public";
+            return normalized != "public" && !SupportsNonPublicInterfaceMembers(containingType, compilation);
 
         var needsInheritance =
             normalized is "protected" or "protected internal" or "private protected";
@@ -750,6 +753,24 @@ public sealed class ExtractConstantOperation : RefactoringOperationBase<ExtractC
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when the interface may declare non-public members (C# 8+ and a
+    /// runtime with default interface members; CS8703 / CS8701 otherwise).
+    /// A null <paramref name="compilation"/> keeps the conservative public-only rule.
+    /// </summary>
+    private static bool SupportsNonPublicInterfaceMembers(
+        TypeDeclarationSyntax containingType,
+        Compilation? compilation)
+    {
+        if (compilation == null)
+            return false;
+
+        var languageVersion = (containingType.SyntaxTree.Options as CSharpParseOptions)?.LanguageVersion
+            ?? LanguageVersion.Default;
+        return languageVersion.MapSpecifiedToEffectiveVersion() >= LanguageVersion.CSharp8
+            && compilation.SupportsRuntimeCapability(RuntimeCapability.DefaultImplementationsOfInterfaces);
     }
 
     /// <summary>
