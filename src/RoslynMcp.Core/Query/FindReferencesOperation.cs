@@ -222,6 +222,36 @@ public sealed class FindReferencesOperation : QueryOperationBase<FindReferencesP
             }
         }
 
+        // Collection-expression spread elements bind GetEnumerator / MoveNext / Current with no
+        // name token, so SymbolFinder.FindReferencesAsync does not report them; add those sites
+        // here so the same filters apply. #3428
+        foreach (var site in await CollectionSpreadEnumeratorSiteFinder.FindAsync(symbol, Context.Solution, cancellationToken))
+        {
+            var siteLineSpan = site.Location.GetLineSpan();
+            var siteFile = site.Document.FilePath ?? siteLineSpan.Path;
+            var siteLine = siteLineSpan.StartLinePosition.Line + 1;
+            var siteColumn = siteLineSpan.StartLinePosition.Character + 1;
+            if (candidates.Any(c => c.Line == siteLine && c.Column == siteColumn &&
+                                    string.Equals(c.File, siteFile, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            if (!IsInReferenceFile(siteFile)) continue;
+            if (!IsInProjectScope(site.Document.Id)) continue;
+            if (namespaceScope != null
+                && !await namespaceScope.ContainsAsync(
+                    site.Location.SourceTree, site.Document, site.Location.SourceSpan.Start, cancellationToken))
+                continue;
+            if (siteSymbolFilter.IsActive
+                && !siteSymbolFilter.Matches(DeclaringSiteSymbol.Resolve(await siteResolver.GetEnclosingSymbolAsync(
+                    site.Location.SourceTree, site.Document, site.Location.SourceSpan.Start, cancellationToken))))
+                continue;
+
+            totalCount++;
+            candidates.Add((site.Location, siteFile, siteLine, siteColumn, IsDefinition: false));
+        }
+
         // SymbolFinder.FindReferencesAsync makes no ordering promise (the order changes from run to run),
         // so sort every matching location deterministically before maxResults keeps the first N (#3043):
         // file path (ordinal), then line, then column, a definition before a reference at the same
