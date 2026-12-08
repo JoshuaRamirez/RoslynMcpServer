@@ -187,6 +187,69 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
             }
         }
 
+        // Implicit op_True / op_False invocations have no token, so SymbolFinder misses them; add the
+        // enclosing member of each implicit site as a caller, through the same filters (#3362).
+        if (ImplicitTrueFalseOperatorUsages.IsTrueOrFalseOperator(symbol))
+        {
+            var seen = candidates
+                .Select(c => (c.Location.SourceTree, c.Location.SourceSpan))
+                .ToHashSet();
+            var implicitSiteResolver = new SiteEnclosingSymbolResolver(Context);
+            foreach (var (implicitDocument, implicitLocation) in await ImplicitTrueFalseOperatorUsages.FindAsync(
+                         symbol, Context.Solution, cancellationToken))
+            {
+                if (!seen.Add((implicitLocation.SourceTree, implicitLocation.SourceSpan))) continue;
+
+                var enclosing = await implicitSiteResolver.GetEnclosingSymbolAsync(
+                    implicitLocation.SourceTree, implicitDocument, implicitLocation.SourceSpan.Start, cancellationToken);
+                // Look through lambdas / anonymous methods to the declaring member (or field / property
+                // initializer), as SymbolFinder reports ordinary calls; local functions stay their own
+                // calling symbol, matching the regular find_callers path.
+                while (enclosing is IMethodSymbol { MethodKind: MethodKind.AnonymousFunction })
+                    enclosing = enclosing.ContainingSymbol;
+                // A property / indexer / event accessor body is attributed to the property or event.
+                if (enclosing is IMethodSymbol
+                    {
+                        MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd
+                            or MethodKind.EventRemove,
+                        AssociatedSymbol: IPropertySymbol or IEventSymbol
+                    } accessor)
+                    enclosing = accessor.AssociatedSymbol;
+                if (enclosing == null) continue;
+                var callingSymbol = DeclaringSiteSymbol.AssociateSynthesizedBackingField(enclosing) ?? enclosing;
+                if (!callingSymbolFilter.Matches(callingSymbol)) continue;
+
+                var lineSpan = implicitLocation.GetLineSpan();
+                if (callerFileKey != null)
+                {
+                    var locationPath = lineSpan.Path;
+                    if (!locationKeyCache!.TryGetValue(locationPath, out var locationKey))
+                    {
+                        locationKey = string.IsNullOrWhiteSpace(locationPath)
+                            ? locationPath
+                            : PathResolver.GetPathComparisonKey(locationPath);
+                        locationKeyCache[locationPath] = locationKey;
+                    }
+
+                    if (!string.Equals(locationKey, callerFileKey, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+
+                if (projectScope != null && !projectScope.Contains(implicitDocument.Id.ProjectId))
+                    continue;
+
+                if (namespaceScope != null
+                    && !await namespaceScope.ContainsAsync(
+                        implicitLocation.SourceTree, implicitDocument, implicitLocation.SourceSpan.Start,
+                        cancellationToken))
+                    continue;
+
+                totalCount++;
+                candidates.Add((implicitLocation, callingSymbol, lineSpan.Path, lineSpan.StartLinePosition.Line + 1,
+                    lineSpan.StartLinePosition.Character + 1, callingSymbol.ToDisplayString()));
+            }
+        }
+
         // SymbolFinder.FindCallersAsync makes no ordering promise (the order changes from run to run), so
         // sort every matching call site deterministically before maxResults keeps the first N (#3044):
         // file path (ordinal), then line, then column, then the caller's fully qualified name. Snippets
