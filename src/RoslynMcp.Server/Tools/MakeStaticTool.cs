@@ -33,7 +33,7 @@ public sealed class MakeStaticTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Make a selected instance method static when it does not use instance state. Adds the static modifier and updates call sites and method-group conversions to the containing type name. allFiles: true walks every C# file and makes every eligible ordinary instance method static (sourceFile optional when true; cannot be combined with startLine, startColumn, endLine, endColumn, or symbolName).";
+        "Make a selected instance method static when it does not use instance state. Adds the static modifier and updates call sites and method-group conversions to the containing type name. allFiles: true walks every C# file and makes every eligible ordinary instance method static (sourceFile optional when true; cannot be combined with startLine, startColumn, endLine, endColumn, or symbolName). A call site whose rewrite would change the receiver text inside an argument (or reduced extension-method receiver) captured by [CallerArgumentExpression] is refused with 4004 CompilationError, and allFiles skips that method.";
 
     /// <inheritdoc />
     public object InputSchema => new
