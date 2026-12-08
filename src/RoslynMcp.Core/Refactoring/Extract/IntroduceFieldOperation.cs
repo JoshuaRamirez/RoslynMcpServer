@@ -628,6 +628,16 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             replacements = @params.ReplaceAll
                 ? FindMatchingExpressions(GetContainingTypeOrThrow(expression), expression, semanticModel, cancellationToken)
                 : new List<SyntaxNode> { expression };
+
+            // #3319: see ExtractVariableOperation; a conditionally evaluated
+            // handler hole must not become an unconditional field initializer.
+            if (replacements.Any(replacement =>
+                    InterpolatedStringHandlerHelpers.IsInConditionallyEvaluatedInterpolationHole(replacement, semanticModel)))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.ExpressionNotFieldInitializable,
+                    "Cannot introduce a field from an interpolation hole of an [InterpolatedStringHandler] argument whose handler can skip holes (out bool shouldAppend, or a bool-returning AppendLiteral/AppendFormatted); the field initializer would evaluate it unconditionally.");
+            }
         }
 
         var planAnchor = local?.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() ?? expression!;
