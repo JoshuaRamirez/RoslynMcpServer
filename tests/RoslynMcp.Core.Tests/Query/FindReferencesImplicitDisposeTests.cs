@@ -402,6 +402,169 @@ public class FindReferencesImplicitDisposeTests
         Assert.Contains(filtered, c => (c.Line, c.Column) == site);
     }
 
+    // Lambdas / anonymous methods nested inside accessors (#3363 review): the calling symbol must be
+    // the property / indexer / event, the same as for an explicit Dispose() call in the same lambda.
+    private const string AccessorLambdaSource = """
+        using System;
+        using System.Threading.Tasks;
+
+        public sealed class Bag { public En GetEnumerator() => new En(); }
+        public sealed class En : IDisposable
+        {
+            int i;
+            public int Current => i;
+            public bool MoveNext() => i++ < 1;
+            public void Dispose() { }
+        }
+        public sealed class ARes : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() => default;
+        }
+        public class AccessorLambdas
+        {
+            public int GetterProp
+            {
+                get
+                {
+                    Action a = () => { foreach (var x in new Bag()) { } /*GL-implicit*/ new En().Dispose(); /*GL-explicit*/ };
+                    Func<Task> b = async () => { await using var r = new ARes(); /*GL-await*/ };
+                    return 0;
+                }
+            }
+
+            public int SetterProp
+            {
+                set
+                {
+                    Action a = delegate { foreach (var x in new Bag()) { } /*SL-implicit*/ new En().Dispose(); /*SL-explicit*/ };
+                    Func<Task> b = async delegate { await using var r = new ARes(); /*SL-await*/ };
+                    foreach (var x in new Bag()) { } /*SD-implicit*/
+                }
+            }
+
+            public int this[int index]
+            {
+                get
+                {
+                    Action a = () => { foreach (var x in new Bag()) { } /*IL-implicit*/ new En().Dispose(); /*IL-explicit*/ };
+                    Func<Task> b = async () => { await using var r = new ARes(); /*IL-await*/ };
+                    return index;
+                }
+                set
+                {
+                    foreach (var x in new Bag()) { } /*ISD-implicit*/
+                }
+            }
+
+            public event Action Ev
+            {
+                add
+                {
+                    Action a = () => { foreach (var x in new Bag()) { } /*EAL-implicit*/ new En().Dispose(); /*EAL-explicit*/ };
+                    Func<Task> b = async () => { await using var r = new ARes(); /*EAL-await*/ };
+                }
+                remove
+                {
+                    Action a = delegate { foreach (var x in new Bag()) { } /*ERL-implicit*/ new En().Dispose(); /*ERL-explicit*/ };
+                    Func<Task> b = async delegate { await using var r = new ARes(); /*ERL-await*/ };
+                    foreach (var x in new Bag()) { } /*ERD-implicit*/
+                }
+            }
+
+            public static int StaticProp
+            {
+                get
+                {
+                    foreach (var x in new Bag()) { } /*SP-implicit*/
+                    return 0;
+                }
+            }
+        }
+        """;
+
+    private static (int Line, int Column) AccessorTarget(string declaration, string name)
+    {
+        var (line, column) = PositionIn(AccessorLambdaSource, declaration);
+        return (line, column + declaration.IndexOf(name, StringComparison.Ordinal));
+    }
+
+    private static string CallerNameAt(
+        List<(string Name, int Line, int Column)> callers, string marker, string token)
+    {
+        var site = Marker(AccessorLambdaSource, marker, token);
+        var match = Assert.Single(callers, c => (c.Line, c.Column) == site);
+        return match.Name;
+    }
+
+    [SkippableFact]
+    public async Task FindCallers_ImplicitForeachInLambdaInsideAccessor_ReportsPropertyIndexerOrEvent()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(AccessorLambdaSource);
+        var (callers, _) = await CallersDetailedAsync(
+            workspace, AccessorTarget("public void Dispose()", "Dispose"));
+
+        foreach (var (shape, expected) in new[]
+                 {
+                     ("GL", "GetterProp"), ("SL", "SetterProp"), ("IL", "this[]"),
+                     ("EAL", "Ev"), ("ERL", "Ev")
+                 })
+        {
+            Assert.Equal(expected, CallerNameAt(callers, shape + "-explicit", "Dispose"));
+            Assert.Equal(expected, CallerNameAt(callers, shape + "-implicit", "foreach"));
+        }
+
+        // Direct (non-lambda) sites in a setter, an indexer setter, and an event remove accessor.
+        Assert.Equal("SetterProp", CallerNameAt(callers, "SD-implicit", "foreach"));
+        Assert.Equal("this[]", CallerNameAt(callers, "ISD-implicit", "foreach"));
+        Assert.Equal("Ev", CallerNameAt(callers, "ERD-implicit", "foreach"));
+        Assert.Equal("StaticProp", CallerNameAt(callers, "SP-implicit", "foreach"));
+    }
+
+    [SkippableFact]
+    public async Task FindCallers_AwaitUsingInLambdaInsideAccessor_ReportsPropertyIndexerOrEvent()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(AccessorLambdaSource);
+        var (callers, _) = await CallersDetailedAsync(
+            workspace, AccessorTarget("public ValueTask DisposeAsync()", "DisposeAsync"));
+
+        Assert.Equal("GetterProp", CallerNameAt(callers, "GL-await", "using"));
+        Assert.Equal("SetterProp", CallerNameAt(callers, "SL-await", "using"));
+        Assert.Equal("this[]", CallerNameAt(callers, "IL-await", "using"));
+        Assert.Equal("Ev", CallerNameAt(callers, "EAL-await", "using"));
+        Assert.Equal("Ev", CallerNameAt(callers, "ERL-await", "using"));
+        Assert.Equal(5, callers.Count);
+    }
+
+    [SkippableTheory]
+    [InlineData(true, new[] { "SP-implicit" })]
+    [InlineData(false, new[]
+    {
+        "GL-implicit", "GL-explicit", "SL-implicit", "SL-explicit", "SD-implicit",
+        "IL-implicit", "IL-explicit", "ISD-implicit",
+        "EAL-implicit", "EAL-explicit", "ERL-implicit", "ERL-explicit", "ERD-implicit"
+    })]
+    public async Task FindCallers_ImplicitSitesInAccessors_StaticFilterJudgesPropertyOrEvent(
+        bool staticFilter, string[] expectedMarkers)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(AccessorLambdaSource);
+        var result = await new FindCallersOperation(workspace.Context).ExecuteAsync(new FindCallersParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = AccessorTarget("public void Dispose()", "Dispose").Line,
+            Column = AccessorTarget("public void Dispose()", "Dispose").Column,
+            StaticFilter = staticFilter
+        });
+        Assert.True(result.Success, result.Error?.Message);
+
+        var expected = expectedMarkers
+            .Select(m => Marker(AccessorLambdaSource, m, m.EndsWith("explicit", StringComparison.Ordinal) ? "Dispose" : "foreach"))
+            .OrderBy(p => p.Line).ThenBy(p => p.Column)
+            .ToList();
+        var actual = result.Data!.Callers.Select(c => (c.Line, c.Column)).OrderBy(p => p.Line).ThenBy(p => p.Column).ToList();
+        Assert.Equal(expected, actual);
+        Assert.Equal(expected.Count, result.Data.TotalCount);
+    }
+
     private sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }
