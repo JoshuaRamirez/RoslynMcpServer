@@ -1271,8 +1271,65 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not get semantic model.");
 
             ValidateReceiver(methodSymbol, invocation);
+            ValidateAnonymousFunctionResultUse(methodSyntax, methodSymbol, invocation);
             ValidateArgumentEvaluation(methodSyntax, methodSymbol, invocation, model, usageCounts);
         }
+    }
+
+    /// <summary>
+    /// Refuses a call site whose result is used as the receiver of (), .M, ?., [i] or a
+    /// postfix operator (including !) when the inlined result is a lambda or anonymous
+    /// method. An anonymous function has no type until it is converted to a delegate, so
+    /// Make()() would become (() => 7)() (CS0149) and Make().Invoke() would become
+    /// (() => 7).Invoke() (CS0023); parentheses cannot fix that. #3336
+    /// </summary>
+    private static void ValidateAnonymousFunctionResultUse(
+        MethodDeclarationSyntax methodSyntax,
+        IMethodSymbol methodSymbol,
+        InvocationExpressionSyntax invocation)
+    {
+        if (!ReturnsAnonymousFunction(methodSyntax) || !IsReceiverUse(invocation))
+            return;
+
+        throw new RefactoringException(
+            ErrorCodes.InvalidSelection,
+            $"Cannot inline method '{methodSymbol.Name}' at a call site that invokes or accesses a member of its result: the result is a lambda or anonymous method, which cannot be called or dereferenced without a delegate type.");
+    }
+
+    private static bool ReturnsAnonymousFunction(MethodDeclarationSyntax methodSyntax)
+    {
+        var result = methodSyntax.ExpressionBody?.Expression;
+        if (result == null &&
+            methodSyntax.Body is { Statements.Count: 1 } body &&
+            body.Statements[0] is ReturnStatementSyntax singleReturn)
+        {
+            result = singleReturn.Expression;
+        }
+
+        while (result is ParenthesizedExpressionSyntax parenthesized)
+            result = parenthesized.Expression;
+
+        return result is AnonymousFunctionExpressionSyntax;
+    }
+
+    private static bool IsReceiverUse(ExpressionSyntax expression)
+    {
+        SyntaxNode current = expression;
+        while (current.Parent is ParenthesizedExpressionSyntax parenthesized &&
+               parenthesized.Expression == current)
+        {
+            current = parenthesized;
+        }
+
+        return current.Parent switch
+        {
+            InvocationExpressionSyntax outer => outer.Expression == current,
+            MemberAccessExpressionSyntax member => member.Expression == current,
+            ConditionalAccessExpressionSyntax conditional => conditional.Expression == current,
+            ElementAccessExpressionSyntax element => element.Expression == current,
+            PostfixUnaryExpressionSyntax postfix => postfix.Operand == current,
+            _ => false
+        };
     }
 
     private static void ValidateReceiver(IMethodSymbol methodSymbol, InvocationExpressionSyntax invocation)
@@ -1824,6 +1881,15 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 return node;
 
             var expression = CreateInlinedExpression(node);
+
+            // As an invocation target or ?. receiver, a non-primary result such as a ?? b
+            // would otherwise bind as a ?? b() / a ?? b?.M(). #3336
+            if (node.Parent is InvocationExpressionSyntax outer && outer.Expression == node ||
+                node.Parent is ConditionalAccessExpressionSyntax conditional && conditional.Expression == node)
+            {
+                return ParenthesizeIfNeeded(expression, node.Parent, forceForReceiver: true).WithTriviaFrom(node);
+            }
+
             return ParenthesizeIfNeeded(expression, node.Parent).WithTriviaFrom(node);
         }
 
@@ -1937,13 +2003,19 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
             return (T)rewriter.Visit(node)!;
         }
 
-        private static ExpressionSyntax ParenthesizeIfNeeded(ExpressionSyntax expression, SyntaxNode? parent)
+        private static ExpressionSyntax ParenthesizeIfNeeded(
+            ExpressionSyntax expression,
+            SyntaxNode? parent,
+            bool forceForReceiver = false)
         {
             if (expression is IdentifierNameSyntax or LiteralExpressionSyntax or ParenthesizedExpressionSyntax
                 or InvocationExpressionSyntax or MemberAccessExpressionSyntax)
             {
                 return expression;
             }
+
+            if (forceForReceiver)
+                return SyntaxFactory.ParenthesizedExpression(expression);
 
             if (parent is BinaryExpressionSyntax or MemberAccessExpressionSyntax or ConditionalExpressionSyntax
                 or PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax or ElementAccessExpressionSyntax
