@@ -14,7 +14,7 @@ namespace RoslynMcp.Core.Tests.Refactoring.Extract;
 /// <summary>
 /// Operation-level tests for <see cref="IntroduceFieldOperation"/>.
 /// </summary>
-public class IntroduceFieldOperationTests
+public partial class IntroduceFieldOperationTests
 {
     #region Input Validation
 

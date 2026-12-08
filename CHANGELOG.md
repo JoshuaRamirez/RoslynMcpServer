@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `extract_variable` and `introduce_field` now refuse to hoist an interpolation hole out of an interpolated string that is lowered through an `[InterpolatedStringHandler]` whose constructor has an `out bool shouldAppend` parameter (#3319). Selecting `Expensive()` in `log.Log($"value = {Expensive()}")` with such a logger handler previously reported success and moved the call into a local / static field initializer, so it ran even when the handler would have skipped the hole (`calls=0` became `calls=1`) with a clean build. `extract_variable` now refuses with 3030 InvalidSelection and `introduce_field` with 3117 ExpressionNotFieldInitializable; apply and preview refuse and write nothing, and `allFiles` skips those expressions / locals. Holes in ordinary interpolated strings (plain `string` parameters) and handlers without `shouldAppend` still extract / promote.
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed

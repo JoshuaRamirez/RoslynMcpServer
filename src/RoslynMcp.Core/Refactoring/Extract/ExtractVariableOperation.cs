@@ -738,6 +738,18 @@ public sealed class ExtractVariableOperation : RefactoringOperationBase<ExtractV
             ? FindEquivalentExpressions(expression, semanticModel, cancellationToken)
             : new List<ExpressionSyntax> { expression };
 
+        // #3319: a hole of an interpolated string lowered through an
+        // [InterpolatedStringHandler] with an out bool shouldAppend parameter is
+        // evaluated only when the handler accepts it; hoisting it would make it
+        // run unconditionally.
+        if (replacements.Any(replacement =>
+                InterpolatedStringHandlerHelpers.IsInConditionallyEvaluatedInterpolationHole(replacement, semanticModel)))
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSelection,
+                "Cannot extract an expression from an interpolation hole of an [InterpolatedStringHandler] argument whose handler can skip holes (out bool shouldAppend); hoisting it would evaluate it unconditionally.");
+        }
+
         // ReplaceAll from a plain 2147483648 must not also rewrite the operand
         // of a -2147483648 site (CS0266 / CS0023); skip those like extract_constant (#3355).
         if (replaceAll)
