@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Fixed
+- `generate_property` now copies the wrapped field's nullable flow attributes (`[MaybeNull]`, `[NotNull]`, `[AllowNull]`, `[DisallowNull]` from `System.Diagnostics.CodeAnalysis`) onto the generated property (#3354). Wrapping a `[MaybeNull] T` field in `Cursor<T>` previously reported success and emitted `public T Current { get => current; set => current = value; }`, which added CS8603 (an error under `WarningsAsErrors=nullable`); a `[DisallowNull] string?` field likewise added CS8601 in the setter. Single-site, `allFiles` and preview now emit the attribute on its own line above the property, so the property keeps the field's null contract. Fields without these attributes are unchanged.
 - `extract_method` now types an extracted parameter from the variable's nullable flow state at its first read inside the selection (#3348). When an explicitly declared `string?` parameter or local had already been null-checked (a null guard before the selection), the extracted method still got `string?`; the moved statements dereferenced it and the tool reported success while adding CS8602 (an error under WarningsAsErrors=nullable). The extracted parameter is now `string` when that flow state is not-null, in apply and preview; an unguarded nullable variable, and a variable written inside the selection before its first read, keep the declared annotation.
 
 ## [0.19.1] - 2026-12-07
