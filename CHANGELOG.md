@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+- `inline_method` no longer reports success when the inlined method returns a lambda or anonymous method and the call's result is used as an invocation, member-access, `?.`, or element-access receiver (#3336). It used to paste the bare anonymous function (`Make()()` became `() => 7()`, `Make().Invoke()` became `(() => 7).Invoke()`, `Make()?.Invoke()` became `() => 7?.Invoke()`), which fails with CS0149 / CS1660 / CS0023; parentheses alone cannot give a lambda a delegate type. A single-site call with such a call site (preview included) is now refused with 3030 InvalidSelection, and `allFiles` skips that method. Call sites that assign the result to a typed local, pass it as an argument, or return it still inline. A non-primary result such as `B ?? A` that is itself invoked or used as a `?.` receiver is now parenthesized: `(B ?? A)()`, `(B ?? A)?.Invoke()`.
+
 ## [0.19.1] - 2026-12-07
 
 ### Fixed
