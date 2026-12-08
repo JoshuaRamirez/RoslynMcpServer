@@ -194,7 +194,10 @@ internal static class CollectionSpreadEnumeratorSiteFinder
     /// such a type included) is enumerated.</item>
     /// <item>An <c>IEnumerable</c> operand into such a target can go to a bulk helper, so it is reported
     /// only when it cannot: it does not implement <c>ICollection&lt;T&gt;</c> / <c>ICollection</c> and
-    /// its pattern enumerator is not an <c>IEnumerator</c>. This is conservative: the compiler also
+    /// its pattern enumerator is not an <c>IEnumerator</c>. Even then, a class operand whose pattern
+    /// enumerator is also a class is lowered through <c>IEnumerable&lt;T&gt;.GetEnumerator</c>, not the
+    /// pattern method (checked on a 4 enumerator x 2 operand x 11 target matrix), so it is reported
+    /// only when the operand or its pattern enumerator is a value type. This is conservative: the compiler also
     /// enumerates some operands skipped here (for example <c>[0, .. hashSet]</c> or
     /// <c>['a', .. str]</c> into an array, or an operand typed as a type parameter constrained to
     /// <c>IEnumerable&lt;T&gt;</c>), and those sites are not reported.</item>
@@ -228,9 +231,14 @@ internal static class CollectionSpreadEnumeratorSiteFinder
             return false;
 
         var enumeratorType = info.GetEnumeratorMethod?.ReturnType;
-        return enumeratorType != null
-            && enumeratorType.TypeKind != TypeKind.Error
-            && !IsOrImplements(enumeratorType, SpecialType.System_Collections_IEnumerator);
+        if (enumeratorType == null || enumeratorType.TypeKind == TypeKind.Error)
+            return false;
+
+        // A class operand with a class pattern enumerator goes through IEnumerable<T>.GetEnumerator.
+        if (!operandType.IsValueType && !enumeratorType.IsValueType)
+            return false;
+
+        return !IsOrImplements(enumeratorType, SpecialType.System_Collections_IEnumerator);
     }
 
     private static bool IsSpan(ITypeSymbol type) =>

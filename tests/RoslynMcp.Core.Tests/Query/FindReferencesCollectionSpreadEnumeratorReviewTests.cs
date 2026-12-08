@@ -149,6 +149,25 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
                 IEnumerator<int> IEnumerable<int>.GetEnumerator() { yield break; }
                 IEnumerator IEnumerable.GetEnumerator() { yield break; }
             }
+            public class CurC { public int Current => 0; public bool MoveNext() => false; }
+            public class PubC : IEnumerable<int>
+            {
+                public CurC GetEnumerator() => new CurC(); // PubC pattern
+                IEnumerator<int> IEnumerable<int>.GetEnumerator() { yield break; }
+                IEnumerator IEnumerable.GetEnumerator() { yield break; }
+            }
+            public class PubD : IEnumerable<int>
+            {
+                public CurC GetEnumerator() => new CurC(); // PubD pattern
+                IEnumerator<int> IEnumerable<int>.GetEnumerator() { yield break; }
+                IEnumerator IEnumerable.GetEnumerator() { yield break; }
+            }
+            public struct PubS : IEnumerable<int>
+            {
+                public CurC GetEnumerator() => new CurC(); // PubS pattern
+                IEnumerator<int> IEnumerable<int>.GetEnumerator() { yield break; }
+                IEnumerator IEnumerable.GetEnumerator() { yield break; }
+            }
             public class PubImpl : IEnumerable<int>
             {
                 public IEnumerator<int> GetEnumerator() { yield break; } // PubImpl public
@@ -190,6 +209,25 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
                     int[] patArr = [.. pp];
                     IEnumerable<int> ifacePatS = [0, .. ps];
                     int[] patSArr = [.. ps];
+                }
+                public void ClassEnumeratorNonAdd(PubD pd)
+                {
+                    int[] pdArr = [.. pd];
+                    int[] pdArrPre = [0, .. pd];
+                    List<int> pdList = [0, .. pd];
+                    IEnumerable<int> pdIface = [0, .. pd];
+                    IList<int> pdIlist = [0, .. pd];
+                    Span<int> pdSpan = [0, .. pd];
+                }
+                public void ClassEnumeratorAdd(PubC pc)
+                {
+                    HashSet<int> pcSet = [.. pc];
+                    Bag pcBag = [0, .. pc];
+                }
+                public void StructOperandClassEnumerator(PubS ps)
+                {
+                    int[] psArr = [.. ps];
+                    List<int> psList = [0, .. ps];
                 }
                 public void Builders(List<int> list, ImmutableArray<int> imm)
                 {
@@ -545,6 +583,25 @@ public class FindReferencesCollectionSpreadEnumeratorReviewTests
         // IEnumerable<int> one, never Enumerable.ToArray / ToList), so [0, .. pp] / [.. pp] are sites.
         await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "// PPat pattern", "GetEnumerator"),
             "ifacePat,patArr", "InterfaceTargets,InterfaceTargets");
+
+    [SkippableFact]
+    public async Task ClassOperandWithClassEnumerator_NotReportedIntoNonAddTargets() =>
+        // PubD: an IEnumerable<int> class whose public pattern GetEnumerator returns a class (CurC) that is
+        // not an IEnumerator. Into int[], List<int> (with a prefix element), IEnumerable<int>, IList<int>
+        // and Span<int> the compiler calls IEnumerable<int>.GetEnumerator, never the pattern method.
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "// PubD pattern", "GetEnumerator"), "");
+
+    [SkippableFact]
+    public async Task ClassOperandWithClassEnumerator_ReportedIntoAddBuiltTargets() =>
+        // PubC: same shape as PubD. HashSet<int> and Bag are built with Add, which enumerates the pattern.
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "// PubC pattern", "GetEnumerator"),
+            "pcSet,pcBag", "ClassEnumeratorAdd,ClassEnumeratorAdd");
+
+    [SkippableFact]
+    public async Task StructOperandWithClassEnumerator_ReportedIntoArrayAndListTargets() =>
+        // PubS: a struct operand always uses the pattern method, whatever the enumerator type.
+        await AssertExactSpreadSitesAsync(MoreFile, Position(MoreFile, "// PubS pattern", "GetEnumerator"),
+            "psArr,psList", "StructOperandClassEnumerator,StructOperandClassEnumerator");
 
     [SkippableFact]
     public async Task ListOperand_IntoInterfaceAndBuilderTargets_NotReported()
