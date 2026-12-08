@@ -121,6 +121,8 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
             @params.StaticFilter,
             abstractFilter: null);
 
+        var genericOverrideFilter = GenericOverrideCallerFilter.Create(symbol);
+
         var candidates = new List<(Location Location, ISymbol CallingSymbol, string File, int Line, int Column,
             string CallerFullyQualifiedName)>();
 
@@ -142,6 +144,15 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
             foreach (var location in caller.Locations)
             {
                 if (!location.IsInSource) continue;
+
+                // #3427: for an indirect (override-mediated) call site of an override whose overridden
+                // chain runs through a constructed generic member, drop sites that bind to a different
+                // construction of that generic member. Runs before totalCount so TotalCount / Truncated
+                // reflect the filtered set.
+                if (!caller.IsDirect
+                    && genericOverrideFilter != null
+                    && !await genericOverrideFilter.KeepsIndirectSiteAsync(Context.Solution, location, cancellationToken))
+                    continue;
 
                 var lineSpan = location.GetLineSpan();
 
