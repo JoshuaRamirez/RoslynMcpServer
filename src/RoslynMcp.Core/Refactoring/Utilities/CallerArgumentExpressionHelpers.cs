@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Operations;
 
@@ -15,47 +16,156 @@ internal static class CallerArgumentExpressionHelpers
     /// <summary>
     /// True when <paramref name="node"/> is inside an <see cref="ArgumentSyntax"/>
     /// bound to a parameter that some <c>[CallerArgumentExpression]</c> parameter of
-    /// the invoked method or constructor names.
+    /// the invoked method or constructor names, or inside the receiver of a reduced
+    /// extension-method invocation whose <c>this</c> (receiver) parameter is captured
+    /// the same way.
     /// </summary>
     public static bool IsInsideCapturedArgument(SyntaxNode node, SemanticModel model)
     {
         for (SyntaxNode? current = node; current != null; current = current.Parent)
         {
-            if (current is not ArgumentSyntax argument)
-                continue;
-
-            if (argument.Parent is not BaseArgumentListSyntax argumentList)
-                continue;
-
-            var invocation = argumentList.Parent;
-            if (invocation == null)
-                continue;
-
-            var operation = model.GetOperation(invocation);
-            var (arguments, parameters) = operation switch
+            if (current is ArgumentSyntax argument)
             {
-                IInvocationOperation call => (call.Arguments, call.TargetMethod.OriginalDefinition.Parameters),
-                IObjectCreationOperation creation when creation.Constructor != null =>
-                    (creation.Arguments, creation.Constructor.OriginalDefinition.Parameters),
-                _ => (default, default)
-            };
-
-            if (arguments.IsDefault || parameters.IsDefault)
-                continue;
-
-            foreach (var argumentOperation in arguments)
-            {
-                if (argumentOperation.Syntax != argument || argumentOperation.Parameter == null)
-                    continue;
-
-                var boundName = argumentOperation.Parameter.OriginalDefinition.Name;
-                if (IsCaptured(parameters, boundName))
+                if (IsCapturedExplicitArgument(argument, model))
                     return true;
+
+                continue;
             }
+
+            if (IsCapturedExtensionReceiver(current, model))
+                return true;
         }
 
         return false;
     }
+
+    private static bool IsCapturedExplicitArgument(ArgumentSyntax argument, SemanticModel model)
+    {
+        if (argument.Parent is not BaseArgumentListSyntax argumentList)
+            return false;
+
+        var invocation = argumentList.Parent;
+        if (invocation == null)
+            return false;
+
+        var operation = model.GetOperation(invocation);
+        var (arguments, parameters) = operation switch
+        {
+            IInvocationOperation call => (call.Arguments, GetDeclaredParameters(call.TargetMethod)),
+            IObjectCreationOperation creation when creation.Constructor != null =>
+                (creation.Arguments, creation.Constructor.OriginalDefinition.Parameters),
+            _ => (default, default)
+        };
+
+        if (arguments.IsDefault || parameters.IsDefault)
+            return false;
+
+        foreach (var argumentOperation in arguments)
+        {
+            // The compiler-supplied [CallerArgumentExpression] value is a DefaultValue
+            // argument whose syntax is the whole invocation; it is not a captured argument.
+            if (argumentOperation.ArgumentKind == ArgumentKind.DefaultValue)
+                continue;
+
+            if (argumentOperation.Syntax != argument || argumentOperation.Parameter == null)
+                continue;
+
+            var boundName = argumentOperation.Parameter.OriginalDefinition.Name;
+            if (IsCaptured(parameters, boundName))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="current"/> is (looking through parentheses and
+    /// null-forgiving <c>!</c>) the receiver expression of a reduced extension-method
+    /// invocation, for example <c>_calc.Double(3)</c> in <c>_calc.Double(3).Chk()</c>,
+    /// and the extension's receiver parameter is named by a
+    /// <c>[CallerArgumentExpression]</c> parameter.
+    /// </summary>
+    private static bool IsCapturedExtensionReceiver(SyntaxNode current, SemanticModel model)
+    {
+        var receiver = SkipWrappersUp(current);
+        if (receiver is not ExpressionSyntax)
+            return false;
+
+        if (receiver.Parent is not MemberAccessExpressionSyntax memberAccess || memberAccess.Expression != receiver)
+            return false;
+
+        var outer = SkipWrappersUp(memberAccess);
+        if (outer.Parent is not InvocationExpressionSyntax invocation || SkipWrappersDown(invocation.Expression) != memberAccess)
+            return false;
+
+        var info = model.GetSymbolInfo(invocation);
+        var method = info.Symbol as IMethodSymbol;
+        if (method == null && info.CandidateSymbols.Length == 1)
+            method = info.CandidateSymbols[0] as IMethodSymbol;
+
+        if (method == null)
+            return false;
+
+        string receiverParameterName;
+        if (method.ReducedFrom is { } reducedFrom)
+        {
+            var declared = reducedFrom.OriginalDefinition.Parameters;
+            if (declared.Length == 0)
+                return false;
+
+            receiverParameterName = declared[0].Name;
+        }
+        else if (method.ContainingType is { IsExtension: true, ExtensionParameter: { } extensionParameter })
+        {
+            // C# 14 extension block: the receiver is the extension parameter.
+            receiverParameterName = extensionParameter.Name;
+        }
+        else
+        {
+            return false;
+        }
+
+        return IsCaptured(GetDeclaredParameters(method), receiverParameterName);
+    }
+
+    /// <summary>
+    /// Parameters of the declared method, including the <c>this</c> parameter of a
+    /// classic extension method (which the reduced form drops).
+    /// </summary>
+    private static System.Collections.Immutable.ImmutableArray<IParameterSymbol> GetDeclaredParameters(IMethodSymbol method) =>
+        (method.ReducedFrom ?? method).OriginalDefinition.Parameters;
+
+    private static SyntaxNode SkipWrappersUp(SyntaxNode node)
+    {
+        while (node.Parent != null && IsWrapperOf(node.Parent, node))
+            node = node.Parent;
+
+        return node;
+    }
+
+    private static ExpressionSyntax SkipWrappersDown(ExpressionSyntax expression)
+    {
+        while (true)
+        {
+            switch (expression)
+            {
+                case ParenthesizedExpressionSyntax parenthesized:
+                    expression = parenthesized.Expression;
+                    continue;
+                case PostfixUnaryExpressionSyntax postfix when postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression):
+                    expression = postfix.Operand;
+                    continue;
+                default:
+                    return expression;
+            }
+        }
+    }
+
+    private static bool IsWrapperOf(SyntaxNode parent, SyntaxNode child) =>
+        parent is ParenthesizedExpressionSyntax parenthesized && parenthesized.Expression == child ||
+        parent is PostfixUnaryExpressionSyntax postfix &&
+        postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression) &&
+        postfix.Operand == child;
 
     private static bool IsCaptured(System.Collections.Immutable.ImmutableArray<IParameterSymbol> parameters, string boundName)
     {

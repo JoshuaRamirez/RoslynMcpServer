@@ -146,6 +146,47 @@ public partial class MakeStaticOperationTests
         Assert.Contains("public static int Double(int v)", updated);
         Assert.Contains("Calc.Double(3)", updated);
     }
+
+    private const string MakeStaticExtensionReceiverSource = """
+        using System.Runtime.CompilerServices;
+        public static class Ext
+        {
+            public static void Chk(this int v, [CallerArgumentExpression(nameof(v))] string e = "")
+                => System.Console.WriteLine("checked: " + e);
+        }
+        public class Calc { public int Double(int v) => v * 2; }
+        public class Shop
+        {
+            private readonly Calc _calc = new();
+            public void Run() => _calc.Double(3).Chk();
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MakeStatic_CallSiteInsideExtensionReceiverCapturedByCallerArgumentExpression_Refuses(bool preview)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MakeStaticExtensionReceiverSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new MakeStaticOperation(workspace.Context);
+        var span = FindSpan(MakeStaticExtensionReceiverSource, "Double");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new MakeStaticParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            SymbolName = "Double",
+            Preview = preview
+        }));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
 }
 
 public partial class MakeNonStaticOperationTests
@@ -252,5 +293,49 @@ public partial class MakeNonStaticOperationTests
         Assert.Contains("public int Triple(int v)", updated);
         Assert.Contains("this.Triple(2)", updated);
         Assert.Contains("_calc.Triple(3)", updated);
+    }
+
+    private const string MakeNonStaticExtensionReceiverSource = """
+        using System.Runtime.CompilerServices;
+        public static class Ext
+        {
+            public static void Chk(this int v, [CallerArgumentExpression(nameof(v))] string e = "")
+                => System.Console.WriteLine("checked: " + e);
+        }
+        public class Calc
+        {
+            public static int Triple(int v) => v * 3;
+            public void Run() { Calc.Triple(2).Chk(); }
+        }
+        public class Shop
+        {
+            private readonly Calc _calc = new();
+            public void Run() { Calc.Triple(3).Chk(); }
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MakeNonStatic_CallSiteInsideExtensionReceiverCapturedByCallerArgumentExpression_Refuses(bool preview)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MakeNonStaticExtensionReceiverSource);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new MakeNonStaticOperation(workspace.Context);
+        var span = FindSpan(MakeNonStaticExtensionReceiverSource, "Triple");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new MakeNonStaticParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            SymbolName = "Triple",
+            Preview = preview
+        }));
+
+        Assert.Equal(ErrorCodes.CompilationError, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 }
