@@ -25,7 +25,7 @@ namespace RoslynMcp.Core.Tests.Query;
 /// and optional <c>staticFilter</c> (restricts by calling symbol <c>IsStatic</c>; peer of
 /// <c>get_symbol_info</c> / <c>get_document_outline</c> / <c>search_symbols</c> <c>staticFilter</c>).
 /// </summary>
-public class FindCallersOperationTests
+public partial class FindCallersOperationTests
 {
     // Target.Run is declared in Target.cs and called twice from CallerA.cs and once from CallerB.cs.
     // Empty.cs has no callers.
