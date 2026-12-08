@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Fixed
+- `generate_property` now copies the wrapped field's nullable flow attributes (`[MaybeNull]`, `[NotNull]`, `[AllowNull]`, `[DisallowNull]` from `System.Diagnostics.CodeAnalysis`) onto the generated property (#3354). Wrapping a `[MaybeNull] T` field in `Cursor<T>` previously reported success and emitted `public T Current { get => current; set => current = value; }`, which added CS8603 (an error under `WarningsAsErrors=nullable`); a `[DisallowNull] string?` field likewise added CS8601 in the setter. Single-site, `allFiles` and preview now emit the attribute on its own line above the property, so the property keeps the field's null contract. Fields without these attributes are unchanged.
 - `encapsulate_field` now also rewrites uses of the field that sit in inactive `#if` / `#else` branches (disabled preprocessor text, including interpolation holes) (#3477). When the backing field was renamed (`foo` -> `_foo`), a same-type use such as `foo` inside `#if !DEBUG` stayed `foo`, so the other build configuration failed with CS0103; external uses redirected to the property had the same gap. The disabled text is now scanned for whole-word `foo` / `@foo` and rewritten with the same replacement the active code gets: the renamed backing field inside the containing type, the property (or the renamed backing field when `updateReferences` is false) elsewhere. String literals and comments in disabled text are untouched.
 
 ## [0.19.1] - 2026-12-07
