@@ -986,6 +986,10 @@ public sealed class InlineMethodOperation : RefactoringOperationBase<InlineMetho
                 var invocation = FindInvokedCall(node, location.Location.SourceSpan);
                 if (invocation == null)
                 {
+                    // A SuppressMessage Target documentation-ID literal is not a use (#3382).
+                    if (Signature.SignatureReferenceHelpers.IsSuppressionTargetLiteral(node))
+                        continue;
+
                     // nameof(Ping) as the nameof *operator* binds to the name,
                     // not to a method-group use of this overload. Skip it when
                     // another same-named member remains and is accessible at
