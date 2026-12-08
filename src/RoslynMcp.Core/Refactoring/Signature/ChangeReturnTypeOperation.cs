@@ -1145,6 +1145,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     continue;
                 }
 
+                if (SignatureReferenceHelpers.IsSuppressionTargetLiteral(node))
+                    continue;
+
                 if (SignatureReferenceHelpers.IsNameOfArgument(node))
                     continue;
 

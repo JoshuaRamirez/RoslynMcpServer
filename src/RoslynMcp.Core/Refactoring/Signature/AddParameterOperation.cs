@@ -740,6 +740,9 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
                         continue;
                     }
 
+                    if (SignatureReferenceHelpers.IsSuppressionTargetLiteral(node))
+                        continue;
+
                     if (SignatureReferenceHelpers.IsNameOfArgument(node))
                         continue;
 
