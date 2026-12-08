@@ -1275,8 +1275,9 @@ public class InlineVariableOperationTests
         Assert.Contains("ref int alias = ref storage;", updated, StringComparison.Ordinal);
         Assert.Contains("return new { x };", updated, StringComparison.Ordinal);
         Assert.Contains("int x = 1;", updated, StringComparison.Ordinal);
-        Assert.Contains("return (() => 1)();", updated, StringComparison.Ordinal);
-        Assert.DoesNotContain("Func<int> f", updated, StringComparison.Ordinal);
+        // A lambda invoked through the local is skipped: (() => 1)() is CS0149. #3326
+        Assert.Contains("Func<int> f = () => 1;", updated, StringComparison.Ordinal);
+        Assert.Contains("return f();", updated, StringComparison.Ordinal);
         Assert.Contains("(x, y) = (2, 3);", updated, StringComparison.Ordinal);
         Assert.Contains("return 9;", updated, StringComparison.Ordinal);
         Assert.DoesNotContain("int total", updated, StringComparison.Ordinal);
@@ -1352,7 +1353,7 @@ public class InlineVariableOperationTests
     }
 
     [SkippableFact]
-    public async Task InlineVariable_SingleSite_LambdaInvocation_ParenthesizesReplacement()
+    public async Task InlineVariable_SingleSite_LambdaInvocation_ThrowsInvalidSelection()
     {
         const string source = """
             namespace TestApp;
@@ -1372,16 +1373,16 @@ public class InlineVariableOperationTests
         await using var workspace = await TempWorkspace.CreateAsync(source);
         var operation = new InlineVariableOperation(workspace.Context);
 
-        var result = await operation.ExecuteAsync(new InlineVariableParams
+        // (() => 1)() is CS0149; parentheses cannot make a lambda invocable. #3326
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() => operation.ExecuteAsync(new InlineVariableParams
         {
             SourceFile = workspace.SourcePath,
             VariableName = "f"
-        });
+        }));
 
-        Assert.True(result.Success);
+        Assert.Equal(ErrorCodes.InvalidSelection, ex.ErrorCode);
         var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
-        Assert.Contains("return (() => 1)();", updated, StringComparison.Ordinal);
-        Assert.DoesNotContain("Func<int> f", updated, StringComparison.Ordinal);
+        Assert.Contains("return f();", updated, StringComparison.Ordinal);
     }
 
     [SkippableFact]
