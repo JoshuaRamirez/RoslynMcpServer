@@ -245,6 +245,14 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                 $"Cannot rewrite references to '{hit.Name}': a local, parameter or lambda parameter named '{hit.Name}' is already in scope at {Path.GetFileName(hit.FilePath)}:{hit.Line}, so the use would bind to it instead.");
         }
 
+        // Inactive #if text cannot be bound, so the same shadowing check runs
+        // on the disabled text itself (#3477); refuse rather than guess.
+        if (fieldRenamed)
+        {
+            ThrowIfInactiveRewriteUnsafe(await PlanInactiveFieldRewritesAsync(
+                Context.Solution, fieldSymbol, fieldName, newFieldName, cancellationToken));
+        }
+
         if (@params.UpdateReferences)
         {
             var unassigned = await FindUnassignedStructReceiverAsync(
@@ -586,6 +594,14 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
             cancellationToken);
         if (shadowed != null)
             return null;
+
+        if (fieldRenamed)
+        {
+            var inactivePlan = await PlanInactiveFieldRewritesAsync(
+                document.Project.Solution, fieldSymbol, fieldName, newFieldName, cancellationToken);
+            if (inactivePlan.NameCollisionMessage != null || inactivePlan.AmbiguityMessage != null)
+                return null;
+        }
 
         if (updateReferences &&
             await FindUnassignedStructReceiverAsync(externalReferences, fieldSymbol, cancellationToken) != null)
@@ -1262,15 +1278,13 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
         // would pick: the renamed backing field inside the containing type, the
         // property (or the renamed backing field when updateReferences is false)
         // elsewhere.
-        var inactiveInternalReplacement = fieldRenamed ? newFieldName : null;
-        if (inactiveInternalReplacement != null || referenceReplacement != null)
+        if (fieldRenamed)
         {
             newSolution = await RewriteInactiveFieldTextAsync(
                 newSolution,
-                fieldSymbol.ContainingType,
+                fieldSymbol,
                 fieldName,
-                inactiveInternalReplacement,
-                referenceReplacement,
+                newFieldName,
                 cancellationToken);
         }
 
@@ -1566,25 +1580,33 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
 
 
     /// <summary>
-    /// Rewrites whole-word uses of <paramref name="fieldName"/> (plain or
-    /// verbatim <c>@foo</c>) inside disabled preprocessor trivia (#3477).
-    /// Disabled text inside the selected field's containing type (same rule as
-    /// <see cref="IsInsideContainingType"/>: innermost enclosing type
-    /// declaration) takes <paramref name="internalReplacement"/>; disabled text
-    /// elsewhere takes <paramref name="externalReplacement"/>. A null
-    /// replacement leaves that region untouched. Comments and string / char
-    /// literals are separate trivia / tokens and are never touched;
-    /// interpolation holes are scanned too.
+    /// A planned rewrite of one disabled-text trivia, or the reason the
+    /// inactive text cannot be rewritten safely (#3477).
     /// </summary>
-    private static async Task<Solution> RewriteInactiveFieldTextAsync(
+    private sealed class InactiveRewritePlan
+    {
+        public List<(DocumentId DocumentId, SyntaxTrivia Original, string Rewritten)> Edits { get; } = new();
+
+        public string? NameCollisionMessage { get; set; }
+
+        public string? AmbiguityMessage { get; set; }
+    }
+
+    /// <summary>
+    /// Plans the rewrite of the field's uses in disabled preprocessor text
+    /// (#3477) and records, instead of guessing, any collision or ambiguity.
+    /// </summary>
+    private static async Task<InactiveRewritePlan> PlanInactiveFieldRewritesAsync(
         Solution solution,
-        INamedTypeSymbol containingType,
+        IFieldSymbol fieldSymbol,
         string fieldName,
-        string? internalReplacement,
-        string? externalReplacement,
+        string newFieldName,
         CancellationToken cancellationToken)
     {
+        var plan = new InactiveRewritePlan();
         var bareFieldName = SyntaxIdentifierValidation.NormalizeIdentifier(fieldName);
+        var bareNewName = SyntaxIdentifierValidation.NormalizeIdentifier(newFieldName);
+        var containingType = fieldSymbol.ContainingType;
         var containingMetadataName = GetMetadataName(containingType);
 
         foreach (var project in solution.Projects)
@@ -1600,8 +1622,7 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                     continue;
 
                 SemanticModel? model = null;
-                var originals = new List<SyntaxTrivia>();
-                var replacements = new List<SyntaxTrivia>();
+                List<TextSpan>? typeBodies = null;
                 foreach (var trivia in root.DescendantTrivia(descendIntoTrivia: true))
                 {
                     if (!trivia.IsKind(SyntaxKind.DisabledTextTrivia))
@@ -1612,137 +1633,291 @@ public sealed class EncapsulateFieldOperation : RefactoringOperationBase<Encapsu
                         continue;
 
                     model ??= await document.GetSemanticModelAsync(cancellationToken);
-                    var insideContainingType = model != null &&
-                        IsTriviaInsideContainingType(trivia, model, containingMetadataName, cancellationToken);
-                    var replacement = insideContainingType ? internalReplacement : externalReplacement;
-                    if (replacement == null)
+                    if (model == null)
                         continue;
 
-                    var rewritten = ReplaceIdentifierInDisabledText(original, bareFieldName, replacement);
-                    if (rewritten == original)
+                    // Only disabled text positioned inside the containing type's
+                    // body (all partial declarations, nested type declarations
+                    // excluded) can use the field by its simple name or via
+                    // this. Anything else is left alone.
+                    typeBodies ??= GetContainingTypeBodySpans(root, model, containingMetadataName, cancellationToken);
+                    if (!typeBodies.Any(span => span.Contains(trivia.SpanStart)))
                         continue;
 
-                    originals.Add(trivia);
-                    replacements.Add(SyntaxFactory.DisabledText(rewritten));
+                    var fragment = ParseInactiveFragment(original);
+                    if (fragment == null)
+                    {
+                        if (SyntaxFactory.ParseTokens(original).Any(token =>
+                                token.IsKind(SyntaxKind.IdentifierToken) && token.ValueText == bareFieldName))
+                        {
+                            plan.AmbiguityMessage ??=
+                                $"Cannot update inactive preprocessor text at {Path.GetFileName(document.FilePath ?? document.Name)}:{trivia.GetLocation().GetLineSpan().StartLinePosition.Line + 1}: " +
+                                $"it mentions '{bareFieldName}' but does not parse as members or statements, so the uses cannot be classified safely.";
+                        }
+
+                        continue;
+                    }
+
+                    if (HasEnclosingLocalNamed(model, trivia.SpanStart, bareFieldName))
+                        continue;
+
+                    var edits = CollectInactiveIdentifierEdits(
+                        fragment, bareFieldName, newFieldName, containingType.Name, fieldSymbol.IsStatic);
+                    if (edits.Count == 0)
+                        continue;
+
+                    if (FragmentMentionsIdentifier(fragment, bareNewName) ||
+                        HasEnclosingLocalNamed(model, trivia.SpanStart, bareNewName))
+                    {
+                        var line = trivia.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+                        plan.NameCollisionMessage ??=
+                            $"Cannot update inactive preprocessor text at {Path.GetFileName(document.FilePath ?? document.Name)}:{line}: " +
+                            $"'{bareNewName}' is already declared or used there (or is a local or parameter in scope), so the rewritten use would bind to it instead.";
+                        continue;
+                    }
+
+                    var builder = new System.Text.StringBuilder(original);
+                    foreach (var (span, replacement) in edits.OrderByDescending(edit => edit.Span.Start))
+                    {
+                        builder.Remove(span.Start, span.Length);
+                        builder.Insert(span.Start, replacement);
+                    }
+
+                    plan.Edits.Add((document.Id, trivia, builder.ToString()));
                 }
-
-                if (originals.Count == 0)
-                    continue;
-
-                var index = 0;
-                root = root.ReplaceTrivia(originals, (_, _) => replacements[index++]);
-                solution = solution.WithDocumentSyntaxRoot(document.Id, root);
             }
+        }
+
+        return plan;
+    }
+
+    /// <summary>
+    /// Throws the refusal for a plan that cannot be applied safely.
+    /// </summary>
+    private static void ThrowIfInactiveRewriteUnsafe(InactiveRewritePlan plan)
+    {
+        if (plan.NameCollisionMessage != null)
+            throw new RefactoringException(ErrorCodes.NameCollision, plan.NameCollisionMessage);
+
+        if (plan.AmbiguityMessage != null)
+            throw new RefactoringException(ErrorCodes.CompilationError, plan.AmbiguityMessage);
+    }
+
+    /// <summary>
+    /// Rewrites uses of the field inside disabled preprocessor trivia (#3477)
+    /// to the renamed backing field. Only unqualified or <c>this.</c>-qualified
+    /// uses inside the containing type's body are rewritten; see
+    /// <see cref="PlanInactiveFieldRewritesAsync"/>.
+    /// </summary>
+    private static async Task<Solution> RewriteInactiveFieldTextAsync(
+        Solution solution,
+        IFieldSymbol fieldSymbol,
+        string fieldName,
+        string newFieldName,
+        CancellationToken cancellationToken)
+    {
+        var plan = await PlanInactiveFieldRewritesAsync(solution, fieldSymbol, fieldName, newFieldName, cancellationToken);
+        ThrowIfInactiveRewriteUnsafe(plan);
+
+        foreach (var group in plan.Edits.GroupBy(edit => edit.DocumentId))
+        {
+            var document = solution.GetDocument(group.Key);
+            var root = document == null ? null : await document.GetSyntaxRootAsync(cancellationToken);
+            if (root == null)
+                continue;
+
+            var rewrites = group.ToDictionary(edit => edit.Original, edit => edit.Rewritten);
+            root = root.ReplaceTrivia(
+                rewrites.Keys,
+                (original, _) => SyntaxFactory.DisabledText(rewrites[original]));
+            solution = solution.WithDocumentSyntaxRoot(group.Key, root);
         }
 
         return solution;
     }
 
     /// <summary>
-    /// True when the token owning <paramref name="trivia"/> sits in a type
-    /// declaration whose declared type has metadata name
-    /// <paramref name="containingMetadataName"/> (innermost enclosing type).
+    /// Body spans (open brace end to close brace start) of every declaration
+    /// of the containing type in this tree, minus the full spans of nested
+    /// type declarations. Trivia owned by the next active token is decided by
+    /// its own position, not by that token's enclosing type.
     /// </summary>
-    private static bool IsTriviaInsideContainingType(
-        SyntaxTrivia trivia,
+    private static List<TextSpan> GetContainingTypeBodySpans(
+        SyntaxNode root,
         SemanticModel model,
         string containingMetadataName,
         CancellationToken cancellationToken)
     {
-        if (model.SyntaxTree != trivia.SyntaxTree)
-            return false;
+        var spans = new List<TextSpan>();
+        foreach (var declaration in root.DescendantNodes().OfType<TypeDeclarationSyntax>())
+        {
+            if (model.GetDeclaredSymbol(declaration, cancellationToken) is not INamedTypeSymbol declared ||
+                GetMetadataName(declared) != containingMetadataName)
+            {
+                continue;
+            }
 
-        var innermost = trivia.Token.Parent?
-            .AncestorsAndSelf()
-            .OfType<TypeDeclarationSyntax>()
-            .FirstOrDefault();
-        if (innermost == null)
-            return false;
+            var open = declaration.OpenBraceToken;
+            var close = declaration.CloseBraceToken;
+            if (open.IsMissing || close.IsMissing)
+                continue;
 
-        return model.GetDeclaredSymbol(innermost, cancellationToken) is INamedTypeSymbol declared &&
-               GetMetadataName(declared) == containingMetadataName;
+            var body = TextSpan.FromBounds(open.Span.End, close.SpanStart);
+            var nested = declaration.Members
+                .OfType<BaseTypeDeclarationSyntax>()
+                .Select(member => member.Span)
+                .OrderBy(span => span.Start)
+                .ToList();
+
+            var cursor = body.Start;
+            foreach (var hole in nested)
+            {
+                if (hole.Start > cursor)
+                    spans.Add(TextSpan.FromBounds(cursor, hole.Start));
+                cursor = Math.Max(cursor, hole.End);
+            }
+
+            if (cursor < body.End)
+                spans.Add(TextSpan.FromBounds(cursor, body.End));
+        }
+
+        return spans;
     }
 
     /// <summary>
-    /// Lexes disabled text and replaces identifier tokens whose unescaped
-    /// value is <paramref name="bareFieldName"/> with
-    /// <paramref name="replacement"/>, keeping each token's trivia. String and
-    /// char literals are single tokens and are skipped; comments are trivia.
-    /// Interpolated strings are one token, so their holes are re-parsed.
+    /// A parsed disabled-text fragment: the tree, the length of the wrapper
+    /// prefix, and the units (top-level members, or the whole statement list)
+    /// within which a declaration of the field's name hides the field.
     /// </summary>
-    private static string ReplaceIdentifierInDisabledText(
-        string text,
-        string bareFieldName,
-        string replacement)
+    private sealed record InactiveFragment(SyntaxNode Root, int PrefixLength, IReadOnlyList<SyntaxNode> Units);
+
+    /// <summary>
+    /// Parses disabled text as type members first, then as statements.
+    /// Returns null when neither parses without syntax errors.
+    /// </summary>
+    private static InactiveFragment? ParseInactiveFragment(string text)
     {
-        var tokens = SyntaxFactory.ParseTokens(text)
-            .Where(token => !token.IsKind(SyntaxKind.EndOfFileToken))
-            .ToList();
-
-        var edits = new List<(TextSpan Span, string Replacement)>();
-        foreach (var token in tokens)
+        const string MemberPrefix = "class __InactiveWrapper {\n";
+        var memberTree = SyntaxFactory.ParseSyntaxTree(MemberPrefix + text + "\n}\n");
+        var memberRoot = memberTree.GetRoot();
+        if (!memberRoot.ContainsDiagnostics &&
+            memberRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().FirstOrDefault() is { } wrapper)
         {
-            if (token.IsKind(SyntaxKind.IdentifierToken))
-            {
-                if (token.ValueText == bareFieldName && token.Text != replacement)
-                    edits.Add((token.Span, replacement));
-            }
-            else if (token.IsKind(SyntaxKind.InterpolatedStringToken))
-            {
-                AddInterpolationHoleIdentifierEdits(token, bareFieldName, replacement, edits);
-            }
+            return new InactiveFragment(memberRoot, MemberPrefix.Length, wrapper.Members.Cast<SyntaxNode>().ToList());
         }
 
-        if (edits.Count == 0)
-            return text;
-
-        var builder = new System.Text.StringBuilder(text);
-        foreach (var (span, edit) in edits.OrderByDescending(edit => edit.Span.Start))
+        const string StatementPrefix = "class __InactiveWrapper { void __M() {\n";
+        var statementTree = SyntaxFactory.ParseSyntaxTree(StatementPrefix + text + "\n}}\n");
+        var statementRoot = statementTree.GetRoot();
+        if (!statementRoot.ContainsDiagnostics &&
+            statementRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().FirstOrDefault() is { Body: { } body })
         {
-            builder.Remove(span.Start, span.Length);
-            builder.Insert(span.Start, edit);
+            return new InactiveFragment(statementRoot, StatementPrefix.Length, new SyntaxNode[] { body });
         }
 
-        return builder.ToString();
+        return null;
     }
 
     /// <summary>
-    /// <c>ParseTokens</c> lexes a whole interpolated string as one token, so
-    /// identifiers in its holes are invisible to the token scan. Re-parses the
-    /// token and scans each hole expression (and alignment) recursively, so
-    /// nested interpolated strings are covered. A token that does not re-parse
-    /// cleanly is left untouched.
+    /// True when a local, parameter, range variable or local function with
+    /// this name is in scope at <paramref name="position"/>.
     /// </summary>
-    private static void AddInterpolationHoleIdentifierEdits(
-        SyntaxToken token,
+    private static bool HasEnclosingLocalNamed(SemanticModel model, int position, string name)
+    {
+        return model.LookupSymbols(position, name: name)
+            .Any(symbol => symbol is ILocalSymbol or IParameterSymbol or IRangeVariableSymbol ||
+                           symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction });
+    }
+
+    /// <summary>
+    /// True when <paramref name="name"/> appears as an identifier anywhere in
+    /// the fragment (declaration or use, interpolation holes included).
+    /// </summary>
+    private static bool FragmentMentionsIdentifier(InactiveFragment fragment, string name)
+    {
+        return fragment.Root.DescendantTokens().Any(token =>
+            token.IsKind(SyntaxKind.IdentifierToken) && token.ValueText == name);
+    }
+
+    /// <summary>
+    /// Identifier edits (span relative to the disabled text) for the uses of
+    /// <paramref name="bareFieldName"/> that unambiguously bind to the field:
+    /// unqualified or <c>this.</c> uses, plus <c>Type.foo</c> for a static
+    /// field. Declarations, named-argument and tuple/pattern labels,
+    /// object-initializer and anonymous-type member names, uses on any other
+    /// receiver, uses in nested types, and every use inside a member that
+    /// declares a local or parameter of the same name are skipped.
+    /// </summary>
+    private static List<(TextSpan Span, string Replacement)> CollectInactiveIdentifierEdits(
+        InactiveFragment fragment,
         string bareFieldName,
         string replacement,
-        List<(TextSpan Span, string Replacement)> edits)
+        string containingTypeName,
+        bool isStaticField)
     {
-        var tokenText = token.Text;
-        if (SyntaxFactory.ParseExpression(tokenText) is not InterpolatedStringExpressionSyntax interpolated ||
-            interpolated.FullSpan.Length != tokenText.Length ||
-            interpolated.ContainsDiagnostics)
+        var edits = new List<(TextSpan Span, string Replacement)>();
+        var hiddenUnits = new HashSet<SyntaxNode>();
+        foreach (var unit in fragment.Units)
         {
-            return;
+            if (unit.DescendantTokens().Any(token =>
+                    token.IsKind(SyntaxKind.IdentifierToken) &&
+                    token.ValueText == bareFieldName &&
+                    token.Parent is not (IdentifierNameSyntax or GenericNameSyntax)))
+            {
+                hiddenUnits.Add(unit);
+            }
         }
 
-        foreach (var hole in interpolated.Contents.OfType<InterpolationSyntax>())
+        foreach (var identifier in fragment.Root.DescendantNodes().OfType<IdentifierNameSyntax>())
         {
-            AddHolePartEdit(hole.Expression);
-            if (hole.AlignmentClause != null)
-                AddHolePartEdit(hole.AlignmentClause.Value);
+            if (identifier.Identifier.ValueText != bareFieldName)
+                continue;
+
+            if (identifier.Ancestors().Any(ancestor => ancestor is BaseTypeDeclarationSyntax &&
+                    !(ancestor is ClassDeclarationSyntax { Identifier.ValueText: "__InactiveWrapper" })))
+            {
+                continue;
+            }
+
+            if (fragment.Units.Any(unit => hiddenUnits.Contains(unit) && unit.Span.Contains(identifier.Span)))
+                continue;
+
+            if (!IsFieldUseShape(identifier, containingTypeName, isStaticField))
+                continue;
+
+            var start = identifier.Identifier.SpanStart - fragment.PrefixLength;
+            var length = identifier.Identifier.Span.Length;
+            if (start < 0 || identifier.Identifier.Text == replacement)
+                continue;
+
+            edits.Add((new TextSpan(start, length), replacement));
         }
 
-        void AddHolePartEdit(ExpressionSyntax part)
-        {
-            var partText = part.ToString();
-            var rewritten = ReplaceIdentifierInDisabledText(partText, bareFieldName, replacement);
-            if (rewritten == partText)
-                return;
-
-            edits.Add((new TextSpan(token.SpanStart + part.SpanStart, partText.Length), rewritten));
-        }
+        return edits;
     }
 
+    private static bool IsFieldUseShape(IdentifierNameSyntax identifier, string containingTypeName, bool isStaticField)
+    {
+        switch (identifier.Parent)
+        {
+            case MemberAccessExpressionSyntax { Name: var name } access when name == identifier:
+                return access.Expression is ThisExpressionSyntax ||
+                       (isStaticField && access.Expression is IdentifierNameSyntax { Identifier.ValueText: var typeName } &&
+                        typeName == containingTypeName);
+            case MemberBindingExpressionSyntax:
+            case QualifiedNameSyntax:
+            case AliasQualifiedNameSyntax:
+            case NameColonSyntax:
+            case NameEqualsSyntax:
+            case NameMemberCrefSyntax:
+                return false;
+            case AssignmentExpressionSyntax { Left: var left, Parent: InitializerExpressionSyntax initializer } when
+                left == identifier && initializer.IsKind(SyntaxKind.ObjectInitializerExpression):
+                return false;
+            case AnonymousObjectMemberDeclaratorSyntax:
+                return false;
+            default:
+                return true;
+        }
+    }
 }
