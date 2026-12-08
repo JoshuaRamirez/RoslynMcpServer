@@ -222,6 +222,39 @@ public sealed class FindReferencesOperation : QueryOperationBase<FindReferencesP
             }
         }
 
+        // Implicit op_True / op_False invocations have no token, so SymbolFinder misses them; add them
+        // through the same referenceFile / projectPath / site filters (#3362).
+        if (ImplicitTrueFalseOperatorUsages.IsTrueOrFalseOperator(symbol))
+        {
+            var seen = candidates
+                .Select(c => (c.Location.SourceTree, c.Location.SourceSpan))
+                .ToHashSet();
+            foreach (var (implicitDocument, implicitLocation) in await ImplicitTrueFalseOperatorUsages.FindAsync(
+                         symbol, Context.Solution, cancellationToken))
+            {
+                if (!seen.Add((implicitLocation.SourceTree, implicitLocation.SourceSpan))) continue;
+
+                var span = implicitLocation.GetLineSpan();
+                var file = implicitDocument.FilePath ?? span.Path;
+                if (!IsInReferenceFile(file)) continue;
+                if (!IsInProjectScope(implicitDocument.Id)) continue;
+                if (namespaceScope != null
+                    && !await namespaceScope.ContainsAsync(
+                        implicitLocation.SourceTree, implicitDocument, implicitLocation.SourceSpan.Start,
+                        cancellationToken))
+                    continue;
+                if (siteSymbolFilter.IsActive
+                    && !siteSymbolFilter.Matches(DeclaringSiteSymbol.Resolve(await siteResolver.GetEnclosingSymbolAsync(
+                        implicitLocation.SourceTree, implicitDocument, implicitLocation.SourceSpan.Start,
+                        cancellationToken))))
+                    continue;
+
+                totalCount++;
+                candidates.Add((implicitLocation, file, span.StartLinePosition.Line + 1,
+                    span.StartLinePosition.Character + 1, IsDefinition: false));
+            }
+        }
+
         // SymbolFinder.FindReferencesAsync makes no ordering promise (the order changes from run to run),
         // so sort every matching location deterministically before maxResults keeps the first N (#3043):
         // file path (ordinal), then line, then column, a definition before a reference at the same
