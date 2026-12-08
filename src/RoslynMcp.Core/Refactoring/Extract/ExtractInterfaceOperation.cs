@@ -219,6 +219,20 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
         var targetFile = ResolveTargetFile(@params);
         ThrowIfSiblingTargetExists(@params, targetFile);
 
+        // File-local types (file interface IWidget) in the source file's declaration
+        // space, or in an explicit existing targetFile, are missed by the metadata-name
+        // lookup above: same-file CS9071, and the base list binds to the file-local
+        // type. #3323
+        if (await FileLocalTypeHelpers.HasFileLocalTypeCollisionAsync(
+                document.Project.Solution, typeSymbol, interfaceName, @params.SourceFile, cancellationToken) ||
+            await FileLocalTypeHelpers.HasFileLocalTypeCollisionAsync(
+                document.Project.Solution, typeSymbol, interfaceName, targetFile, cancellationToken))
+        {
+            throw new RefactoringException(
+                ErrorCodes.InterfaceAlreadyExists,
+                $"Interface '{interfaceName}' already exists.");
+        }
+
         // If preview mode, return without applying
         if (@params.Preview)
         {
@@ -428,6 +442,13 @@ public sealed class ExtractInterfaceOperation : RefactoringOperationBase<Extract
                         continue;
 
                     if (await InterfaceExistsInSolutionAsync(currentSolution, typeSymbol, interfaceName, cancellationToken))
+                    {
+                        claimedInterfaces.Remove(interfaceKey);
+                        continue;
+                    }
+
+                    if (await FileLocalTypeHelpers.HasFileLocalTypeCollisionAsync(
+                            currentSolution, typeSymbol, interfaceName, currentDocument.FilePath, cancellationToken))
                     {
                         claimedInterfaces.Remove(interfaceKey);
                         continue;
