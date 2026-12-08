@@ -201,6 +201,16 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
                 "Method has no awaitable calls to convert.");
         }
 
+        // #3358: refuse when an inserted await would sit inside a ref-like
+        // using / foreach scope (CS4007). Before the preview branch so preview refuses too.
+        var refLikeScope = FindRefLikeScopeAcrossAwait(methodDecl, awaitableCalls, semanticModel, cancellationToken);
+        if (refLikeScope != null)
+        {
+            throw new RefactoringException(
+                ErrorCodes.AwaitInsideRefLikeScope,
+                $"Cannot convert '{methodName}' to async: an inserted await would be inside {refLikeScope} (CS4007).");
+        }
+
         // Determine new method name
         var newMethodName = ResolveAsyncMethodName(methodName, @params.RenameToAsync);
 
@@ -563,7 +573,11 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
             return false;
 
         awaitableCalls = FindAwaitableCalls(methodDecl, semanticModel, cancellationToken);
-        return awaitableCalls.Count > 0;
+        if (awaitableCalls.Count == 0)
+            return false;
+
+        // #3358: skip methods whose inserted await would sit in a ref-like using / foreach scope.
+        return FindRefLikeScopeAcrossAwait(methodDecl, awaitableCalls, semanticModel, cancellationToken) == null;
     }
 
     internal static string ResolveAsyncMethodName(string methodName, bool renameToAsync) =>
@@ -1143,6 +1157,138 @@ public sealed class ConvertToAsyncOperation : RefactoringOperationBase<ConvertTo
 
         return string.Join(" ", parts);
     }
+
+    /// <summary>
+    /// #3358: returns a description of the first inserted <c>await</c> (an awaitable
+    /// call in the converted method itself) that would sit inside a synchronous
+    /// <c>using</c> statement / <c>using</c> declaration whose resource is a ref-like
+    /// type, or inside a synchronous <c>foreach</c> whose collection or enumerator is
+    /// ref-like. Such an <c>await</c> makes the result fail with CS4007. Calls inside
+    /// nested lambdas, local functions, or anonymous methods are ignored because
+    /// they belong to that nested callable. <c>await using</c> and <c>await foreach</c>
+    /// are ignored.
+    /// </summary>
+    internal static string? FindRefLikeScopeAcrossAwait(
+        MethodDeclarationSyntax method,
+        IReadOnlyList<InvocationExpressionSyntax> awaitableCalls,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        foreach (var call in awaitableCalls)
+        {
+            var awaitSite = GetAwaitWrapTarget(call);
+
+            for (SyntaxNode? node = awaitSite.Parent; node != null && node != method; node = node.Parent)
+            {
+                if (IsNestedCallable(node))
+                    break;
+
+                switch (node)
+                {
+                    case UsingStatementSyntax usingStatement
+                        when usingStatement.AwaitKeyword.IsKind(SyntaxKind.None)
+                             && usingStatement.Statement.Span.Contains(awaitSite.Span)
+                             && UsingStatementResourceIsRefLike(usingStatement, semanticModel):
+                        return "a using statement whose resource is a ref-like type";
+
+                    case CommonForEachStatementSyntax forEach
+                        when forEach.AwaitKeyword.IsKind(SyntaxKind.None)
+                             && forEach.Statement.Span.Contains(awaitSite.Span)
+                             && ForEachIsRefLike(forEach, semanticModel, cancellationToken):
+                        return "a foreach over a ref-like collection or ref-struct enumerator";
+                }
+
+                // A using declaration's scope runs from the declaration to the end of
+                // its enclosing statement list, so later sibling statements (and
+                // anything nested in them) are inside it. #3358
+                if (node is BlockSyntax or SwitchSectionSyntax)
+                {
+                    var statements = node is BlockSyntax block
+                        ? block.Statements
+                        : ((SwitchSectionSyntax)node).Statements;
+                    foreach (var statement in statements)
+                    {
+                        if (statement.SpanStart >= awaitSite.SpanStart)
+                            break;
+
+                        // A labeled declaration (`L: using var s = ...;`, including
+                        // nested labels `L: M: ...`) is a LabeledStatementSyntax
+                        // wrapping the declaration; unwrap it first.
+                        if (UnwrapLabeledStatement(statement) is LocalDeclarationStatementSyntax usingDeclaration
+                            && usingDeclaration.Span.End <= awaitSite.SpanStart
+                            && usingDeclaration.UsingKeyword.IsKind(SyntaxKind.UsingKeyword)
+                            && usingDeclaration.AwaitKeyword.IsKind(SyntaxKind.None)
+                            && UsingDeclarationResourceIsRefLike(usingDeclaration, semanticModel))
+                        {
+                            return "a using declaration whose resource is a ref-like type";
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static StatementSyntax UnwrapLabeledStatement(StatementSyntax statement)
+    {
+        while (statement is LabeledStatementSyntax labeled)
+            statement = labeled.Statement;
+
+        return statement;
+    }
+
+    private static bool IsNestedCallable(SyntaxNode node) =>
+        node is LocalFunctionStatementSyntax
+            or ParenthesizedLambdaExpressionSyntax
+            or SimpleLambdaExpressionSyntax
+            or AnonymousMethodExpressionSyntax;
+
+    private static bool UsingStatementResourceIsRefLike(
+        UsingStatementSyntax usingStatement,
+        SemanticModel semanticModel)
+    {
+        if (usingStatement.Declaration != null)
+            return VariableDeclarationIsRefLike(usingStatement.Declaration, semanticModel);
+
+        if (usingStatement.Expression != null)
+            return IsRefLike(semanticModel.GetTypeInfo(usingStatement.Expression).Type);
+
+        return false;
+    }
+
+    private static bool UsingDeclarationResourceIsRefLike(
+        LocalDeclarationStatementSyntax declaration,
+        SemanticModel semanticModel) =>
+        VariableDeclarationIsRefLike(declaration.Declaration, semanticModel);
+
+    private static bool VariableDeclarationIsRefLike(
+        VariableDeclarationSyntax declaration,
+        SemanticModel semanticModel)
+    {
+        foreach (var variable in declaration.Variables)
+        {
+            if (semanticModel.GetDeclaredSymbol(variable) is ILocalSymbol local && IsRefLike(local.Type))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool ForEachIsRefLike(
+        CommonForEachStatementSyntax forEach,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        if (IsRefLike(semanticModel.GetTypeInfo(forEach.Expression, cancellationToken).Type))
+            return true;
+
+        var info = semanticModel.GetForEachStatementInfo(forEach);
+        return IsRefLike(info.GetEnumeratorMethod?.ReturnType);
+    }
+
+    private static bool IsRefLike(ITypeSymbol? type) => type is { IsRefLikeType: true };
+
 
     private static List<InvocationExpressionSyntax> FindAwaitableCalls(
         MethodDeclarationSyntax method,
