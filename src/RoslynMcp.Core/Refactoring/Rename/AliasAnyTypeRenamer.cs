@@ -127,22 +127,29 @@ internal static class AliasAnyTypeRenamer
             }
         }
 
-        // Another alias already named newName in the declaring directive's scope.
-        if (declaration.Parent is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax)
+        // Another alias already named newName in the declaring directive's scope. The scope of a
+        // compilation-unit using (global or not) spans the whole project for global usings: a
+        // `global using` in another file shares the compilation-unit scope (CS1537), while a using
+        // inside a namespace (block or file-scoped) is a nested scope and never clashes with it.
+        var declarationIsCompilationUnit = declaration.Parent is CompilationUnitSyntax;
+        var declarationIsGlobal = declaration.GlobalKeyword.IsKind(SyntaxKind.GlobalKeyword);
+        foreach (var other in await GetScopeAliasDirectivesAsync(solution, declaration, cancellationToken).ConfigureAwait(false))
         {
-            var siblings = declaration.Parent switch
-            {
-                CompilationUnitSyntax unit => unit.Usings,
-                BaseNamespaceDeclarationSyntax ns => ns.Usings,
-                _ => default
-            };
-            if (siblings.Any(sibling => sibling != declaration &&
-                                        sibling.Alias?.Name.Identifier.ValueText == newBareName))
-            {
-                throw new RefactoringException(
-                    ErrorCodes.NameConflictScope,
-                    $"Cannot rename '{alias.Name}' to '{newName}' because a using alias with that name already exists in the same scope.");
-            }
+            if (other.Alias?.Name.Identifier.ValueText != newBareName)
+                continue;
+
+            var otherIsGlobal = other.GlobalKeyword.IsKind(SyntaxKind.GlobalKeyword);
+            var sameContainer = other.SyntaxTree.FilePath == declaration.SyntaxTree.FilePath &&
+                                    other.Parent?.Span == declaration.Parent?.Span;
+            var sharesGlobalScope = declarationIsCompilationUnit &&
+                                    other.Parent is CompilationUnitSyntax &&
+                                    (declarationIsGlobal || otherIsGlobal);
+            if (!sameContainer && !sharesGlobalScope)
+                continue;
+
+            throw new RefactoringException(
+                ErrorCodes.NameConflictScope,
+                $"Cannot rename '{alias.Name}' to '{newName}' because a using alias with that name already exists in the same scope{(other.SyntaxTree == declaration.SyntaxTree ? string.Empty : $" ({Path.GetFileName(other.SyntaxTree.FilePath)})")}.");
         }
 
         foreach (var (documentId, spans) in edits)
@@ -157,6 +164,76 @@ internal static class AliasAnyTypeRenamer
 
         return (solution, referenceCount);
     }
+
+    /// <summary>
+    /// Alias using directives that could share the declaring directive's scope: the sibling usings in
+    /// its own container, plus, when the declaration is at compilation-unit level, every
+    /// compilation-unit using alias in every document of the projects that contain it.
+    /// The declaring directive itself is excluded.
+    /// </summary>
+    private static async Task<List<UsingDirectiveSyntax>> GetScopeAliasDirectivesAsync(
+        Solution solution,
+        UsingDirectiveSyntax declaration,
+        CancellationToken cancellationToken)
+    {
+        var results = new List<UsingDirectiveSyntax>();
+
+        if (declaration.Parent is CompilationUnitSyntax)
+        {
+            var projects = new List<Project>();
+            foreach (var project in solution.Projects)
+            {
+                foreach (var document in project.Documents)
+                {
+                    if (!document.SupportsSyntaxTree)
+                        continue;
+                    var tree = await document.GetSyntaxTreeAsync(cancellationToken).ConfigureAwait(false);
+                    if (tree == declaration.SyntaxTree)
+                    {
+                        projects.Add(project);
+                        break;
+                    }
+                }
+            }
+
+            if (projects.Count == 0)
+                projects.AddRange(solution.Projects);
+
+            var seenTrees = new HashSet<SyntaxTree>();
+            foreach (var project in projects)
+            {
+                foreach (var document in project.Documents)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!document.SupportsSyntaxTree)
+                        continue;
+
+                    var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+                    if (root is not CompilationUnitSyntax unit || !seenTrees.Add(unit.SyntaxTree))
+                        continue;
+
+                    foreach (var directive in unit.Usings)
+                    {
+                        if (directive.Alias != null && !IsSameDirective(directive, declaration))
+                            results.Add(directive);
+                    }
+                }
+            }
+
+            return results;
+        }
+
+        if (declaration.Parent is BaseNamespaceDeclarationSyntax ns)
+        {
+            results.AddRange(ns.Usings.Where(directive => directive.Alias != null && directive != declaration));
+        }
+
+        return results;
+    }
+
+    private static bool IsSameDirective(UsingDirectiveSyntax left, UsingDirectiveSyntax right) =>
+        left == right ||
+        (left.SyntaxTree.FilePath == right.SyntaxTree.FilePath && left.Span == right.Span);
 
     private static bool AddEdit(
         Dictionary<DocumentId, SortedDictionary<int, TextSpan>> edits,

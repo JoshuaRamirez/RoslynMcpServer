@@ -693,12 +693,25 @@ public sealed class RenameSymbolOperation : RefactoringOperationBase<RenameSymbo
         Solution newSolution;
         try
         {
-            newSolution = await Renamer.RenameSymbolAsync(
-                beforeSolution,
-                symbol,
-                options,
-                @params.NewName,
-                cancellationToken);
+            // allFiles: route alias-any-type aliases through AliasAnyTypeRenamer too (#3317);
+            // a conflict it refuses (3010) propagates and the allFiles walk skips this symbol.
+            if (symbol is IAliasSymbol allFilesAlias && AliasAnyTypeRenamer.AppliesTo(allFilesAlias))
+            {
+                (newSolution, _) = await AliasAnyTypeRenamer.RenameAsync(
+                    beforeSolution,
+                    allFilesAlias,
+                    @params.NewName,
+                    cancellationToken);
+            }
+            else
+            {
+                newSolution = await Renamer.RenameSymbolAsync(
+                    beforeSolution,
+                    symbol,
+                    options,
+                    @params.NewName,
+                    cancellationToken);
+            }
         }
         catch (ArgumentException)
         {

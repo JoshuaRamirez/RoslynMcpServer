@@ -191,3 +191,230 @@ public class RenameSymbolAliasAnyTypeTests
         Assert.Equal(source, (await File.ReadAllTextAsync(workspace.SourcePath)).Replace("\r\n", "\n"));
     }
 }
+
+/// <summary>
+/// Follow-up regression tests for the review of #3678: allFiles on alias-any-type aliases,
+/// global aliases used from another file, cross-file global alias collisions and use-site starts.
+/// </summary>
+public class RenameSymbolAliasAnyTypeCrossFileTests
+{
+    private static string Normalize(string text) => text.Replace("\r\n", "\n");
+
+    private const string GlobalTupleG1 = """
+        global using Pt = (int X, int Y);
+        public static class One
+        {
+            public static Pt Make() => (3, 4);
+        }
+        """;
+
+    private const string GlobalTupleG2 = """
+        public static class Two
+        {
+            public static int Sum(Pt p) => p.X + p.Y + nameof(Pt).Length;
+        }
+        """;
+
+    private const string GlobalArrayG1 = """
+        global using Nums = int[];
+        public static class One
+        {
+            public static Nums Make() => new int[] { 1 };
+        }
+        """;
+
+    private const string GlobalArrayG2 = """
+        public static class Two
+        {
+            public static int Count(Nums a) => a.Length;
+        }
+        """;
+
+    [SkippableFact]
+    public async Task AllFiles_GlobalTupleAlias_RenamesUsesAcrossFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(("G1.cs", GlobalTupleG1), ("G2.cs", GlobalTupleG2));
+        var result = await new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+        {
+            AllFiles = true,
+            SymbolName = "Pt",
+            NewName = "Point2"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        Assert.Equal("""
+            global using Point2 = (int X, int Y);
+            public static class One
+            {
+                public static Point2 Make() => (3, 4);
+            }
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))));
+        Assert.Equal("""
+            public static class Two
+            {
+                public static int Sum(Point2 p) => p.X + p.Y + nameof(Point2).Length;
+            }
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))));
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task AllFiles_GlobalArrayAlias_RenamesUsesAcrossFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(("G1.cs", GlobalArrayG1), ("G2.cs", GlobalArrayG2));
+        var result = await new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+        {
+            AllFiles = true,
+            SymbolName = "Nums",
+            NewName = "Ints"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        Assert.Equal("""
+            global using Ints = int[];
+            public static class One
+            {
+                public static Ints Make() => new int[] { 1 };
+            }
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))));
+        Assert.Equal("""
+            public static class Two
+            {
+                public static int Count(Ints a) => a.Length;
+            }
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))));
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task SingleSite_GlobalTupleAliasUsedInAnotherFile_RenamesUsesThere()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(("G1.cs", GlobalTupleG1), ("G2.cs", GlobalTupleG2));
+        var result = await new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+        {
+            SourceFile = workspace.PathOf("G1.cs"),
+            SymbolName = "Pt",
+            NewName = "Point2"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        Assert.Equal(3, result.ReferencesUpdated);
+        Assert.Equal("""
+            global using Point2 = (int X, int Y);
+            public static class One
+            {
+                public static Point2 Make() => (3, 4);
+            }
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))));
+        Assert.Equal("""
+            public static class Two
+            {
+                public static int Sum(Point2 p) => p.X + p.Y + nameof(Point2).Length;
+            }
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))));
+        Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
+    }
+
+    [SkippableFact]
+    public async Task SingleSite_CrossFileGlobalAliasCollision_IsRefusedWith3010()
+    {
+        const string g2 = """
+            global using Point2 = int[];
+            public static class Two
+            {
+                public static int Count(Point2 a) => a.Length;
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(("G1.cs", GlobalTupleG1), ("G2.cs", g2));
+        var exception = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+            {
+                SourceFile = workspace.PathOf("G1.cs"),
+                SymbolName = "Pt",
+                NewName = "Point2"
+            }));
+
+        Assert.Equal(ErrorCodes.NameConflictScope, exception.ErrorCode);
+        Assert.Equal(Normalize(GlobalTupleG1), Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))));
+        Assert.Equal(Normalize(g2), Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))));
+    }
+
+    [SkippableFact]
+    public async Task AllFiles_CrossFileGlobalAliasCollision_SkipsAndChangesNothing()
+    {
+        const string g2 = """
+            global using Point2 = int[];
+            public static class Two
+            {
+                public static int Count(Point2 a) => a.Length;
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(("G1.cs", GlobalTupleG1), ("G2.cs", g2));
+        var result = await new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+        {
+            AllFiles = true,
+            SymbolName = "Pt",
+            NewName = "Point2"
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        Assert.Equal(Normalize(GlobalTupleG1), Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))));
+        Assert.Equal(Normalize(g2), Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))));
+    }
+
+    [SkippableFact]
+    public async Task SingleSite_FileLevelTupleAlias_CollidesWithGlobalAliasInAnotherFile_IsRefusedWith3010()
+    {
+        const string g1 = """
+            using Pt = (int X, int Y);
+            public static class One
+            {
+                public static Pt Make() => (3, 4);
+            }
+            """;
+        const string g2 = """
+            global using Point2 = int[];
+            public static class Two
+            {
+                public static int Count(Point2 a) => a.Length;
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(("G1.cs", g1), ("G2.cs", g2));
+        var exception = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+            {
+                SourceFile = workspace.PathOf("G1.cs"),
+                SymbolName = "Pt",
+                NewName = "Point2"
+            }));
+
+        Assert.Equal(ErrorCodes.NameConflictScope, exception.ErrorCode);
+        Assert.Equal(Normalize(g1), Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))));
+        Assert.Equal(Normalize(g2), Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))));
+    }
+
+    [SkippableFact]
+    public async Task SingleSite_UseSiteStart_IsRefusedWith2003()
+    {
+        const string source = """
+            using Pt = (int X, int Y);
+            public static class Program
+            {
+                static Pt Make() => (3, 4);
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var exception = await Assert.ThrowsAsync<RefactoringException>(() =>
+            new RenameSymbolOperation(workspace.Context).ExecuteAsync(new RenameSymbolParams
+            {
+                SourceFile = workspace.SourcePath,
+                SymbolName = "Pt",
+                Line = 4,
+                Column = 12,
+                NewName = "Point2"
+            }));
+
+        Assert.Equal(ErrorCodes.SymbolNotFound, exception.ErrorCode);
+        Assert.Equal(Normalize(source), Normalize(await File.ReadAllTextAsync(workspace.SourcePath)));
+    }
+}

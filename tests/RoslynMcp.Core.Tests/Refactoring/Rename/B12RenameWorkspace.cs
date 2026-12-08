@@ -11,14 +11,27 @@ internal sealed class TempWorkspace : IAsyncDisposable
     public required string SourcePath { get; init; }
     public required WorkspaceContext Context { get; init; }
 
-    public static async Task<TempWorkspace> CreateAsync(string source)
+    public static Task<TempWorkspace> CreateAsync(string source) =>
+        CreateAsync(("Program.cs", source));
+
+    public string PathOf(string fileName) => Path.Combine(DirectoryPath, fileName);
+
+    public static async Task<TempWorkspace> CreateAsync(params (string FileName, string Source)[] files)
     {
         Skip.IfNot(ModuleInitializer.MsBuildAvailable, ModuleInitializer.MsBuildError ?? "MSBuild not available");
 
         var directory = Path.Combine(Path.GetTempPath(), "RoslynMcpRenameVerbatim_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var projectPath = Path.Combine(directory, "TestApp.csproj");
-        var sourcePath = Path.Combine(directory, "Program.cs");
+        string? sourcePath = null;
+        foreach (var (fileName, source) in files)
+        {
+            var path = Path.Combine(directory, fileName);
+            await File.WriteAllTextAsync(path, source);
+            sourcePath ??= path;
+        }
+
+        sourcePath ??= Path.Combine(directory, "Program.cs");
         await File.WriteAllTextAsync(projectPath, """
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
@@ -30,7 +43,6 @@ internal sealed class TempWorkspace : IAsyncDisposable
                   </PropertyGroup>
                 </Project>
                 """);
-        await File.WriteAllTextAsync(sourcePath, source);
 
         try
         {
