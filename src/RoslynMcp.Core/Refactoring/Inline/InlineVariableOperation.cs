@@ -226,12 +226,13 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
         // A lambda / anonymous method has no type until converted to a delegate, so pasting it
         // as the receiver of (), .M, [i], ?. or a postfix operator yields CS0149 / CS0023 even
         // when parenthesized. A natural-type var lambda cannot always be cast either, so
-        // refuse instead of writing broken code. #3326
+        // refuse instead of writing broken code. The same holds for an is / as operand
+        // (CS0837; 'f is null' reparses as '() => (7 is null)', CS0037). #3686
         if (IsAnonymousFunctionReceiverInline(initializerExpression, usages))
         {
             throw new RefactoringException(
                 ErrorCodes.InvalidSelection,
-                $"Cannot inline variable '{variableName}': its initializer is a lambda or anonymous method and a use is an invocation, member-access, element-access, or conditional-access receiver.");
+                $"Cannot inline variable '{variableName}': its initializer is a lambda or anonymous method and a use is an invocation, member-access, element-access, or conditional-access receiver, or an is / as operand.");
         }
 
         if (IsReassigned(usageScope, variableName, variableSymbol, initializerExpression, semanticModel, cancellationToken))
@@ -661,7 +662,8 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
     /// True when <paramref name="initializer"/> is (a parenthesized) lambda or anonymous
     /// method and at least one use is the receiver of an invocation, member access, element
     /// access, conditional access (<c>?.</c>), or postfix operator, looking through parentheses
-    /// around the use. Parentheses alone do not make an anonymous function invocable. #3326
+    /// around the use. Parentheses alone do not make an anonymous function invocable. The left operand of
+    /// <c>is</c> / <c>as</c> (including <c>is</c> patterns) is refused as well. #3326 #3686
     /// </summary>
     private static bool IsAnonymousFunctionReceiverInline(
         ExpressionSyntax initializer,
@@ -693,6 +695,9 @@ public sealed class InlineVariableOperation : RefactoringOperationBase<InlineVar
             InvocationExpressionSyntax invocation => invocation.Expression == current,
             ConditionalAccessExpressionSyntax conditional => conditional.Expression == current,
             PostfixUnaryExpressionSyntax postfix => postfix.Operand == current,
+            BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.IsExpression) || binary.IsKind(SyntaxKind.AsExpression) =>
+                binary.Left == current,
+            IsPatternExpressionSyntax isPattern => isPattern.Expression == current,
             _ => false
         };
     }

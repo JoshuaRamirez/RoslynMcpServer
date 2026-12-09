@@ -13,7 +13,7 @@ namespace RoslynMcp.Core.Tests.Refactoring.Extract;
 /// <summary>
 /// Operation-level tests for <see cref="MakeNonStaticOperation"/>.
 /// </summary>
-public class MakeNonStaticOperationTests
+public partial class MakeNonStaticOperationTests
 {
     #region Input Validation
 

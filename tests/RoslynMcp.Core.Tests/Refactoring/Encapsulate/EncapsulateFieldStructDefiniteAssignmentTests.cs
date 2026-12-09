@@ -710,7 +710,7 @@ public class EncapsulateFieldStructDefiniteAssignmentTests
         return line;
     }
 
-    private sealed class TempWorkspace : IAsyncDisposable
+    internal sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }
         public required string SourcePath { get; init; }
