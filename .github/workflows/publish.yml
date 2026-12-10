@@ -30,6 +30,65 @@ jobs:
       with:
         dotnet-version: '9.0.x'
 
+    - name: Verify package versions match the release tag
+      shell: bash
+      env:
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+        DISPATCH_REF: ${{ inputs.ref }}
+      run: |
+        set -euo pipefail
+        extract_tag_version() {
+          grep -o '<Version>[^<]*</Version>' "$1" | head -n 1 | sed 's/<Version>//; s#</Version>##'
+        }
+        extract_quoted_version() {
+          grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' "$1" | head -n 1 | tr -d '"'
+        }
+        fail=0
+        declare -A seen=()
+        check() {
+          local label="$1"
+          local value="$2"
+          if [[ -z "$value" ]]; then
+            echo "::error::$label has no version"
+            fail=1
+            return
+          fi
+          echo "$label=$value"
+          seen["$value"]=1
+        }
+        check "RoslynMcp.Contracts" "$(extract_tag_version src/RoslynMcp.Contracts/RoslynMcp.Contracts.csproj)"
+        check "RoslynMcp.Core" "$(extract_tag_version src/RoslynMcp.Core/RoslynMcp.Core.csproj)"
+        check "RoslynMcp.Server" "$(extract_tag_version src/RoslynMcp.Server/RoslynMcp.Server.csproj)"
+        check "RoslynMcp.Cli" "$(extract_tag_version src/RoslynMcp.Cli/RoslynMcp.Cli.csproj)"
+        check "plugin.json" "$(grep -oE '"version":[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"' .claude-plugin/plugin.json | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
+        check "Server version fallback" "$(extract_quoted_version src/RoslynMcp.Server/Program.cs)"
+        check "Cli version fallback" "$(extract_quoted_version src/RoslynMcp.Cli/Program.cs)"
+        if [[ "${#seen[@]}" -ne 1 ]]; then
+          echo "::error::Package versions are not consistent: ${!seen[*]}"
+          fail=1
+        fi
+        version=""
+        for v in "${!seen[@]}"; do
+          version="$v"
+        done
+        tag="${RELEASE_TAG:-}"
+        if [[ -z "$tag" && "${DISPATCH_REF:-}" == v* ]]; then
+          tag="$DISPATCH_REF"
+        fi
+        tag="${tag#refs/tags/}"
+        if [[ -n "$tag" ]]; then
+          tag="${tag#v}"
+          if [[ "$tag" != "$version" ]]; then
+            echo "::error::Release tag v${tag} does not match package version ${version}"
+            fail=1
+          else
+            echo "Release tag v${tag} matches package version ${version}"
+          fi
+        else
+          echo "No release tag on this run; checked version consistency only (${version})"
+        fi
+        exit "$fail"
+
     - name: Restore dependencies
       run: dotnet restore RoslynMcp.sln
 
