@@ -71,11 +71,13 @@ jobs:
       run: |
         dotnet test tests/RoslynMcp.Core.Tests/RoslynMcp.Core.Tests.csproj -c Release --no-build --list-tests > "$RUNNER_TEMP/core-tests.txt"
         python3 .github/scripts/plan_test_shards.py "$RUNNER_TEMP/core-tests.txt" "${{ matrix.shard }}" "$CORE_TEST_SHARDS" > "$RUNNER_TEMP/core-filter.txt"
+        # Pass the filter via .runsettings, not --filter: see filter_to_runsettings.py.
+        python3 .github/scripts/filter_to_runsettings.py "$RUNNER_TEMP/core-filter.txt" "$RUNNER_TEMP/core-shard.runsettings"
 
     - name: Run tests
       run: |
         dotnet test tests/RoslynMcp.Core.Tests/RoslynMcp.Core.Tests.csproj -c Release --no-build \
-          --filter "$(cat "$RUNNER_TEMP/core-filter.txt")" \
+          --settings "$RUNNER_TEMP/core-shard.runsettings" \
           --logger "trx;LogFileName=test-results.trx" --logger "console;verbosity=minimal"
 
     - name: Upload test results
@@ -208,11 +210,14 @@ jobs:
       run: |
         dotnet test tests/RoslynMcp.Core.Tests/RoslynMcp.Core.Tests.csproj -c Release --no-build --list-tests > "$RUNNER_TEMP/core-tests.txt"
         python .github/scripts/plan_test_shards.py "$RUNNER_TEMP/core-tests.txt" "${{ matrix.shard }}" "$CORE_TEST_SHARDS" > "$RUNNER_TEMP/core-filter.txt"
+        # Pass the filter via .runsettings, not --filter: the last shard's filter is
+        # ~55 KB, over the Windows command-line limit ("Argument list too long").
+        python .github/scripts/filter_to_runsettings.py "$RUNNER_TEMP/core-filter.txt" "$RUNNER_TEMP/core-shard.runsettings"
 
     - name: Run tests
       run: |
         dotnet test tests/RoslynMcp.Core.Tests/RoslynMcp.Core.Tests.csproj -c Release --no-build \
-          --filter "$(cat "$RUNNER_TEMP/core-filter.txt")" \
+          --settings "$RUNNER_TEMP/core-shard.runsettings" \
           --logger "trx;LogFileName=test-results.trx" --logger "console;verbosity=minimal"
 
     - name: Upload test results
