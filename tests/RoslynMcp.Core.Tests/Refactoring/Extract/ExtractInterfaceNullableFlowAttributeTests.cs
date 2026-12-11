@@ -58,7 +58,7 @@ public class ExtractInterfaceNullableFlowAttributeTests
 
                 void Put(int key, [global::System.Diagnostics.CodeAnalysis.DisallowNull] string? value);
             }
-            """, iface);
+            """, iface, ignoreLineEndingDifferences: true);
     }
 
     [SkippableFact]
@@ -85,7 +85,7 @@ public class ExtractInterfaceNullableFlowAttributeTests
                 string this[int i] {[return: global::System.Diagnostics.CodeAnalysis.MaybeNull]
                     get; }
             }
-            """, iface);
+            """, iface, ignoreLineEndingDifferences: true);
     }
 
     [SkippableFact]
@@ -108,7 +108,7 @@ public class ExtractInterfaceNullableFlowAttributeTests
                 string P3 {[return: global::System.Diagnostics.CodeAnalysis.MaybeNull]
                     get; set; }
             }
-            """, iface);
+            """, iface, ignoreLineEndingDifferences: true);
     }
 
     [SkippableFact]
@@ -137,7 +137,7 @@ public class ExtractInterfaceNullableFlowAttributeTests
                 [return: global::System.Diagnostics.CodeAnalysis.MaybeNull]
                 U Conv<U>(U u);
             }
-            """, iface);
+            """, iface, ignoreLineEndingDifferences: true);
     }
 
     [SkippableFact]
@@ -176,7 +176,7 @@ public class ExtractInterfaceNullableFlowAttributeTests
                 throw new NotImplementedException();
             }
             }
-            """, impl);
+            """, impl, ignoreLineEndingDifferences: true);
     }
 
     private static async Task<string> ExtractInterfaceTextAsync(string source, string typeName, string interfaceName)

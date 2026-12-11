@@ -49,8 +49,8 @@ This document tracks the completion status of all tasks required for public GitH
 ## ✅ Phase 3: CI/CD Pipeline (COMPLETE)
 
 - [x] **`.github/workflows/build.yml` created**:
-  - Pull-request and push CI builds and tests on Linux only, with Core tests in 6 parallel shards
-  - Windows and macOS required checks are quick stubs; the full matrix runs nightly
+  - Pull-request and push CI builds and tests on Linux, with Core tests in 6 parallel shards; release PRs (package version changed) also run the full test suite on Windows
+  - macOS required check is a quick stub, and so is the Windows one except on release PRs, where it reports the Windows test jobs; the full matrix runs nightly
   - Test result artifact uploads
   - Build summary job
   

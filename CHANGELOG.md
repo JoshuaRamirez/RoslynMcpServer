@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-11
+
+v0.19.1 was tagged and released on GitHub, but its NuGet publish failed, so its packages never reached NuGet.org. v0.19.2 supersedes it and ships everything listed under 0.19.1 below.
+
+### Fixed
+
+- Release pipeline: the publish workflow runs the tests on Windows, where the checkout has CRLF line endings, and 15 tests compared CRLF raw-string expectations against LF-normalized output. Those assertions now ignore line-ending differences.
+- CI: the last Core test shard on Windows (`test windows core (shard 6)`) failed with "Argument list too long" because its ~55 KB exclude filter was passed to `dotnet test` on the command line, over the Windows 32,767-character limit. Sharded test jobs now pass the shard filter through a `.runsettings` file (`<TestCaseFilter>`), so the filter length no longer matters.
+
+### Changed
+
+- CI: pull requests that change the package version (release PRs) now also run the full test suite on Windows, reported through the required `build (windows-latest)` check, so a Windows-only failure blocks the release before it is tagged.
+- Added `.gitattributes` so text files are stored with LF line endings in the repository.
+
 ## [0.19.1] - 2026-12-09
 
 ### Fixed
@@ -1007,7 +1021,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Cross-platform .NET global tool (`roslyn-mcp`)
 - MCP protocol support for Claude Code and Claude Desktop
 
-[Unreleased]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.19.2...HEAD
+[0.19.2]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.17.0...v0.18.0

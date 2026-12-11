@@ -188,7 +188,7 @@ public class MoveTypeToFilePragmaStateTests
                 public int Compute(int v) => Legacy.Old(v) * 2;
             }
             """,
-            moved);
+            moved, ignoreLineEndingDifferences: true);
         Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
     }
 
@@ -228,7 +228,7 @@ public class MoveTypeToFilePragmaStateTests
                 public int Other() => 1;
             }
             """,
-            moved);
+            moved, ignoreLineEndingDifferences: true);
         Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
     }
 
@@ -265,7 +265,7 @@ public class MoveTypeToFilePragmaStateTests
                 public int Compute(int v) => Legacy.Old(v) * 2;
             }
             """,
-            moved);
+            moved, ignoreLineEndingDifferences: true);
         Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
     }
 
@@ -302,7 +302,7 @@ public class MoveTypeToFilePragmaStateTests
                 public int Compute(int v) => Legacy.Old(v) * 2;
             }
             """,
-            moved);
+            moved, ignoreLineEndingDifferences: true);
         Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
     }
 
@@ -339,7 +339,7 @@ public class MoveTypeToFilePragmaStateTests
                 public int Compute(int v) => Legacy.Old(v) * 2;
             }
             """,
-            moved);
+            moved, ignoreLineEndingDifferences: true);
         Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
     }
 
@@ -378,7 +378,7 @@ public class MoveTypeToFilePragmaStateTests
                 public int Compute(int v) => Legacy.Old(v) * 2;
             }
             """,
-            moved);
+            moved, ignoreLineEndingDifferences: true);
         Assert.Empty(await workspace.GetWarningsAsync("CS0618"));
     }
 
