@@ -1,8 +1,13 @@
 name: Build and Test
 
 # Fast CI for pull requests and pushes to master/develop: build and test on
-# Linux only, with the Core test suite split across parallel shards. The full
+# Linux, with the Core test suite split across parallel shards. The full
 # Windows/Linux/macOS matrix runs every night in nightly.yml.
+#
+# Release pull requests (any PR that changes the package <Version>) also build
+# and run every test on Windows. publish.yml builds, tests and packs on
+# windows-latest, so a Windows-only test failure must block the release PR
+# before the tag is cut (v0.19.1 was tagged and then failed to publish).
 
 on:
   push:
@@ -123,14 +128,153 @@ jobs:
         name: test-results-server-cli
         path: '**/test-results.trx'
 
+  release-check:
+    # Decides whether this run is a release PR, i.e. whether the Windows test
+    # jobs below must run.
+    name: release check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      windows: ${{ steps.check.outputs.windows }}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+
+    - name: Compare package versions with the base branch
+      id: check
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        set -euo pipefail
+        windows=false
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          for f in src/RoslynMcp.*/RoslynMcp.*.csproj; do
+            head_version=$(grep -o '<Version>[^<]*</Version>' "$f" | head -n 1 || true)
+            base_version=$(git show "$BASE_SHA:$f" 2>/dev/null | grep -o '<Version>[^<]*</Version>' | head -n 1 || true)
+            if [ "$head_version" != "$base_version" ]; then
+              echo "$f: '${base_version}' -> '${head_version}'"
+              windows=true
+            fi
+          done
+        fi
+        if [ "$windows" = "true" ]; then
+          echo "Package version changed: this is a release PR, running the Windows tests."
+        else
+          echo "No package version change: Windows tests run in the nightly workflow."
+        fi
+        echo "windows=$windows" >> "$GITHUB_OUTPUT"
+
+  test-windows-core:
+    # Same Core shards as test-core, on Windows (CRLF checkout, like publish.yml).
+    name: test windows core (shard ${{ matrix.shard }})
+    needs: release-check
+    if: needs.release-check.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: '9.0.x'
+
+    - name: Restore NuGet cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.nuget/packages
+        key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'global.json', '**/Directory.Build.props', '**/Directory.Packages.props') }}
+        restore-keys: nuget-${{ runner.os }}-
+
+    - name: Restore
+      run: dotnet restore tests/RoslynMcp.Core.Tests/RoslynMcp.Core.Tests.csproj
+
+    - name: Build
+      run: dotnet build tests/RoslynMcp.Core.Tests/RoslynMcp.Core.Tests.csproj -c Release --no-restore
+
+    - name: Pick this shard's tests
+      run: |
+        dotnet test tests/RoslynMcp.Core.Tests/RoslynMcp.Core.Tests.csproj -c Release --no-build --list-tests > "$RUNNER_TEMP/core-tests.txt"
+        python .github/scripts/plan_test_shards.py "$RUNNER_TEMP/core-tests.txt" "${{ matrix.shard }}" "$CORE_TEST_SHARDS" > "$RUNNER_TEMP/core-filter.txt"
+
+    - name: Run tests
+      run: |
+        dotnet test tests/RoslynMcp.Core.Tests/RoslynMcp.Core.Tests.csproj -c Release --no-build \
+          --filter "$(cat "$RUNNER_TEMP/core-filter.txt")" \
+          --logger "trx;LogFileName=test-results.trx" --logger "console;verbosity=minimal"
+
+    - name: Upload test results
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: test-results-windows-core-${{ matrix.shard }}
+        path: '**/test-results.trx'
+
+  test-windows-server-cli:
+    name: test windows server + cli
+    needs: release-check
+    if: needs.release-check.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: '9.0.x'
+
+    - name: Cache NuGet packages
+      uses: actions/cache@v6
+      with:
+        path: ~/.nuget/packages
+        key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'global.json', '**/Directory.Build.props', '**/Directory.Packages.props') }}
+        restore-keys: nuget-${{ runner.os }}-
+
+    - name: Restore
+      run: dotnet restore RoslynMcp.sln
+
+    - name: Build solution
+      run: dotnet build RoslynMcp.sln -c Release --no-restore
+
+    - name: Run Server tests
+      run: dotnet test tests/RoslynMcp.Server.Tests/RoslynMcp.Server.Tests.csproj -c Release --no-build --logger "trx;LogFileName=test-results.trx" --logger "console;verbosity=minimal"
+
+    - name: Run CLI tests
+      if: ${{ !cancelled() }}
+      run: dotnet test tests/RoslynMcp.Cli.Tests/RoslynMcp.Cli.Tests.csproj -c Release --no-build --logger "trx;LogFileName=test-results.trx" --logger "console;verbosity=minimal"
+
+    - name: Upload test results
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: test-results-windows-server-cli
+        path: '**/test-results.trx'
+
   build:
     # Master branch protection requires the checks "build (windows-latest)",
     # "build (ubuntu-latest)", and "build (macos-latest)", so these three names
     # must keep reporting. "build (ubuntu-latest)" passes only if every Linux
-    # test job above passed. The Windows and macOS cells are quick stubs on
-    # Ubuntu; those platforms are built and tested in full by nightly.yml.
+    # test job above passed. "build (windows-latest)" passes only if the Windows
+    # test jobs passed when they ran (release PRs); otherwise it is a stub. The
+    # macOS cell is a stub. All three platforms are built and tested in full by
+    # nightly.yml. These cells themselves run on Ubuntu.
     name: build (${{ matrix.os }})
-    needs: [test-core, test-server-cli]
+    needs: [test-core, test-server-cli, release-check, test-windows-core, test-windows-server-cli]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -153,8 +297,27 @@ jobs:
           exit 1
         fi
 
+    - name: Check Windows tests (release PRs)
+      if: matrix.os == 'windows-latest' && needs.release-check.outputs.windows == 'true'
+      env:
+        CORE_RESULT: ${{ needs.test-windows-core.result }}
+        SERVER_CLI_RESULT: ${{ needs.test-windows-server-cli.result }}
+      run: |
+        echo "test windows core shards: $CORE_RESULT"
+        echo "test windows server + cli: $SERVER_CLI_RESULT"
+        if [ "$CORE_RESULT" != "success" ] || [ "$SERVER_CLI_RESULT" != "success" ]; then
+          echo "::error::Windows tests failed; publish.yml would fail on this release"
+          exit 1
+        fi
+
+    - name: Release check failed
+      if: matrix.os == 'windows-latest' && needs.release-check.result != 'success'
+      run: |
+        echo "::error::release check job did not succeed (${{ needs.release-check.result }})"
+        exit 1
+
     - name: Windows/macOS run nightly
-      if: matrix.os != 'ubuntu-latest'
+      if: matrix.os == 'macos-latest' || (matrix.os == 'windows-latest' && needs.release-check.outputs.windows != 'true')
       run: |
         echo "The ${{ matrix.os }} build and tests run in the nightly full-matrix workflow (nightly.yml)."
         echo "This job reports the required status check 'build (${{ matrix.os }})'."

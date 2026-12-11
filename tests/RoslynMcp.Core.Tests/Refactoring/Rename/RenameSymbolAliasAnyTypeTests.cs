@@ -188,7 +188,7 @@ public class RenameSymbolAliasAnyTypeTests
             }));
 
         Assert.Equal(ErrorCodes.NameConflictScope, exception.ErrorCode);
-        Assert.Equal(source, (await File.ReadAllTextAsync(workspace.SourcePath)).Replace("\r\n", "\n"));
+        Assert.Equal(source, (await File.ReadAllTextAsync(workspace.SourcePath)).Replace("\r\n", "\n"), ignoreLineEndingDifferences: true);
     }
 }
 
@@ -248,13 +248,13 @@ public class RenameSymbolAliasAnyTypeCrossFileTests
             {
                 public static Point2 Make() => (3, 4);
             }
-            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))));
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))), ignoreLineEndingDifferences: true);
         Assert.Equal("""
             public static class Two
             {
                 public static int Sum(Point2 p) => p.X + p.Y + nameof(Point2).Length;
             }
-            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))));
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))), ignoreLineEndingDifferences: true);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
@@ -276,13 +276,13 @@ public class RenameSymbolAliasAnyTypeCrossFileTests
             {
                 public static Ints Make() => new int[] { 1 };
             }
-            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))));
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))), ignoreLineEndingDifferences: true);
         Assert.Equal("""
             public static class Two
             {
                 public static int Count(Ints a) => a.Length;
             }
-            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))));
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))), ignoreLineEndingDifferences: true);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
@@ -305,13 +305,13 @@ public class RenameSymbolAliasAnyTypeCrossFileTests
             {
                 public static Point2 Make() => (3, 4);
             }
-            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))));
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G1.cs"))), ignoreLineEndingDifferences: true);
         Assert.Equal("""
             public static class Two
             {
                 public static int Sum(Point2 p) => p.X + p.Y + nameof(Point2).Length;
             }
-            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))));
+            """, Normalize(await File.ReadAllTextAsync(workspace.PathOf("G2.cs"))), ignoreLineEndingDifferences: true);
         Assert.Empty(await workspace.GetErrorDiagnosticsAsync());
     }
 
