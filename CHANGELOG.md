@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
-### Fixed
-
-- CI: the last Core test shard on Windows (`test windows core (shard 6)`) failed with "Argument list too long" because its ~55 KB exclude filter was passed to `dotnet test` on the command line, over the Windows 32,767-character limit. Sharded test jobs now pass the shard filter through a `.runsettings` file (`<TestCaseFilter>`), so the filter length no longer matters.
-
 ## [0.19.2] - 2026-12-11
 
 v0.19.1 was tagged and released on GitHub, but its NuGet publish failed, so its packages never reached NuGet.org. v0.19.2 supersedes it and ships everything listed under 0.19.1 below.
@@ -17,6 +13,7 @@ v0.19.1 was tagged and released on GitHub, but its NuGet publish failed, so its 
 ### Fixed
 
 - Release pipeline: the publish workflow runs the tests on Windows, where the checkout has CRLF line endings, and 15 tests compared CRLF raw-string expectations against LF-normalized output. Those assertions now ignore line-ending differences.
+- CI: the last Core test shard on Windows (`test windows core (shard 6)`) failed with "Argument list too long" because its ~55 KB exclude filter was passed to `dotnet test` on the command line, over the Windows 32,767-character limit. Sharded test jobs now pass the shard filter through a `.runsettings` file (`<TestCaseFilter>`), so the filter length no longer matters.
 
 ### Changed
 

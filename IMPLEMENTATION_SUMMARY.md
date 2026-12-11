@@ -114,11 +114,11 @@ This document summarizes all work completed to prepare the RoslynMcp solution fo
 ### GitHub Actions Workflows Created
 
 1. **`.github/workflows/build.yml`** ✓
-   - **Fast CI on Linux only** for pull requests and pushes to master/develop
+   - **Fast CI on Linux** for pull requests and pushes to master/develop
    - `RoslynMcp.Core.Tests` split across 6 parallel shards (`.github/scripts/plan_test_shards.py`)
    - Server and CLI tests in a separate job that also builds the whole solution
    - NuGet package cache; restore and build once per job, tests run with `--no-build`
-   - Required checks `build (windows-latest)` and `build (macos-latest)` are quick stubs; `build (ubuntu-latest)` aggregates the Linux test jobs
+   - Required check `build (macos-latest)` is a quick stub; `build (ubuntu-latest)` aggregates the Linux test jobs. Release PRs (package `<Version>` changed) also run the full test suite on `windows-latest`, and `build (windows-latest)` fails if those jobs fail; on other PRs and on pushes it is a quick stub. The full Windows/Linux/macOS matrix runs nightly
    - Test results uploaded as artifacts; build summary job for status aggregation
 
 2. **`.github/workflows/quality.yml`** ✓
