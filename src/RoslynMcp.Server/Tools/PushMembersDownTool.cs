@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Hierarchy;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class PushMembersDownTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Move selected members from a base type down onto derived types. allFiles: true walks every C# file and pushes every pushable member from each eligible base type onto all direct derived types (sourceFile optional when true; cannot be combined with typeName, line, column, members, or targetDerivedTypes). line (optional) picks the type whose identifier or declaration span covers that line when several types share the name; omitted keeps today's typeName FirstOrDefault pick. column (optional) picks the type whose identifier or declaration span covers that 1-based column when set with line (identifier preferred, then smallest containing type); omitted keeps today's typeName + optional line pick; column without line keeps today's first-match after the typeName filter. leaveAbstract / preview remain valid with allFiles. sourceFile, typeName, and members are required when allFiles is false.";
+        "Move members from a base type down onto its derived types. Without allFiles, give sourceFile, typeName and members; allFiles pushes every pushable member of each eligible base type onto all its direct derived types and excludes typeName, line, column, members and targetDerivedTypes.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,63 +43,16 @@ public sealed class PushMembersDownTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the base type. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with typeName, line, column, members, or targetDerivedTypes. Each eligible base type pushes every pushable member onto all direct derived types.",
-                @default = false
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the base class or interface. Required when allFiles is false. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation when several types share the name. When set, selects the type whose identifier or declaration span covers that line (identifier preferred, then smallest containing type). Omitted keeps today's typeName FirstOrDefault pick. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the type whose identifier or declaration span covers that column (identifier preferred, then smallest containing type). Omitted keeps today's typeName + optional line pick. Column without line keeps today's first-match after the typeName filter. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            members = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Names of members to move to derived types. Indexers match Item, this[], and this[int i]. Required when allFiles is false. Single-site only; cannot be combined with allFiles."
-            },
-            targetDerivedTypes = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Specific derived type names to push to. Uses all direct derived types if omitted. Single-site only; cannot be combined with allFiles."
-            },
-            leaveAbstract = new
-            {
-                type = "boolean",
-                description = "Leave abstract declarations on the base class and add overrides on derived types. Valid with allFiles.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Base class or interface"),
+            line = Line,
+            column = Column,
+            members = Strings("Members to move; an indexer is Item, this[] or this[int i]"),
+            targetDerivedTypes = Strings("Derived types to push to; omitted = all direct ones"),
+            leaveAbstract = Bool(false, "Keep abstract declarations on the base, add overrides below"),
+            preview = Preview
         },
         oneOf = new object[]
         {

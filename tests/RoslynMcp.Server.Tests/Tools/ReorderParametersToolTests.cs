@@ -100,9 +100,8 @@ public class ReorderParametersToolTests
         Assert.True(properties.TryGetProperty("allFiles", out var allFiles));
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("eligible method", description!, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile", description!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("eligible method", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes methodName, line and column", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -128,9 +127,7 @@ public class ReorderParametersToolTests
 
         var column = properties.GetProperty("column");
         Assert.Equal("integer", column.GetProperty("type").GetString());
-        Assert.Contains("smallest method", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("covers that column", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("start-line", column.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Equal(1, column.GetProperty("minimum").GetInt32());
     }
 
     private static bool RequiredFieldsContains(JsonDocument doc, string name)

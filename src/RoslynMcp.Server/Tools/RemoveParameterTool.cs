@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Signature;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class RemoveParameterTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Remove a named parameter from a method and update call sites, overrides, and interface implementations. column (optional) picks the smallest method whose identifier or declaration span covers that column; omitted keeps today's methodName and/or line start-line pick. sourceFile and methodName are required when allFiles is omitted or false. allFiles: true walks every C# file and removes the same parameterName from every eligible method under today's single-site validation (sourceFile optional when true; cannot be combined with methodName, line, or column; parameterName remains required). force / updateOverrides / updateImplementations / preview remain valid with allFiles.";
+        "Remove a parameter from a method and update call sites, overrides and interface implementations. Without allFiles, give sourceFile and methodName; allFiles removes parameterName from every eligible method and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,66 +43,17 @@ public sealed class RemoveParameterTool : IToolHandler
         required = new[] { "solutionPath", "parameterName" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the method. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "When true, walk every C# document (or the optional single sourceFile) and remove the named parameter from every eligible method. Cannot be combined with methodName, line, or column. Default false.",
-                @default = false
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method to modify. Single-site only; cannot be combined with allFiles."
-            },
-            parameterName = new
-            {
-                type = "string",
-                description = "Name of the parameter to remove. Required for both single-site and allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number for disambiguation if multiple methods have the same name (1-based). Single-site only; cannot be combined with allFiles."
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set, selects the smallest method whose identifier or declaration span covers that column. Omitted keeps today's MethodName and/or Line start-line pick. Single-site only; cannot be combined with allFiles."
-            },
-            force = new
-            {
-                type = "boolean",
-                description = "Remove the parameter even if it is referenced in the method body. Valid with allFiles.",
-                @default = false
-            },
-            updateOverrides = new
-            {
-                type = "boolean",
-                description = "Update the virtual/override chain together. Valid with allFiles.",
-                @default = true
-            },
-            updateImplementations = new
-            {
-                type = "boolean",
-                description = "Update interface declarations and implementations together. Valid with allFiles.",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method to change"),
+            parameterName = Str("Parameter to remove"),
+            line = Line,
+            column = Column,
+            force = Bool(false, "Remove even if the method body uses it"),
+            updateOverrides = Bool(true, "Also update the virtual/override chain"),
+            updateImplementations = Bool(true, "Also update interface declarations and implementations"),
+            preview = Preview
         },
         oneOf = new object[]
         {
