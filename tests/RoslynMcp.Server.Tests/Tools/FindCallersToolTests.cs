@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using RoslynMcp.Server.Tests.TestHelpers;
 using RoslynMcp.Server.Tools;
 using Xunit;

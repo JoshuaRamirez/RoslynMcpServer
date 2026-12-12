@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Refactoring;
