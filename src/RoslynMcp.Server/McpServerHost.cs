@@ -1,6 +1,7 @@
 using System.Text.Json;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Logging;
+using RoslynMcp.Server.Memory;
 using RoslynMcp.Server.Tools;
 using RoslynMcp.Server.Transport;
 
@@ -17,24 +18,45 @@ public sealed class McpServerHost : IAsyncDisposable
     private readonly JsonSerializerOptions _jsonOptions;
 
     /// <summary>
-    /// Creates a new MCP server host.
+    /// Creates a new MCP server host, with the idle memory settings read from the environment.
     /// </summary>
     /// <param name="workspaceProvider">Workspace provider for refactoring operations.</param>
     public McpServerHost(IWorkspaceProvider workspaceProvider)
-        : this(workspaceProvider, new StdioTransport())
+        : this(workspaceProvider, new StdioTransport(), MemoryReclaimOptions.FromEnvironment())
     {
     }
 
     /// <summary>
-    /// Creates a new MCP server host over a custom transport (for testing).
+    /// Creates a new MCP server host over a custom transport (for testing), with the idle unload and the
+    /// machine-wide cap off.
     /// </summary>
     /// <param name="workspaceProvider">Workspace provider for refactoring operations.</param>
     /// <param name="transport">Transport the message loop reads from and writes to.</param>
     public McpServerHost(IWorkspaceProvider workspaceProvider, StdioTransport transport)
+        : this(workspaceProvider, transport, MemoryReclaimOptions.Disabled)
     {
+    }
+
+    /// <summary>
+    /// Creates a new MCP server host over a custom transport with the given idle memory settings.
+    /// </summary>
+    /// <param name="workspaceProvider">Workspace provider for refactoring operations.</param>
+    /// <param name="transport">Transport the message loop reads from and writes to.</param>
+    /// <param name="memoryOptions">When to unload idle workspaces and how many servers may hold one at once.</param>
+    public McpServerHost(IWorkspaceProvider workspaceProvider, StdioTransport transport, MemoryReclaimOptions memoryOptions)
+    {
+        ArgumentNullException.ThrowIfNull(memoryOptions);
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _toolRegistry = new ToolRegistry();
         _sessionManager = new SolutionSessionManager(workspaceProvider);
+        var leases = memoryOptions.MaxLoadedServers > 0 && !string.IsNullOrWhiteSpace(memoryOptions.LeaseDirectory)
+            ? new WorkspaceLeaseRegistry(memoryOptions.LeaseDirectory, memoryOptions.MaxLoadedServers)
+            : null;
+        MemoryReclaimer = new IdleMemoryReclaimer(
+            memoryOptions.IdleTimeout,
+            () => _sessionManager.EvictAll(),
+            leases: leases,
+            log: FileLogger.Log);
 
         ToolCatalog.RegisterAll(_toolRegistry, workspaceProvider, _sessionManager);
 
@@ -46,6 +68,11 @@ public sealed class McpServerHost : IAsyncDisposable
     }
 
     /// <summary>
+    /// Gives memory back while the server is idle: unloads the warm solution sessions and compacts the heap.
+    /// </summary>
+    public IdleMemoryReclaimer MemoryReclaimer { get; }
+
+    /// <summary>
     /// Runs the MCP server message loop.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -53,6 +80,12 @@ public sealed class McpServerHost : IAsyncDisposable
     {
         // Log startup
         FileLogger.Log("McpServerHost.RunAsync starting message loop...");
+        if (MemoryReclaimer.IdleTimeout > TimeSpan.Zero || MemoryReclaimer.Leases is not null)
+        {
+            MemoryReclaimer.Start(IdleMemoryReclaimer.CheckPeriodFor(MemoryReclaimer.IdleTimeout));
+            FileLogger.Log($"Idle memory reclaim on: unload after {MemoryReclaimer.IdleTimeout.TotalMinutes:F1} min idle; lease directory: {MemoryReclaimer.Leases?.Directory ?? "(cap off)"}.");
+        }
+
         await LogAsync("Roslyn MCP Server starting...");
 
         while (!cancellationToken.IsCancellationRequested)
@@ -178,6 +211,8 @@ public sealed class McpServerHost : IAsyncDisposable
             return McpResponse.Failure(request.Id, -32602, $"Unknown tool: {callParams.Name}");
         }
 
+        var solutionPath = SolutionPathOf(callParams.Arguments);
+        MemoryReclaimer.BeginCall(solutionPath);
         try
         {
             FileLogger.Log($"Executing tool: {callParams.Name}");
@@ -193,6 +228,23 @@ public sealed class McpServerHost : IAsyncDisposable
             FileLogger.LogError($"Tool execution failed: {callParams.Name}", ex);
             return McpResponse.Failure(request.Id, -32603, $"Tool execution failed: {ex.Message}");
         }
+        finally
+        {
+            MemoryReclaimer.EndCall(solutionPath);
+        }
+    }
+
+    private static string? SolutionPathOf(JsonElement? arguments)
+    {
+        if (arguments is { ValueKind: JsonValueKind.Object } args &&
+            args.TryGetProperty("solutionPath", out var value) &&
+            value.ValueKind == JsonValueKind.String)
+        {
+            var path = value.GetString();
+            return string.IsNullOrWhiteSpace(path) ? null : path;
+        }
+
+        return null;
     }
 
     private McpResponse HandleShutdown(McpRequest request)
@@ -214,6 +266,7 @@ public sealed class McpServerHost : IAsyncDisposable
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        MemoryReclaimer.Dispose();
         _sessionManager.Dispose();
         _transport.Dispose();
         await Task.CompletedTask;

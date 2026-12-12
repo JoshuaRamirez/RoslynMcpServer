@@ -8,6 +8,12 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <RootNamespace>RoslynMcp.Server</RootNamespace>
 
+    <!-- Memory: one server runs per Claude Code session, so dozens can sit idle at once. Workstation,
+         non-concurrent GC with conserve-memory keeps each idle heap small; the idle reclaimer
+         (Memory/IdleMemoryReclaimer.cs) unloads workspaces and compacts after ROSLYN_MCP_IDLE_UNLOAD_MINUTES. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+
     <!-- .NET Global Tool Configuration -->
     <IsPackable>true</IsPackable>
     <PackAsTool>true</PackAsTool>
@@ -32,6 +38,10 @@
 
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
   </ItemGroup>
 
   <ItemGroup>

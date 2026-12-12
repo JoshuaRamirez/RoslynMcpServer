@@ -448,4 +448,25 @@ public sealed class SolutionSessionManager : IDisposable
         _sessions.Clear();
         _creationLock.Dispose();
     }
+
+    /// <summary>
+    /// Evicts and disposes every cached session so their solutions and compilations can be collected.
+    /// The next <see cref="GetOrLoadSessionAsync"/> for a path loads it again.
+    /// </summary>
+    /// <returns>How many sessions were evicted.</returns>
+    public int EvictAll()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var evicted = 0;
+        foreach (var key in _sessions.Keys.ToList())
+        {
+            if (_sessions.TryRemove(key, out var session))
+            {
+                session.Dispose();
+                evicted++;
+            }
+        }
+
+        return evicted;
+    }
 }
