@@ -35,9 +35,8 @@ public class IntroduceParameterToolTests
         // Assert
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("FirstOrDefault", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("continuation line", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("Single-site needs sourceFile and line", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -90,9 +89,7 @@ public class IntroduceParameterToolTests
         Assert.True(properties.TryGetProperty("allFiles", out var allFiles));
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("variableName", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes variableName, line and column", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]

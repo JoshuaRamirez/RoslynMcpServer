@@ -107,7 +107,6 @@ public class FindImplementationsToolTests
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("implementationFile", required);
-        Assert.Contains("implementationFile", _tool.Description);
     }
 
     [Fact]
@@ -123,7 +122,6 @@ public class FindImplementationsToolTests
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("projectPath", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("projectPath", _tool.Description);
     }
 
     #endregion
@@ -229,12 +227,11 @@ public class FindImplementationsToolTests
         var transitive = doc.RootElement.GetProperty("properties").GetProperty("transitive");
 
         Assert.Equal("boolean", transitive.GetProperty("type").GetString());
-        Assert.Contains("implement the interface directly", transitive.GetProperty("description").GetString());
+        Assert.Contains("direct implementers", transitive.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("transitive", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("transitive", _tool.Description);
     }
 
     [Fact]
@@ -245,12 +242,10 @@ public class FindImplementationsToolTests
         var namespaceFilter = doc.RootElement.GetProperty("properties").GetProperty("namespaceFilter");
 
         Assert.Equal("string", namespaceFilter.GetProperty("type").GetString());
-        Assert.Contains("nested inside it", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols namespaceFilter", namespaceFilter.GetProperty("description").GetString());
+        Assert.Contains("nested in it", namespaceFilter.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("namespaceFilter", required);
-        Assert.Contains("namespaceFilter", _tool.Description);
     }
 
     [Fact]
@@ -338,12 +333,11 @@ public class FindImplementationsToolTests
         var accessibilityFilter = doc.RootElement.GetProperty("properties").GetProperty("accessibilityFilter");
 
         Assert.Equal("string", accessibilityFilter.GetProperty("type").GetString());
-        Assert.Contains("DeclaredAccessibility", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols", accessibilityFilter.GetProperty("description").GetString());
+        Assert.Contains("accessibility", accessibilityFilter.GetProperty("description").GetString());
+        Assert.Contains("private protected", accessibilityFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("accessibilityFilter", required);
-        Assert.Contains("accessibilityFilter", _tool.Description);
     }
 
     [Fact]
@@ -386,13 +380,10 @@ public class FindImplementationsToolTests
         var kindFilter = doc.RootElement.GetProperty("properties").GetProperty("kindFilter");
 
         Assert.Equal("string", kindFilter.GetProperty("type").GetString());
-        Assert.Contains("InvalidSymbolKind", kindFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols", kindFilter.GetProperty("description").GetString());
-        Assert.Contains("Struct", kindFilter.GetProperty("description").GetString());
+        Assert.Contains("Struct", kindFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("kindFilter", required);
-        Assert.Contains("kindFilter", _tool.Description);
     }
 
     [Fact]
@@ -437,12 +428,10 @@ public class FindImplementationsToolTests
         Assert.Equal("string", nameFilter.GetProperty("type").GetString());
         var description = nameFilter.GetProperty("description").GetString();
         Assert.Contains("case-insensitive", description);
-        Assert.Contains("get_document_outline", description);
-        Assert.Contains("before maxResults", description);
+        Assert.Contains("before maxResults", _tool.Description);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("nameFilter", required);
-        Assert.Contains("nameFilter", _tool.Description);
     }
 
     [Fact]
@@ -592,41 +581,20 @@ public class FindImplementationsToolTests
     }
 
     [Fact]
-    public void InputSchema_AbstractFilterDescription_DocumentsEdgeCases()
+    public void Description_StatesFilterRulesBriefly()
     {
         var schema = JsonSerializer.Serialize(_tool.InputSchema);
         using var doc = JsonDocument.Parse(schema);
         var description = doc.RootElement.GetProperty("properties").GetProperty("abstractFilter")
             .GetProperty("description").GetString()!;
-        Assert.Contains("get_type_hierarchy abstractFilter", description);
-        Assert.Contains("No pruning", description);
-        Assert.Contains("derived interfaces are never returned", description);
-        Assert.Contains("derived-interface target", description);
-        Assert.DoesNotContain("derived-interface targets return nothing", description);
-        Assert.Contains("abstract re-abstraction", description);
-        Assert.Contains("static abstract", description);
-        Assert.Contains("metadata", description);
-        Assert.Contains("staticFilter", description);
-        Assert.Contains("applied before maxResults", description);
-        Assert.Contains("INTERNAL_ERROR", description);
-        Assert.DoesNotContain("same IsAbstract test", description);
-        Assert.Contains("never lists metadata implementations but still counts them", description);
-        Assert.Contains("returns nothing for a class target", description);
+        Assert.Contains("abstract", description);
 
-        foreach (var text in new[] { "every construction of IGen<T>", "must match (AND)", "bare --abstract-filter means true", "other than true/false (case-insensitive) is rejected" })
-        {
-            Assert.Contains(text, description);
-            Assert.Contains(text, _tool.Description);
-        }
-
-        foreach (var peer in new[] { "namespaceFilter", "accessibilityFilter", "kindFilter", "nameFilter", "staticFilter" })
-        {
-            var peerDescription = doc.RootElement.GetProperty("properties").GetProperty(peer)
-                .GetProperty("description").GetString()!;
-            Assert.Contains("abstractFilter", peerDescription);
-        }
-
-        Assert.Contains("Optional abstractFilter (boolean)", _tool.Description);
+        Assert.Contains("each implementation itself", _tool.Description);
+        Assert.Contains("AND", _tool.Description);
+        Assert.Contains("before maxResults", _tool.Description);
+        Assert.Contains("totalCount", _tool.Description);
+        Assert.Contains("class targets", _tool.Description);
+        Assert.True(_tool.Description.Length < 500);
     }
     #endregion
 

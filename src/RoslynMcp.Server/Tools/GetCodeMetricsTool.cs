@@ -4,6 +4,7 @@ using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class GetCodeMetricsTool : IToolHandler
     public string Name => "get_code_metrics";
 
     /// <inheritdoc />
-    public string Description => "Calculate code quality metrics for a C# symbol or file: cyclomatic complexity, lines of code, maintainability index, class coupling, and depth of inheritance. Optional column disambiguates same-named symbols the same way find_callers does when set with line; omitted keeps today's Line-only or file-level path; column without line keeps today's SymbolResolver omitted-line path.";
+    public string Description => "Calculate cyclomatic complexity, lines of code, maintainability index, class coupling and inheritance depth for a C# type, method or whole file. With no symbolName or line, measures the file; column counts only with line.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,33 +42,11 @@ public sealed class GetCodeMetricsTool : IToolHandler
         required = new[] { "solutionPath", "sourceFile" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file to analyze"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Name of a specific symbol (type or method) to compute metrics for"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for position-based resolution",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number for position-based resolution",
-                minimum = 1
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFile,
+            symbolName = Str("Type or method to measure; omit for the whole file"),
+            line = Line,
+            column = Column
         },
         additionalProperties = false
     };

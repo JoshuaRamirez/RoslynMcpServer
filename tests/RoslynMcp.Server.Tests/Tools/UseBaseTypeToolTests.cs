@@ -32,9 +32,6 @@ public class UseBaseTypeToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("FirstOrDefault", _tool.Description);
         Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -105,12 +102,6 @@ public class UseBaseTypeToolTests
 
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("typeName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -121,28 +112,14 @@ public class UseBaseTypeToolTests
         var doc = JsonDocument.Parse(json);
         var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
         var description = sourceFile.GetProperty("description").GetString();
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("limits the walk", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void GetDefinition_DescriptionMentionsAllFiles()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile and typeName are required", _tool.Description, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void GetDefinition_TypeName_RequiredWhenAllFilesIsFalse()
-    {
-        var schema = _tool.InputSchema;
-        var json = JsonSerializer.Serialize(schema);
-        var doc = JsonDocument.Parse(json);
-        var typeName = doc.RootElement.GetProperty("properties").GetProperty("typeName");
-        var description = typeName.GetProperty("description").GetString();
-        Assert.Contains("Required when allFiles is false", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Single-site only", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Without allFiles, give sourceFile and typeName", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("excludes typeName, line and column", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -163,9 +140,7 @@ public class UseBaseTypeToolTests
         Assert.Equal(1, line.GetProperty("minimum").GetInt32());
         Assert.DoesNotContain("line", requiredFields);
         Assert.DoesNotContain("column", requiredFields);
-        var description = line.GetProperty("description").GetString();
-        Assert.Contains("1-based", description);
-        Assert.Contains("FirstOrDefault", description);
+        Assert.Contains("1-based", line.GetProperty("description").GetString());
     }
 
     [Fact]
@@ -185,23 +160,7 @@ public class UseBaseTypeToolTests
         Assert.Equal("integer", column.GetProperty("type").GetString());
         Assert.Equal(1, column.GetProperty("minimum").GetInt32());
         Assert.DoesNotContain("column", requiredFields);
-        var description = column.GetProperty("description").GetString();
-        Assert.Contains("1-based", description);
-        Assert.Contains("first-match", description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsLine()
-    {
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("FirstOrDefault", _tool.Description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsColumn()
-    {
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("first-match", _tool.Description);
+        Assert.Contains("1-based", column.GetProperty("description").GetString());
     }
 
     #endregion

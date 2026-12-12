@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Rename;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class RenameSymbolTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Rename any C# symbol (type, method, property, field, variable, etc.) with automatic reference updates across the solution. sourceFile, symbolName, and newName are required when allFiles is omitted or false. allFiles: true walks every C# file and renames every eligible declaration whose simple name equals symbolName to newName under today's single-site validation (sourceFile optional when true; cannot be combined with line or column; symbolName / newName remain required). renameOverloads / renameImplementations / renameFile / renameInComments / renameInStrings / preview remain valid with allFiles.";
+        "Rename a C# symbol and update every reference in the solution. Single-site needs sourceFile. allFiles applies to every eligible declaration named symbolName and excludes line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,80 +43,19 @@ public sealed class RenameSymbolTool : IToolHandler
         required = new[] { "solutionPath", "symbolName", "newName" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the symbol. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "When true, walk every C# document (or the optional single sourceFile) and rename every eligible declaration whose simple name equals symbolName to newName. Cannot be combined with line or column. Default false.",
-                @default = false
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Current name of the symbol to rename. Required for both single-site and allFiles."
-            },
-            newName = new
-            {
-                type = "string",
-                description = "New name for the symbol. Required for both single-site and allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation if multiple symbols match. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number for disambiguation. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            renameOverloads = new
-            {
-                type = "boolean",
-                description = "Rename all overloads of a method. Valid with allFiles.",
-                @default = false
-            },
-            renameImplementations = new
-            {
-                type = "boolean",
-                description = "Rename interface implementations. Valid with allFiles.",
-                @default = true
-            },
-            renameFile = new
-            {
-                type = "boolean",
-                description = "Rename the file if renaming a type that matches the filename. Valid with allFiles; colliding destinations are skipped.",
-                @default = true
-            },
-            renameInComments = new
-            {
-                type = "boolean",
-                description = "Also rename matching identifier text inside comments. Default false (today's behavior). Valid with allFiles.",
-                @default = false
-            },
-            renameInStrings = new
-            {
-                type = "boolean",
-                description = "Also rename matching identifier text inside string literals. Default false (today's behavior). Valid with allFiles.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            symbolName = Str("Current name"),
+            newName = Str("New name"),
+            line = Line,
+            column = Column,
+            renameOverloads = Bool(false, "Rename all overloads of a method"),
+            renameImplementations = Bool(true, "Rename interface implementations"),
+            renameFile = Bool(true, "Rename a type's file when it matches the type name"),
+            renameInComments = Bool(false, "Also rename matching text in comments"),
+            renameInStrings = Bool(false, "Also rename matching text in string literals"),
+            preview = Preview
         },
         oneOf = new object[]
         {

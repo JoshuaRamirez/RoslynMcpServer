@@ -33,9 +33,7 @@ public class MoveTypeToFileToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("omitted-line", _tool.Description);
+        Assert.Contains("ambiguous", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -112,20 +110,13 @@ public class MoveTypeToFileToolTests
 
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("symbolName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("targetFile", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void GetDefinition_DescriptionMentionsAllFiles()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile, symbolName, and targetFile are required", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes symbolName, targetFile, line and column", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("Single-site needs sourceFile, symbolName and targetFile", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -192,7 +183,6 @@ public class MoveTypeToFileToolTests
     public void GetDefinition_Description_MentionsColumn()
     {
         Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("omitted-line", _tool.Description);
     }
 
     #endregion

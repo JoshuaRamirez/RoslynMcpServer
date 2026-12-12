@@ -7,16 +7,16 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for InvertIfTool.
+/// Unit tests for convert_statement with kind = invert_if (served by InvertIfTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class InvertIfToolTests
 {
-    private readonly InvertIfTool _tool;
+    private readonly IToolHandler _tool;
 
     public InvertIfToolTests()
     {
-        _tool = new InvertIfTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.ConvertStatement(new ThrowingWorkspaceProvider()), "kind", "invert_if");
     }
 
     #region GetDefinition Tests
@@ -24,7 +24,7 @@ public class InvertIfToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("invert_if", _tool.Name);
+        Assert.Equal("convert_statement", _tool.Name);
     }
 
     [Fact]
@@ -63,6 +63,7 @@ public class InvertIfToolTests
         }
 
         Assert.Contains("solutionPath", requiredFields);
+        Assert.Contains("kind", requiredFields);
         Assert.DoesNotContain("sourceFile", requiredFields);
         Assert.DoesNotContain("allFiles", requiredFields);
         Assert.DoesNotContain("line", requiredFields);
@@ -87,18 +88,13 @@ public class InvertIfToolTests
 
         var column = properties.GetProperty("column");
         Assert.Equal("integer", column.GetProperty("type").GetString());
-        Assert.Contains("covers that column", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("exclusive-end", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("SpanStart", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("required-line", column.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Contains("statement", column.GetProperty("description").GetString(), StringComparison.Ordinal);
     }
 
     [Fact]
-    public void GetDefinition_DescriptionMentionsExclusiveEndColumn()
+    public void GetDefinition_DescriptionMentionsInvertIf()
     {
-        Assert.Contains("covers that column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("exclusive-end", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("SpanStart", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("invert_if", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -112,10 +108,8 @@ public class InvertIfToolTests
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
         var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("every eligible site", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no single-site selectors", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -126,27 +120,7 @@ public class InvertIfToolTests
         var doc = JsonDocument.Parse(json);
         var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
         var description = sourceFile.GetProperty("description").GetString();
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void GetDefinition_AllFilesProperty_MentionsOptionalSourceFile()
-    {
-        var schema = _tool.InputSchema;
-        var json = JsonSerializer.Serialize(schema);
-        var doc = JsonDocument.Parse(json);
-        var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void GetDefinition_DescriptionMentionsAllFiles()
-    {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("with allFiles, limits the walk", description, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool RequiredFieldsContains(JsonDocument doc, string name)
@@ -199,6 +173,23 @@ public class InvertIfToolTests
         Assert.True(result.IsError);
         Assert.DoesNotContain("Failed to parse arguments", GetResultText(result));
         Assert.DoesNotContain("Arguments required", GetResultText(result));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PreferQuerySyntax_IsRefused()
+    {
+        var args = JsonDocument.Parse("""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "allFiles": true,
+                "preferQuerySyntax": true
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        Assert.Contains("preferQuerySyntax does not apply when kind is invert_if.", GetResultText(result));
     }
 
     #endregion

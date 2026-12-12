@@ -34,10 +34,7 @@ public class ExtractBaseClassToolTests
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
         Assert.Contains("indexer", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("makeAbstract", _tool.Description, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("FirstOrDefault", _tool.Description);
     }
 
     [Fact]
@@ -106,10 +103,10 @@ public class ExtractBaseClassToolTests
         Assert.True(properties.TryGetProperty("allFiles", out var allFiles));
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("typeName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("baseClassName", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(
+            "excludes typeName, line, column, baseClassName, members and targetFile",
+            _tool.Description,
+            StringComparison.Ordinal);
     }
 
     [Fact]
@@ -186,9 +183,7 @@ public class ExtractBaseClassToolTests
         Assert.Equal(1, line.GetProperty("minimum").GetInt32());
         Assert.DoesNotContain("line", requiredFields);
         Assert.DoesNotContain("column", requiredFields);
-        var description = line.GetProperty("description").GetString();
-        Assert.Contains("1-based", description);
-        Assert.Contains("FirstOrDefault", description);
+        Assert.Contains("1-based", line.GetProperty("description").GetString());
     }
 
     [Fact]
@@ -208,23 +203,26 @@ public class ExtractBaseClassToolTests
         Assert.Equal("integer", column.GetProperty("type").GetString());
         Assert.Equal(1, column.GetProperty("minimum").GetInt32());
         Assert.DoesNotContain("column", requiredFields);
-        var description = column.GetProperty("description").GetString();
-        Assert.Contains("1-based", description);
-        Assert.Contains("first-match", description);
+        Assert.Contains("1-based", column.GetProperty("description").GetString());
     }
 
     [Fact]
-    public void GetDefinition_Description_MentionsLine()
+    public void GetDefinition_Description_MentionsLineAndColumn()
     {
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("FirstOrDefault", _tool.Description);
+        Assert.Contains("line and column pick among same-named types", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void GetDefinition_Description_MentionsColumn()
+    public void GetDefinition_MakeAbstractProperty_DefaultsToFalse()
     {
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("first-match", _tool.Description);
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var makeAbstract = doc.RootElement.GetProperty("properties").GetProperty("makeAbstract");
+
+        Assert.Equal("boolean", makeAbstract.GetProperty("type").GetString());
+        Assert.False(makeAbstract.GetProperty("default").GetBoolean());
+        Assert.Contains("override", makeAbstract.GetProperty("description").GetString(), StringComparison.Ordinal);
     }
 
     #endregion

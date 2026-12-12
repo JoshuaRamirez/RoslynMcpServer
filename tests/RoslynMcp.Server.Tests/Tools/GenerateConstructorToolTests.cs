@@ -112,19 +112,13 @@ public class GenerateConstructorToolTests
 
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("typeName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("members", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void GetDefinition_DescriptionMentionsAllFiles()
     {
         Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes typeName, members, line and column", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -145,9 +139,7 @@ public class GenerateConstructorToolTests
         Assert.Equal(1, line.GetProperty("minimum").GetInt32());
         Assert.DoesNotContain("line", requiredFields);
         Assert.DoesNotContain("column", requiredFields);
-        var description = line.GetProperty("description").GetString();
-        Assert.Contains("1-based", description);
-        Assert.Contains("FirstOrDefault", description);
+        Assert.Contains("1-based", line.GetProperty("description").GetString());
     }
 
     [Fact]
@@ -167,23 +159,7 @@ public class GenerateConstructorToolTests
         Assert.Equal("integer", column.GetProperty("type").GetString());
         Assert.Equal(1, column.GetProperty("minimum").GetInt32());
         Assert.DoesNotContain("column", requiredFields);
-        var description = column.GetProperty("description").GetString();
-        Assert.Contains("1-based", description);
-        Assert.Contains("first-match", description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsLine()
-    {
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("FirstOrDefault", _tool.Description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsColumn()
-    {
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("first-match", _tool.Description);
+        Assert.Contains("1-based", column.GetProperty("description").GetString());
     }
 
     [Fact]

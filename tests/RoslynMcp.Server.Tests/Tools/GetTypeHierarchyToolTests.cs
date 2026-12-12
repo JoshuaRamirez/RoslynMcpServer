@@ -88,7 +88,6 @@ public class GetTypeHierarchyToolTests
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("derivedFile", required);
-        Assert.Contains("derivedFile", _tool.Description);
     }
 
     [Fact]
@@ -104,13 +103,15 @@ public class GetTypeHierarchyToolTests
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("projectPath", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("projectPath", _tool.Description);
     }
 
     [Fact]
-    public void GetDefinition_DescriptionMentionsMaxResults()
+    public void GetDefinition_DescriptionStatesFiltersApplyOnlyToDerivedTypes()
     {
         Assert.Contains("maxResults", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("only to DerivedTypes", _tool.Description);
+        Assert.Contains("BaseTypes and Interfaces are never filtered", _tool.Description);
+        Assert.True(_tool.Description.Length < 500);
     }
 
     [Fact]
@@ -180,7 +181,6 @@ public class GetTypeHierarchyToolTests
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("transitive", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("transitive", _tool.Description);
     }
 
     [Fact]
@@ -229,14 +229,11 @@ public class GetTypeHierarchyToolTests
         var namespaceFilter = doc.RootElement.GetProperty("properties").GetProperty("namespaceFilter");
 
         Assert.Equal("string", namespaceFilter.GetProperty("type").GetString());
-        Assert.Contains("nested inside it", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols namespaceFilter", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("does not filter BaseTypes or Interfaces", namespaceFilter.GetProperty("description").GetString());
+        Assert.Contains("nested in it", namespaceFilter.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("namespaceFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("namespaceFilter", _tool.Description);
     }
 
     [Fact]
@@ -285,14 +282,11 @@ public class GetTypeHierarchyToolTests
         var accessibilityFilter = doc.RootElement.GetProperty("properties").GetProperty("accessibilityFilter");
 
         Assert.Equal("string", accessibilityFilter.GetProperty("type").GetString());
-        Assert.Contains("DeclaredAccessibility", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("does not filter BaseTypes or Interfaces", accessibilityFilter.GetProperty("description").GetString());
+        Assert.Contains("private protected", accessibilityFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("accessibilityFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("accessibilityFilter", _tool.Description);
     }
 
     [Fact]
@@ -341,15 +335,11 @@ public class GetTypeHierarchyToolTests
         var kindFilter = doc.RootElement.GetProperty("properties").GetProperty("kindFilter");
 
         Assert.Equal("string", kindFilter.GetProperty("type").GetString());
-        Assert.Contains("InvalidSymbolKind", kindFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols", kindFilter.GetProperty("description").GetString());
-        Assert.Contains("Record", kindFilter.GetProperty("description").GetString());
-        Assert.Contains("does not filter BaseTypes or Interfaces", kindFilter.GetProperty("description").GetString());
+        Assert.Contains("Record", kindFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("kindFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("kindFilter", _tool.Description);
     }
 
     [Fact]
@@ -400,15 +390,11 @@ public class GetTypeHierarchyToolTests
         Assert.Equal("string", nameFilter.GetProperty("type").GetString());
         var description = nameFilter.GetProperty("description").GetString();
         Assert.Contains("case-insensitive", description);
-        Assert.Contains("get_document_outline", description);
-        Assert.Contains("find_implementations", description);
-        Assert.Contains("before maxResults", description);
-        Assert.Contains("does not filter BaseTypes or Interfaces", description);
+        Assert.Contains("before maxResults", _tool.Description);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("nameFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("nameFilter", _tool.Description);
     }
 
     [Fact]
@@ -459,18 +445,11 @@ public class GetTypeHierarchyToolTests
 
         Assert.Equal("boolean", abstractFilter.GetProperty("type").GetString());
         var description = abstractFilter.GetProperty("description").GetString()!;
-        Assert.Contains("IsAbstract", description);
-        Assert.Contains("concrete", description);
-        Assert.Contains("BaseTypes or Interfaces", description);
+        Assert.Contains("non-abstract", description);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("abstractFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("abstractFilter", _tool.Description);
-
-        // Peer filters list abstractFilter in their "combined with" sentences.
-        foreach (var peer in new[] { "namespaceFilter", "accessibilityFilter", "kindFilter", "nameFilter" })
-            Assert.Contains("abstractFilter", properties.GetProperty(peer).GetProperty("description").GetString());
     }
 
     [Theory]

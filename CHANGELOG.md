@@ -6,9 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+The MCP tool list is smaller and edits tidy themselves. Release this as 0.20.0: tool names changed.
+
+### Breaking
+
+Twenty-one MCP tools were folded into nine. The old names are gone from `tools/list`, with no aliases (an alias would cost the schema size this release removes). Each old tool's behavior is unchanged under its new name and mode. The standalone CLI (`roslyn-cli`) keeps its command names.
+
+| Old MCP tool | New MCP tool and arguments |
+| --- | --- |
+| `add_missing_usings` | `organize_usings` with `removeUnused: false, sort: false` |
+| `remove_unused_usings` | `organize_usings` with `add: false, sort: false` |
+| `sort_usings` | `organize_usings` with `add: false, removeUnused: false` |
+| `find_callers` | `find_references` with `mode: "callers"`; `callerFile` is now `referenceFile` |
+| `inline_variable` | `inline_symbol` with `kind: "variable"`; `variableName` is now `name` |
+| `inline_method` | `inline_symbol` with `kind: "method"`; `methodName` is now `name`, `removeMethod` is now `removeDeclaration` |
+| `inline_constant` | `inline_symbol` with `kind: "constant"`; `constantName` is now `name`, `removeConstant` is now `removeDeclaration` |
+| `make_static` | `set_static` with `isStatic: true` |
+| `make_non_static` | `set_static` with `isStatic: false` |
+| `add_braces` | `edit_braces` with `action: "add"` |
+| `remove_braces` | `edit_braces` with `action: "remove"` |
+| `analyze_control_flow` | `analyze_flow` with `kind: "control"` |
+| `analyze_data_flow` | `analyze_flow` with `kind: "data"` |
+| `convert_anonymous_to_class` | `convert_to_named_type` with `from: "anonymous"` |
+| `convert_tuple_to_struct` | `convert_to_named_type` with `from: "tuple"` |
+| `convert_foreach_linq` | `convert_statement` with `kind: "foreach_to_linq"` |
+| `convert_to_interpolated_string` | `convert_statement` with `kind: "interpolated_string"` |
+| `convert_to_pattern_matching` | `convert_statement` with `kind: "pattern_matching"` |
+| `invert_if` | `convert_statement` with `kind: "invert_if"` |
+| `implement_interface` | `implement_members` with `kind: "interface"` |
+| `implement_abstract` | `implement_members` with `kind: "abstract"` |
+
+Edit tools now tidy the files they change by default (see Added); pass `tidy: false` for the old behavior.
+
+### Added
+
+- `tidy` on every edit and rename tool (default `true`): after the edit is written, the server adds missing usings, removes unused usings, sorts usings and formats each C# file the edit changed, in the same call and the same loaded workspace. The result gains a `tidy` object (`filesTidied`, `usingsAdded`, `usingsRemoved`, and `warnings` when a step could not run). A tidy step that fails never undoes the edit. Not added to `organize_usings`, `format_document`, `rename_file_to_match_type` or `roslyn_transaction`.
+- `organize_usings`: add missing, remove unused and sort usings in one call and one workspace load (`add`, `removeUnused`, `sort`, `systemFirst`, each default `true`).
+
+### Changed
+
+- Tool descriptions and parameter descriptions are short and exact: the edge-case essays, examples and peer-tool comparisons are gone, and shared parameters read the same in every tool. `roslyn_query_symbols` and `roslyn_transaction` carry only the `$defs` they reference.
+- `tools/list` is about a third of its old size: 68 tools and 302,637 characters (about 75,700 tokens) in 0.19.2, now 55 tools and 99,226 characters (about 24,800 tokens), measured the same way both times (each tool's name, description and input schema as JSON). The largest tool went from 21,160 characters (`get_diagnostics`) to 4,679 (`roslyn_transaction`).
+- A consolidated tool's error messages name its own arguments (`name`, `removeDeclaration`, `referenceFile`), not the old tools' argument names.
+
 ### Fixed
 
-- Every tool that writes a changed file back to disk (`rename_symbol`, `add_parameter`, `format_document`, `roslyn_transaction` and the rest) added a UTF-8 byte order mark to source files that had none, so a one-line edit showed up as a change to the first line of every touched file. Files now keep their original encoding and BOM: a file without a BOM is written as UTF-8 without one, a file with a UTF-8, UTF-16 or UTF-32 BOM keeps that encoding and BOM, and a new file (for example from `move_type_to_file`) is written as UTF-8 without a BOM. Project files rewritten by `rename_file_to_match_type`, `rename_namespace`, `move_type_to_namespace`, `extract_interface` and `extract_base_class` likewise keep their BOM instead of losing it.
+- Files written back to disk after an edit now keep their original encoding and byte order mark (BOM). Every tool that writes a changed file (`rename_symbol`, `add_parameter`, `format_document`, `organize_usings`, `roslyn_transaction`, the `tidy` pass and the rest) wrote it as UTF-8 with a BOM, so a file without one gained a BOM and its first line showed up in every diff. Project files rewritten by `rename_file_to_match_type`, `rename_namespace`, `move_type_to_namespace`, `extract_interface` and `extract_base_class` went the other way and lost an existing BOM. Now a file without a BOM is written as UTF-8 without one, a file with a UTF-8, UTF-16 or UTF-32 BOM keeps that encoding and BOM, and a new file (for example from `move_type_to_file`) is UTF-8 without a BOM.
 
 ## [0.19.2] - 2026-12-11
 

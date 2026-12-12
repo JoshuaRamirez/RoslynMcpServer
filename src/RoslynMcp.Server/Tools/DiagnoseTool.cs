@@ -3,6 +3,7 @@ using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -35,7 +36,7 @@ public sealed class DiagnoseTool : IToolHandler
     public string Name => "diagnose";
 
     /// <inheritdoc />
-    public string Description => "Check the health of the Roslyn MCP server environment and workspace status.";
+    public string Description => "Check the Roslyn MCP server's environment and workspace health.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -43,17 +44,8 @@ public sealed class DiagnoseTool : IToolHandler
         type = "object",
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Optional: solution to test loading"
-            },
-            verbose = new
-            {
-                type = "boolean",
-                description = "Include detailed diagnostic information",
-                @default = false
-            }
+            solutionPath = Str("Optional solution to test loading"),
+            verbose = Bool(false, "Include detailed diagnostics")
         },
         additionalProperties = false
     };

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class GenerateToStringTool : IToolHandler
     public string Name => "generate_tostring";
 
     /// <inheritdoc />
-    public string Description => "Generate a ToString() override for a C# type that formats its fields and properties. line (optional) picks the type whose identifier or declaration span covers that line when several types share the name; omitted keeps today's typeName FirstOrDefault pick. column (optional) picks the type whose identifier or declaration span covers that 1-based column when set with line (identifier preferred, then smallest containing type); omitted keeps today's typeName + optional line pick; column without line keeps today's first-match after the typeName filter. allFiles: true walks every C# file and generates ToString for every eligible type (sourceFile optional when true; cannot be combined with typeName, fields, line, or column).";
+    public string Description => "Generate a ToString override for a type that formats its fields and properties. Without allFiles, give sourceFile and typeName; line/column pick among same-named types. allFiles applies to every eligible type and excludes typeName, fields, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,81 +42,19 @@ public sealed class GenerateToStringTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with typeName, fields, line, or column.",
-                @default = false
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the type to generate ToString for. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation when several types share the name. When set, selects the type whose identifier or declaration span covers that line (identifier preferred, then smallest containing type). Omitted keeps today's typeName FirstOrDefault pick. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the type whose identifier or declaration span covers that column (identifier preferred, then smallest containing type). Omitted keeps today's typeName + optional line pick. Column without line keeps today's first-match after the typeName filter. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            fields = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Specific field/property names to include. If not specified, uses instance fields and (when includeProperties is true) readable properties. Single-site only; cannot be combined with allFiles."
-            },
-            includeProperties = new
-            {
-                type = "boolean",
-                description = "Include readable instance properties as ToString members. When false, only instance fields are used unless fields names a property",
-                @default = true
-            },
-            format = new
-            {
-                type = "string",
-                description = "Format style: \"interpolated\" (default) or \"stringbuilder\"",
-                @enum = new[] { "interpolated", "stringbuilder" }
-            },
-            includeInheritedMembers = new
-            {
-                type = "boolean",
-                description = "Also collect accessible instance fields (and readable properties when includeProperties is true) declared on base types. Distinct from callSuper, which only folds base.ToString()",
-                @default = false
-            },
-            replaceExisting = new
-            {
-                type = "boolean",
-                description = "Replace an existing parameterless ToString() override instead of failing",
-                @default = false
-            },
-            callSuper = new
-            {
-                type = "boolean",
-                description = "Fold the immediate base type's ToString into the generated override. Rejected when the immediate base is System.Object or System.ValueType, or when the base ToString() is abstract",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to generate for"),
+            line = Line,
+            column = Column,
+            fields = Strings("Field/property names to use; default: instance fields (+ properties)"),
+            includeProperties = Bool(true, "Use readable instance properties as members"),
+            format = Enum("Output style; default interpolated", "interpolated", "stringbuilder"),
+            includeInheritedMembers = Bool(false, "Also use base types' instance fields/properties"),
+            replaceExisting = Bool(false, "Replace an existing ToString instead of failing"),
+            callSuper = Bool(false, "Fold base ToString in; base must not be object/ValueType"),
+            preview = Preview
         },
         additionalProperties = false
     };

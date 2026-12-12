@@ -4,6 +4,7 @@ using RoslynMcp.Contracts.Predicates;
 using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -47,8 +48,7 @@ public sealed class RoslynQuerySymbolsTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Evaluate a composable SymbolPredicate AST (All, Any, Not, SymbolKindIn, AccessibilityIn, NameMatches, NamespaceMatches, " +
-        "HasAttribute, ImplementsOrInherits, CallerCountRange, ReferencesCountRange, InDocumentScope) in a single pass across a warm Roslyn Solution session.";
+        "Return the solution's symbols that match a SymbolPredicate, evaluated in one pass. Fields set on one predicate object combine with AND; nameMatches takes a glob, /regex/ or substring.";
 
     /// <inheritdoc />
     public object InputSchema => new Dictionary<string, object>
@@ -57,25 +57,21 @@ public sealed class RoslynQuerySymbolsTool : IToolHandler
         ["required"] = new[] { "solutionPath", "predicate" },
         ["properties"] = new Dictionary<string, object>
         {
-            ["solutionPath"] = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln, .slnx, or .csproj file."
-            },
+            ["solutionPath"] = SolutionPath,
             ["predicate"] = new Dictionary<string, object>
             {
                 ["$ref"] = "#/$defs/SymbolPredicate",
-                ["description"] = "Composable SymbolPredicate AST to evaluate."
+                ["description"] = "Predicate to match"
             },
             ["maxResults"] = new
             {
                 type = "integer",
-                description = "Maximum number of matched symbols to return before truncation (default 200).",
+                description = "Cap on returned symbols (default 200)",
                 minimum = 1,
                 @default = 200
             }
         },
-        ["$defs"] = CompactSchemaDefs.BuildActionAlgebraDefs(),
+        ["$defs"] = CompactSchemaDefs.BuildDefsFor("SymbolPredicate"),
         ["additionalProperties"] = false
     };
 

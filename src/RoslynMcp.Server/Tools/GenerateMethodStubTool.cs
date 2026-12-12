@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class GenerateMethodStubTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Generate a method from an undefined call site, inferring the signature from usage. Placeholder body is throw new NotImplementedException() when throwNotImplemented is true (the default); otherwise default-return / empty void bodies. replaceExisting (default false) replaces a compatible ordinary method instead of failing. allFiles: true walks every C# file and generates stubs for distinct eligible undefined call sites (sourceFile optional when true; cannot be combined with line, column, or methodName).";
+        "Generate a method for an undefined call, inferring its signature from the call. Without allFiles, give sourceFile, line and column of the call. allFiles applies to every distinct undefined call and excludes line, column and methodName.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,74 +43,18 @@ public sealed class GenerateMethodStubTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the file containing the call site. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with line, column, or methodName.",
-                @default = false
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number of the call site. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number within the method name. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Method name override when not inferable from the location. Single-site only; cannot be combined with allFiles."
-            },
-            returnType = new
-            {
-                type = "string",
-                description = "Explicit return type override. Valid with allFiles."
-            },
-            visibility = new
-            {
-                type = "string",
-                description = "Access modifier for the generated method",
-                @default = "private"
-            },
-            generateAsync = new
-            {
-                type = "boolean",
-                description = "Force async method generation. Valid with allFiles.",
-                @default = false
-            },
-            throwNotImplemented = new
-            {
-                type = "boolean",
-                description = "Throw NotImplementedException in the generated stub body. Valid with allFiles.",
-                @default = true
-            },
-            replaceExisting = new
-            {
-                type = "boolean",
-                description = "Replace a compatible existing ordinary method instead of failing. Constructors, operators, local functions, explicit interface implementations, and accessors are left alone. Default false. Valid with allFiles.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            line = LineOf("the call site"),
+            column = ColumnOf("a character in the called method's name"),
+            methodName = Str("Method name, when not inferable from the call site"),
+            returnType = Str("Return type override"),
+            visibility = new { type = "string", description = "Access modifier", @default = "private" },
+            generateAsync = Bool(false, "Force an async method"),
+            throwNotImplemented = Bool(true, "Body throws NotImplementedException; false: default return"),
+            replaceExisting = Bool(false, "Replace a compatible ordinary method instead of failing"),
+            preview = Preview
         },
         additionalProperties = false
     };

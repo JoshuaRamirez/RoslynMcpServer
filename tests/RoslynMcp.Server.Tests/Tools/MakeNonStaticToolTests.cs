@@ -7,16 +7,16 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for MakeNonStaticTool.
+/// Unit tests for set_static with isStatic false (served by MakeNonStaticTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class MakeNonStaticToolTests
 {
-    private readonly MakeNonStaticTool _tool;
+    private readonly IToolHandler _tool;
 
     public MakeNonStaticToolTests()
     {
-        _tool = new MakeNonStaticTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.SetStatic(new ThrowingWorkspaceProvider()), "isStatic", false);
     }
 
     #region GetDefinition Tests
@@ -24,7 +24,7 @@ public class MakeNonStaticToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("make_non_static", _tool.Name);
+        Assert.Equal("set_static", _tool.Name);
     }
 
     [Fact]
@@ -64,6 +64,7 @@ public class MakeNonStaticToolTests
         }
 
         Assert.Contains("solutionPath", requiredFields);
+        Assert.Contains("isStatic", requiredFields);
         Assert.DoesNotContain("sourceFile", requiredFields);
         Assert.DoesNotContain("startLine", requiredFields);
         Assert.DoesNotContain("startColumn", requiredFields);
@@ -82,6 +83,7 @@ public class MakeNonStaticToolTests
 
         Assert.True(properties.TryGetProperty("solutionPath", out _));
         Assert.True(properties.TryGetProperty("sourceFile", out _));
+        Assert.True(properties.TryGetProperty("isStatic", out _));
         Assert.True(properties.TryGetProperty("allFiles", out _));
         Assert.True(properties.TryGetProperty("startLine", out _));
         Assert.True(properties.TryGetProperty("startColumn", out _));
@@ -104,16 +106,15 @@ public class MakeNonStaticToolTests
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
         var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("startLine", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("symbolName", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("every eligible site", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no single-site selectors", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void GetDefinition_DescriptionMentionsAllFiles()
+    public void GetDefinition_DescriptionNamesInstanceMode()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("instance method (false", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("call sites", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool RequiredFieldsContains(JsonDocument doc, string name)

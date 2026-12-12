@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class ExtractConstantTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Extract a literal value to a named constant. allFiles: true walks every C# file and extracts every eligible compile-time literal (constant named from literal value text; sourceFile optional when true; cannot be combined with startLine, startColumn, endLine, endColumn, or constantName). visibility / replaceAll / preview remain valid with allFiles where they apply (sites that cannot honor them are skipped).";
+        "Extract a literal into a named constant. Single-site needs sourceFile, the literal range and constantName. allFiles applies to every eligible compile-time literal (naming each constant from its value) and excludes the range and constantName; sites that cannot honor visibility or replaceAll are skipped.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,70 +43,23 @@ public sealed class ExtractConstantTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with startLine, startColumn, endLine, endColumn, or constantName.",
-                @default = false
-            },
-            startLine = new
-            {
-                type = "integer",
-                description = "Start line of the literal (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            startColumn = new
-            {
-                type = "integer",
-                description = "Start column of the literal (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endLine = new
-            {
-                type = "integer",
-                description = "End line of the literal (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endColumn = new
-            {
-                type = "integer",
-                description = "End column of the literal (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            constantName = new
-            {
-                type = "string",
-                description = "Name for the new constant. Required when allFiles is false. Single-site only; cannot be combined with allFiles. When allFiles is true, each constant is named from its literal value text."
-            },
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            startLine = LineOf("literal start"),
+            startColumn = ColumnOf("literal start"),
+            endLine = LineOf("literal end"),
+            endColumn = ColumnOf("literal end"),
+            constantName = Str("New constant name"),
             visibility = new
             {
                 type = "string",
                 @enum = new[] { "private", "protected", "internal", "public", "protected internal", "private protected" },
-                description = "Visibility of the constant. Valid with allFiles.",
+                description = "Constant's visibility",
                 @default = "private"
             },
-            replaceAll = new
-            {
-                type = "boolean",
-                description = "Replace all occurrences of the same literal in the class. Valid with allFiles.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            replaceAll = Bool(false, "Also replace the same literal elsewhere in the class"),
+            preview = Preview
         },
         oneOf = new object[]
         {

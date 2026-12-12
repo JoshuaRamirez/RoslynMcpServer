@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class GenerateOverridesTool : IToolHandler
     public string Name => "generate_overrides";
 
     /// <inheritdoc />
-    public string Description => "Generate override methods, properties/indexers, and events for base class virtual/abstract members. line (optional) picks the type whose identifier or declaration span covers that line when several types share the name; omitted keeps today's typeName FirstOrDefault pick. column (optional) picks the type whose identifier or declaration span covers that 1-based column when set with line (identifier preferred, then smallest containing type); omitted keeps today's typeName + optional line pick; column without line keeps today's first-match after the typeName filter. callBase (default true) emits base.Method() / base.Prop / base[i] for non-abstract virtuals (events always use empty add/remove); replaceExisting (default false) replaces already-overridden members instead of skipping them. allFiles: true walks every C# file and generates missing overrides for every eligible type (sourceFile optional when true; cannot be combined with typeName, members, line, or column).";
+    public string Description => "Generate overrides (methods, properties, indexers, events) for a type's virtual and abstract base members; abstract ones throw and events get empty add/remove. Without allFiles, sourceFile is required; allFiles generates missing overrides for every eligible type and excludes typeName, members, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,63 +42,16 @@ public sealed class GenerateOverridesTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with typeName, members, line, or column.",
-                @default = false
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the type to generate overrides for. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation when several types share the name. When set, selects the type whose identifier or declaration span covers that line (identifier preferred, then smallest containing type). Omitted keeps today's typeName FirstOrDefault pick. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the type whose identifier or declaration span covers that column (identifier preferred, then smallest containing type). Omitted keeps today's typeName + optional line pick. Column without line keeps today's first-match after the typeName filter. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            members = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Names of specific members to override (e.g., 'ToString', 'Equals'). If not specified, generates all available overrides. Single-site only; cannot be combined with allFiles."
-            },
-            callBase = new
-            {
-                type = "boolean",
-                description = "Include base.Method() / base.Prop / base[i] calls in generated overrides. Abstract members still throw. Default true.",
-                @default = true
-            },
-            replaceExisting = new
-            {
-                type = "boolean",
-                description = "Replace already-overridden members with a freshly generated override instead of skipping them. Default false.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to add overrides to"),
+            line = Line,
+            column = Column,
+            members = Strings("Members to override; omitted = all available"),
+            callBase = Bool(true, "Bodies call base.Method() / base.Prop / base[i]"),
+            replaceExisting = Bool(false, "Regenerate members already overridden instead of skipping them"),
+            preview = Preview
         },
         additionalProperties = false
     };

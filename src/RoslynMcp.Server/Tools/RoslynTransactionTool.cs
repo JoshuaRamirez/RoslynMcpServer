@@ -4,6 +4,7 @@ using RoslynMcp.Contracts.Transactions;
 using RoslynMcp.Core.Transactions;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -50,9 +51,8 @@ public sealed class RoslynTransactionTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Execute an atomic multi-step refactoring, code generation, or semantic rewrite transaction pipeline across a warm Roslyn Solution session. " +
-        "Supports TargetCoordinate resolution, SyntaxGenerator declarations, CodeActionHost fixes, IOperation semantic pattern rewrites, " +
-        "previewDiffOnly unified diffs, and rollbackOnCompilationErrors atomic rollback.";
+        "Apply ordered refactoring, code-generation and rewrite operations to the solution as one atomic transaction. " +
+        "Each step sees the previous steps' result; a new compiler error rolls back the whole transaction unless rollbackOnCompilationErrors is false.";
 
     /// <inheritdoc />
     public object InputSchema => new Dictionary<string, object>
@@ -61,31 +61,17 @@ public sealed class RoslynTransactionTool : IToolHandler
         ["required"] = new[] { "solutionPath", "operations" },
         ["properties"] = new Dictionary<string, object>
         {
-            ["solutionPath"] = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln, .slnx, or .csproj file."
-            },
+            ["solutionPath"] = SolutionPath,
             ["operations"] = new
             {
                 type = "array",
-                description = "Ordered list of SolutionOperation steps to fold sequentially over the immutable Solution snapshot.",
+                description = "Steps, applied in order",
                 items = new Dictionary<string, object> { ["$ref"] = "#/$defs/SolutionOperation" }
             },
-            ["previewDiffOnly"] = new
-            {
-                type = "boolean",
-                description = "When true, computes and returns unified diffs without committing changes to the warm session or disk.",
-                @default = false
-            },
-            ["rollbackOnCompilationErrors"] = new
-            {
-                type = "boolean",
-                description = "When true (default), automatically rolls back the entire transaction if any post-transaction project compilation introduces C# compiler errors.",
-                @default = true
-            }
+            ["previewDiffOnly"] = Bool(false, "Return unified diffs without writing"),
+            ["rollbackOnCompilationErrors"] = Bool(true, "Undo everything if the result adds compiler errors")
         },
-        ["$defs"] = CompactSchemaDefs.BuildActionAlgebraDefs(),
+        ["$defs"] = CompactSchemaDefs.BuildDefsFor("SolutionOperation"),
         ["additionalProperties"] = false
     };
 
