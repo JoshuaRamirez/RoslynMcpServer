@@ -46,4 +46,4 @@ Sections 2 and 3 list operations (the CLI keeps one command per operation). The 
 - `convert_statement` (`kind`: `foreach_to_linq` | `interpolated_string` | `pattern_matching` | `invert_if`): `convert_foreach_linq`, `convert_to_interpolated_string`, `convert_to_pattern_matching`, `invert_if`
 - `implement_members` (`kind`: `interface` | `abstract`): `implement_interface`, `implement_abstract`
 
-Every edit and rename tool takes `tidy` (default `true`): after the edit, add missing usings, remove unused usings, sort usings and format the changed files in the same call.
+Every edit and rename tool takes `tidy` (default `true`): after the edit, in the same call, add the usings the edit needs, remove the usings the edit made unused, sort the usings when the block was sorted before, and format the lines the edit changed. Lines the edit did not touch stay byte for byte as they were.

@@ -6,8 +6,9 @@ using RoslynMcp.Server.Transport;
 namespace RoslynMcp.Server.Tools;
 
 /// <summary>
-/// Wraps an edit tool with the <c>tidy</c> option: after the edit commits, missing usings are added, unused usings
-/// removed, usings sorted and the changed C# files formatted, in the same call. <c>tidy</c> defaults to true.
+/// Wraps an edit tool with the <c>tidy</c> option: after the edit commits, in the same call, the usings the edit needs
+/// are added, the usings it made unused removed (sorted when the block was sorted before) and the lines it changed
+/// formatted; lines it did not touch are left as they were (see <see cref="CommitTidy"/>). <c>tidy</c> defaults to true.
 /// </summary>
 public sealed class TidyToolHandler : IToolHandler
 {
@@ -134,7 +135,7 @@ public sealed class TidyToolHandler : IToolHandler
             {
                 ["type"] = "boolean",
                 ["default"] = true,
-                ["description"] = "Then add/remove/sort usings and format the changed files"
+                ["description"] = "Then fix usings and format the lines the edit changed"
             };
         }
 

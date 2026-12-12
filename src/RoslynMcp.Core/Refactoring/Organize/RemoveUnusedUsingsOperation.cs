@@ -277,6 +277,18 @@ public sealed class RemoveUnusedUsingsOperation : RefactoringOperationBase<Remov
     }
 
     /// <summary>
+    /// The compilation-unit using directives this operation would remove from the document (empty when none, or
+    /// when the document cannot be analysed). Used by the commit tidy to compare a file before and after an edit.
+    /// </summary>
+    internal static async Task<IReadOnlyList<UsingDirectiveSyntax>> FindUnusedUsingsAsync(
+        Document document,
+        CancellationToken cancellationToken)
+    {
+        var rewrite = await TryBuildUnusedUsingsRewriteAsync(document, cancellationToken, throwOnAnalysisFailure: false);
+        return rewrite?.UnusedUsings ?? [];
+    }
+
+    /// <summary>
     /// Builds an unused-usings rewrite for one document, or null when no usings
     /// need to be removed.
     /// </summary>
