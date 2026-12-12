@@ -46,6 +46,8 @@ Edit tools now tidy the files they change by default (see Added); pass `tidy: fa
 ### Changed
 
 - Tool descriptions and parameter descriptions are short and exact: the edge-case essays, examples and peer-tool comparisons are gone, and shared parameters read the same in every tool. `roslyn_query_symbols` and `roslyn_transaction` carry only the `$defs` they reference.
+- `tools/list` is about a third of its old size: 68 tools and 302,637 characters (about 75,700 tokens) in 0.19.2, now 55 tools and 99,226 characters (about 24,800 tokens), measured the same way both times (each tool's name, description and input schema as JSON). The largest tool went from 21,160 characters (`get_diagnostics`) to 4,679 (`roslyn_transaction`).
+- A consolidated tool's error messages name its own arguments (`name`, `removeDeclaration`, `referenceFile`), not the old tools' argument names.
 
 ## [0.19.2] - 2026-12-11
 
