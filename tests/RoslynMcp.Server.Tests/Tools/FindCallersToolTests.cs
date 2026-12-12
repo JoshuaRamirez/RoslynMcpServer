@@ -1,27 +1,26 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using RoslynMcp.Server.Tests.TestHelpers;
 using RoslynMcp.Server.Tools;
-using RoslynMcp.Server.Transport;
 using Xunit;
 
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for FindCallersTool.
+/// Unit tests for the callers mode of the find_references tool (<c>mode: callers</c>), which runs FindCallersTool.
 /// </summary>
 public class FindCallersToolTests
 {
-    private readonly FindCallersTool _tool;
+    private readonly IToolHandler _tool;
 
     public FindCallersToolTests()
     {
-        _tool = new FindCallersTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.FindReferences(new ThrowingWorkspaceProvider()), "mode", "callers");
     }
 
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("find_callers", _tool.Name);
+        Assert.Equal("find_references", _tool.Name);
     }
 
     [Fact]
@@ -29,6 +28,7 @@ public class FindCallersToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
+        Assert.Contains("mode callers", _tool.Description);
     }
 
     [Fact]
@@ -41,6 +41,11 @@ public class FindCallersToolTests
 
         Assert.Equal("object", root.GetProperty("type").GetString());
         Assert.True(root.TryGetProperty("properties", out _));
+
+        var mode = root.GetProperty("properties").GetProperty("mode");
+        var modes = mode.GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Contains("callers", modes);
+        Assert.Contains("references", modes);
     }
 
     [Fact]
@@ -72,26 +77,64 @@ public class FindCallersToolTests
         Assert.True(properties.TryGetProperty("line", out _));
         Assert.True(properties.TryGetProperty("column", out _));
         Assert.True(properties.TryGetProperty("maxResults", out _));
-        Assert.True(properties.TryGetProperty("callerFile", out _));
+        Assert.True(properties.TryGetProperty("referenceFile", out _));
         Assert.True(properties.TryGetProperty("projectPath", out _));
         Assert.True(properties.TryGetProperty("namespaceFilter", out _));
         Assert.True(properties.TryGetProperty("accessibilityFilter", out _));
         Assert.True(properties.TryGetProperty("nameFilter", out _));
         Assert.True(properties.TryGetProperty("kindFilter", out _));
+        Assert.True(properties.TryGetProperty("staticFilter", out _));
+        Assert.True(properties.TryGetProperty("mode", out _));
     }
 
     [Fact]
-    public void GetDefinition_CallerFile_IsOptionalString()
+    public void GetDefinition_ReferenceFile_IsOptionalString()
     {
+        // In callers mode the shared referenceFile argument is passed to the backend as callerFile.
         var json = JsonSerializer.Serialize(_tool.InputSchema);
         var doc = JsonDocument.Parse(json);
-        var callerFile = doc.RootElement.GetProperty("properties").GetProperty("callerFile");
+        var referenceFile = doc.RootElement.GetProperty("properties").GetProperty("referenceFile");
 
-        Assert.Equal("string", callerFile.GetProperty("type").GetString());
+        Assert.Equal("string", referenceFile.GetProperty("type").GetString());
+        Assert.Contains("only sites in that file", referenceFile.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
-        Assert.DoesNotContain("callerFile", required);
-        Assert.Contains("callerFile", _tool.Description);
+        Assert.DoesNotContain("referenceFile", required);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ReferenceFileString_ParsesAndReachesWorkspace()
+    {
+        // referenceFile is renamed to the backend's callerFile; the throwing provider proves parsing succeeded
+        var args = JsonDocument.Parse(@"{
+            ""solutionPath"": ""C:/test/test.sln"",
+            ""sourceFile"": ""C:/test/Lib/Target.cs"",
+            ""symbolName"": ""Run"",
+            ""referenceFile"": ""C:/test/App/Caller.cs""
+        }").RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        Assert.Contains("Workspace creation should not have been attempted", result.Content.FirstOrDefault()?.Text ?? "");
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_IncludeDeclaration_IsRefusedInCallersMode()
+    {
+        var args = JsonDocument.Parse(@"{
+            ""solutionPath"": ""C:/test/test.sln"",
+            ""sourceFile"": ""C:/test/Lib/Target.cs"",
+            ""symbolName"": ""Run"",
+            ""includeDeclaration"": false
+        }").RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        var text = result.Content.FirstOrDefault()?.Text ?? "";
+        Assert.Contains("includeDeclaration does not apply when mode is callers.", text);
+        Assert.DoesNotContain("Workspace creation should not have been attempted", text);
     }
 
     [Fact]
@@ -107,7 +150,6 @@ public class FindCallersToolTests
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("projectPath", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("projectPath", _tool.Description);
     }
 
     [Fact]
@@ -172,13 +214,10 @@ public class FindCallersToolTests
         var namespaceFilter = doc.RootElement.GetProperty("properties").GetProperty("namespaceFilter");
 
         Assert.Equal("string", namespaceFilter.GetProperty("type").GetString());
-        Assert.Contains("nested inside it", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("call site", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols", namespaceFilter.GetProperty("description").GetString());
+        Assert.Contains("nested in it", namespaceFilter.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("namespaceFilter", required);
-        Assert.Contains("namespaceFilter", _tool.Description);
     }
 
     [Fact]
@@ -227,13 +266,14 @@ public class FindCallersToolTests
         var accessibilityFilter = doc.RootElement.GetProperty("properties").GetProperty("accessibilityFilter");
 
         Assert.Equal("string", accessibilityFilter.GetProperty("type").GetString());
-        Assert.Contains("DeclaredAccessibility", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("calling symbol", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols", accessibilityFilter.GetProperty("description").GetString());
+        Assert.Contains("declared accessibility", accessibilityFilter.GetProperty("description").GetString());
+        var values = accessibilityFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Contains("public", values);
+        Assert.Contains("private protected", values);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("accessibilityFilter", required);
-        Assert.Contains("accessibilityFilter", _tool.Description);
+        Assert.Contains("calling member", _tool.Description);
     }
 
     [Fact]
@@ -277,16 +317,11 @@ public class FindCallersToolTests
 
         Assert.Equal("string", nameFilter.GetProperty("type").GetString());
         var description = nameFilter.GetProperty("description").GetString();
-        Assert.Contains("calling symbol", description);
         Assert.Contains("case-insensitive", description);
-        Assert.Contains("find_references", description);
-        Assert.Contains("before maxResults", description);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("nameFilter", required);
-        Assert.Contains("nameFilter", _tool.Description);
-        Assert.Contains("nameFilter", doc.RootElement.GetProperty("properties").GetProperty("accessibilityFilter").GetProperty("description").GetString());
-        Assert.Contains("nameFilter", doc.RootElement.GetProperty("properties").GetProperty("namespaceFilter").GetProperty("description").GetString());
+        Assert.Contains("before maxResults", _tool.Description);
     }
 
     [Fact]
@@ -330,19 +365,13 @@ public class FindCallersToolTests
         var kindFilter = properties.GetProperty("kindFilter");
 
         Assert.Equal("string", kindFilter.GetProperty("type").GetString());
-        var description = kindFilter.GetProperty("description").GetString();
-        Assert.Contains("calling symbol", description);
-        Assert.Contains("case-insensitive", description);
-        Assert.Contains("InvalidSymbolKind", description);
-        Assert.Contains("find_implementations", description);
-        Assert.Contains("before maxResults", description);
+        Assert.Contains("symbol kind", kindFilter.GetProperty("description").GetString());
+        var kinds = kindFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Contains("Method", kinds);
+        Assert.Contains("Property", kinds);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("kindFilter", required);
-        Assert.Contains("kindFilter", _tool.Description);
-        Assert.Contains("kindFilter", properties.GetProperty("accessibilityFilter").GetProperty("description").GetString());
-        Assert.Contains("kindFilter", properties.GetProperty("namespaceFilter").GetProperty("description").GetString());
-        Assert.Contains("kindFilter", properties.GetProperty("nameFilter").GetProperty("description").GetString());
     }
 
     [Fact]
@@ -387,14 +416,11 @@ public class FindCallersToolTests
 
         Assert.Equal("boolean", staticFilter.GetProperty("type").GetString());
         var description = staticFilter.GetProperty("description").GetString();
-        Assert.Contains("calling symbol", description);
-        Assert.Contains("IsStatic", description);
-        Assert.Contains("before maxResults", description);
-        Assert.Contains("INTERNAL_ERROR", description);
+        Assert.Contains("true: static only", description);
+        Assert.Contains("false: instance only", description);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("staticFilter", required);
-        Assert.Contains("staticFilter", _tool.Description);
     }
 
     [Theory]

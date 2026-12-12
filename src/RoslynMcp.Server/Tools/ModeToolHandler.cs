@@ -116,7 +116,36 @@ public sealed class ModeToolHandler : IToolHandler
             }
         }
 
-        return route.Backend.ExecuteAsync(JsonSerializer.SerializeToElement(obj), cancellationToken);
+        return ExecuteBackendAsync(route, obj, cancellationToken);
+    }
+
+    /// <summary>
+    /// Runs the backend; in a failed result, names the backend's renamed arguments by their served names.
+    /// </summary>
+    private static async Task<ToolResult> ExecuteBackendAsync(ModeRoute route, JsonObject args, CancellationToken cancellationToken)
+    {
+        var result = await route.Backend.ExecuteAsync(JsonSerializer.SerializeToElement(args), cancellationToken);
+        if (route.Renames is not { Count: > 0 } renames)
+        {
+            return result;
+        }
+
+        var failed = result.IsError || result.Content.Any(c => c.Text?.Contains("\"success\":false", StringComparison.Ordinal) == true);
+        if (!failed)
+        {
+            return result;
+        }
+
+        return new ToolResult
+        {
+            IsError = result.IsError,
+            Content = result.Content.Select(c => c.Text is null ? c : new ToolContent
+            {
+                Type = c.Type,
+                Text = renames.Aggregate(c.Text, (text, rename) =>
+                    System.Text.RegularExpressions.Regex.Replace(text, $@"\b{rename.Value}\b", rename.Key))
+            }).ToList()
+        };
     }
 
     private static ToolResult Error(string message) => ToolResult.Error(JsonSerializer.Serialize(new

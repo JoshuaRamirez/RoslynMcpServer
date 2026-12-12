@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using RoslynMcp.Server.Tests.TestHelpers;
 using RoslynMcp.Server.Tools;
 using RoslynMcp.Server.Transport;
@@ -7,17 +7,17 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for InlineConstantTool.
+/// Unit tests for the inline_symbol tool with kind constant (backed by InlineConstantTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class InlineConstantToolTests
 {
-    private readonly InlineConstantTool _tool;
+    private readonly IToolHandler _tool;
 
     public InlineConstantToolTests()
     {
         // Fails loudly if workspace creation is attempted; argument validation is exercised via ExecuteAsync error paths.
-        _tool = new InlineConstantTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.InlineSymbol(new ThrowingWorkspaceProvider()), "kind", "constant");
     }
 
     #region GetDefinition Tests
@@ -25,7 +25,7 @@ public class InlineConstantToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("inline_constant", _tool.Name);
+        Assert.Equal("inline_symbol", _tool.Name);
     }
 
     [Fact]
@@ -33,11 +33,8 @@ public class InlineConstantToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("SymbolAmbiguous", _tool.Description);
-        Assert.Contains("omitted-line", _tool.Description);
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("const field", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("kind", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -68,8 +65,9 @@ public class InlineConstantToolTests
         }
 
         Assert.Contains("solutionPath", requiredFields);
+        Assert.Contains("kind", requiredFields);
         Assert.DoesNotContain("sourceFile", requiredFields);
-        Assert.DoesNotContain("constantName", requiredFields);
+        Assert.DoesNotContain("name", requiredFields);
         Assert.DoesNotContain("allFiles", requiredFields);
     }
 
@@ -84,11 +82,14 @@ public class InlineConstantToolTests
         Assert.True(properties.TryGetProperty("solutionPath", out _));
         Assert.True(properties.TryGetProperty("sourceFile", out _));
         Assert.True(properties.TryGetProperty("allFiles", out _));
-        Assert.True(properties.TryGetProperty("constantName", out _));
+        Assert.True(properties.TryGetProperty("kind", out _));
+        Assert.True(properties.TryGetProperty("name", out _));
         Assert.True(properties.TryGetProperty("typeName", out _));
         Assert.True(properties.TryGetProperty("line", out _));
         Assert.True(properties.TryGetProperty("column", out _));
-        Assert.True(properties.TryGetProperty("removeConstant", out _));
+        Assert.True(properties.TryGetProperty("removeDeclaration", out _));
+        Assert.False(properties.TryGetProperty("constantName", out _));
+        Assert.False(properties.TryGetProperty("removeConstant", out _));
         Assert.True(properties.TryGetProperty("preview", out _));
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
         Assert.False(RequiredFieldsContains(doc, "line"));
@@ -108,18 +109,8 @@ public class InlineConstantToolTests
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
         var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("constantName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("typeName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void GetDefinition_DescriptionMentionsAllFiles()
-    {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("every eligible site", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no single-site selectors", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -142,7 +133,7 @@ public class InlineConstantToolTests
         Assert.DoesNotContain("column", requiredFields);
         var description = line.GetProperty("description").GetString();
         Assert.Contains("1-based", description);
-        Assert.Contains("SymbolAmbiguous", description);
+        Assert.Contains("pick among matches", description);
     }
 
     [Fact]
@@ -163,18 +154,7 @@ public class InlineConstantToolTests
         Assert.Equal(1, column.GetProperty("minimum").GetInt32());
         Assert.DoesNotContain("column", requiredFields);
         var description = column.GetProperty("description").GetString();
-        Assert.Contains("1-based", description);
-        Assert.Contains("omitted-line", description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsLineAndColumn()
-    {
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("SymbolAmbiguous", _tool.Description);
-        Assert.Contains("omitted-line", _tool.Description);
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("1-based column on line", description);
     }
 
     private static bool RequiredFieldsContains(JsonDocument doc, string name)
@@ -230,7 +210,7 @@ public class InlineConstantToolTests
         var args = JsonDocument.Parse(@"{
             ""solutionPath"": ""C:/test/test.sln"",
             ""sourceFile"": ""C:/test/Test.cs"",
-            ""constantName"": ""Max"",
+            ""name"": ""Max"",
             ""line"": 12,
             ""column"": 8
         }").RootElement;
@@ -257,6 +237,24 @@ public class InlineConstantToolTests
         Assert.True(result.IsError);
         Assert.DoesNotContain("Failed to parse arguments", GetResultText(result));
         Assert.DoesNotContain("Arguments required", GetResultText(result));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_CallSiteLocation_IsRefusedForConstant()
+    {
+        var args = JsonDocument.Parse("""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Test.cs",
+                "name": "Max",
+                "callSiteLocation": { "file": "C:/test/Test.cs", "line": 3, "column": 5 }
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        Assert.Contains("callSiteLocation does not apply when kind is constant.", GetResultText(result));
     }
 
     #endregion

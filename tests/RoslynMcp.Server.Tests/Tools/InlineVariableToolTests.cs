@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using RoslynMcp.Server.Tests.TestHelpers;
 using RoslynMcp.Server.Tools;
 using RoslynMcp.Server.Transport;
@@ -7,17 +7,17 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for InlineVariableTool.
+/// Unit tests for the inline_symbol tool with kind variable (backed by InlineVariableTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class InlineVariableToolTests
 {
-    private readonly InlineVariableTool _tool;
+    private readonly IToolHandler _tool;
 
     public InlineVariableToolTests()
     {
         // Fails loudly if workspace creation is attempted; argument validation is exercised via ExecuteAsync error paths.
-        _tool = new InlineVariableTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.InlineSymbol(new ThrowingWorkspaceProvider()), "kind", "variable");
     }
 
     #region GetDefinition Tests
@@ -25,7 +25,7 @@ public class InlineVariableToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("inline_variable", _tool.Name);
+        Assert.Equal("inline_symbol", _tool.Name);
     }
 
     [Fact]
@@ -33,8 +33,8 @@ public class InlineVariableToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("local variable", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("kind", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -65,8 +65,9 @@ public class InlineVariableToolTests
         }
 
         Assert.Contains("solutionPath", requiredFields);
+        Assert.Contains("kind", requiredFields);
         Assert.DoesNotContain("sourceFile", requiredFields);
-        Assert.DoesNotContain("variableName", requiredFields);
+        Assert.DoesNotContain("name", requiredFields);
         Assert.DoesNotContain("allFiles", requiredFields);
     }
 
@@ -80,7 +81,9 @@ public class InlineVariableToolTests
 
         Assert.True(properties.TryGetProperty("solutionPath", out _));
         Assert.True(properties.TryGetProperty("sourceFile", out _));
-        Assert.True(properties.TryGetProperty("variableName", out _));
+        Assert.True(properties.TryGetProperty("kind", out _));
+        Assert.True(properties.TryGetProperty("name", out _));
+        Assert.False(properties.TryGetProperty("variableName", out _));
         Assert.True(properties.TryGetProperty("allFiles", out _));
         Assert.True(properties.TryGetProperty("line", out _));
         Assert.True(properties.TryGetProperty("column", out _));
@@ -101,13 +104,7 @@ public class InlineVariableToolTests
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
         var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("variableName", description!, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void GetDefinition_DescriptionMentionsAllFiles()
-    {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("every eligible site", description!, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool RequiredFieldsContains(JsonDocument doc, string name)
@@ -147,7 +144,7 @@ public class InlineVariableToolTests
     [Fact]
     public async Task ExecuteAsync_MissingRequiredField_ReturnsError()
     {
-        // Arrange - Missing variableName (single-site)
+        // Arrange - Missing name (single-site)
         var args = JsonDocument.Parse(@"{
             ""solutionPath"": ""C:/test/test.sln"",
             ""sourceFile"": ""C:/test/Test.cs""
@@ -173,6 +170,24 @@ public class InlineVariableToolTests
         // ThrowingWorkspaceProvider rejects workspace creation; args including allFiles parsed.
         Assert.True(result.IsError);
         Assert.DoesNotContain("Arguments required", GetResultText(result));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_RemoveDeclaration_IsRefusedForVariable()
+    {
+        var args = JsonDocument.Parse("""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Test.cs",
+                "name": "x",
+                "removeDeclaration": true
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        Assert.Contains("removeDeclaration does not apply when kind is variable.", GetResultText(result));
     }
 
     #endregion

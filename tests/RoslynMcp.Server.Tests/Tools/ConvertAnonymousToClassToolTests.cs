@@ -7,17 +7,17 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for ConvertAnonymousToClassTool.
+/// Unit tests for convert_to_named_type with from = anonymous (served by ConvertAnonymousToClassTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class ConvertAnonymousToClassToolTests
 {
-    private readonly ConvertAnonymousToClassTool _tool;
+    private readonly IToolHandler _tool;
 
     public ConvertAnonymousToClassToolTests()
     {
         // Fails loudly if workspace creation is attempted; argument validation is exercised via ExecuteAsync error paths.
-        _tool = new ConvertAnonymousToClassTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.ConvertToNamedType(new ThrowingWorkspaceProvider()), "from", "anonymous");
     }
 
     #region GetDefinition Tests
@@ -25,7 +25,7 @@ public class ConvertAnonymousToClassToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("convert_anonymous_to_class", _tool.Name);
+        Assert.Equal("convert_to_named_type", _tool.Name);
     }
 
     [Fact]
@@ -64,6 +64,7 @@ public class ConvertAnonymousToClassToolTests
 
         Assert.Contains("solutionPath", requiredFields);
         Assert.Contains("sourceFile", requiredFields);
+        Assert.Contains("from", requiredFields);
         Assert.Contains("line", requiredFields);
         Assert.Contains("newTypeName", requiredFields);
     }
@@ -83,20 +84,18 @@ public class ConvertAnonymousToClassToolTests
         Assert.True(properties.TryGetProperty("column", out _));
         Assert.True(properties.TryGetProperty("asRecord", out _));
         Assert.True(properties.TryGetProperty("preview", out _));
+        Assert.True(properties.TryGetProperty("from", out var from));
+        Assert.Contains("anonymous", from.GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
 
         var column = properties.GetProperty("column");
         Assert.Equal("integer", column.GetProperty("type").GetString());
-        Assert.Contains("covers that column", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("exclusive-end", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("line pick", column.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Contains("creation expression", column.GetProperty("description").GetString(), StringComparison.Ordinal);
     }
 
     [Fact]
-    public void GetDefinition_DescriptionMentionsExclusiveEndColumn()
+    public void GetDefinition_DescriptionMentionsAnonymousType()
     {
-        Assert.Contains("covers that column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("exclusive-end", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line pick", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("anonymous type", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     #endregion

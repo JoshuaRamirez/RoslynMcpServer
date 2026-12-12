@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using RoslynMcp.Server.Tests.TestHelpers;
 using RoslynMcp.Server.Tools;
 using RoslynMcp.Server.Transport;
@@ -7,16 +7,16 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for ImplementAbstractTool.
+/// Unit tests for implement_members with kind abstract (backed by ImplementAbstractTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class ImplementAbstractToolTests
 {
-    private readonly ImplementAbstractTool _tool;
+    private readonly IToolHandler _tool;
 
     public ImplementAbstractToolTests()
     {
-        _tool = new ImplementAbstractTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.ImplementMembers(new ThrowingWorkspaceProvider()), "kind", "abstract");
     }
 
     #region GetDefinition Tests
@@ -24,7 +24,7 @@ public class ImplementAbstractToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("implement_abstract", _tool.Name);
+        Assert.Equal("implement_members", _tool.Name);
     }
 
     [Fact]
@@ -62,6 +62,7 @@ public class ImplementAbstractToolTests
         }
 
         Assert.Contains("solutionPath", requiredFields);
+        Assert.Contains("kind", requiredFields);
         Assert.DoesNotContain("sourceFile", requiredFields);
         Assert.DoesNotContain("typeName", requiredFields);
         Assert.DoesNotContain("allFiles", requiredFields);
@@ -76,6 +77,7 @@ public class ImplementAbstractToolTests
         var properties = doc.RootElement.GetProperty("properties");
 
         Assert.True(properties.TryGetProperty("solutionPath", out _));
+        Assert.True(properties.TryGetProperty("kind", out _));
         Assert.True(properties.TryGetProperty("sourceFile", out _));
         Assert.True(properties.TryGetProperty("allFiles", out _));
         Assert.True(properties.TryGetProperty("typeName", out _));
@@ -99,18 +101,13 @@ public class ImplementAbstractToolTests
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
         var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("typeName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("members", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("every eligible site", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void GetDefinition_DescriptionMentionsAllFiles()
+    public void GetDefinition_DescriptionNamesAbstractKind()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("kind abstract", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -133,7 +130,7 @@ public class ImplementAbstractToolTests
         Assert.DoesNotContain("column", requiredFields);
         var description = line.GetProperty("description").GetString();
         Assert.Contains("1-based", description);
-        Assert.Contains("FirstOrDefault", description);
+        Assert.Contains("pick among matches", description);
     }
 
     [Fact]
@@ -155,21 +152,7 @@ public class ImplementAbstractToolTests
         Assert.DoesNotContain("column", requiredFields);
         var description = column.GetProperty("description").GetString();
         Assert.Contains("1-based", description);
-        Assert.Contains("first-match", description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsLine()
-    {
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("FirstOrDefault", _tool.Description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsColumn()
-    {
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("first-match", _tool.Description);
+        Assert.Contains("pick among matches", description);
     }
 
     [Fact]
@@ -202,13 +185,7 @@ public class ImplementAbstractToolTests
         Assert.False(replaceExisting.GetProperty("default").GetBoolean());
         Assert.DoesNotContain("replaceExisting", requiredFields);
         var description = replaceExisting.GetProperty("description").GetString();
-        Assert.Contains("Replace already-implemented", description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsReplaceExisting()
-    {
-        Assert.Contains("replaceExisting", _tool.Description);
+        Assert.Contains("already implemented", description);
     }
 
     #endregion
@@ -250,6 +227,26 @@ public class ImplementAbstractToolTests
         Assert.True(result.IsError);
         Assert.DoesNotContain("Failed to parse arguments", GetResultText(result));
         Assert.DoesNotContain("Arguments required", GetResultText(result));
+    }
+
+    [Theory]
+    [InlineData("interfaceName", "\"IFoo\"")]
+    [InlineData("explicitImplementation", "true")]
+    public async Task ExecuteAsync_InterfaceOnlyArgument_ReturnsError(string argument, string value)
+    {
+        var args = JsonDocument.Parse($$"""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Test.cs",
+                "typeName": "MyClass",
+                "{{argument}}": {{value}}
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        Assert.Contains($"{argument} does not apply when kind is abstract.", GetResultText(result));
     }
 
     #endregion
