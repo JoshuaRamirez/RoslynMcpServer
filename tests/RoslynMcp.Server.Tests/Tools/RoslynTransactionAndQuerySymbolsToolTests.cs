@@ -37,8 +37,40 @@ public class RoslynTransactionAndQuerySymbolsToolTests
         Assert.True(defs.TryGetProperty("TargetCoordinate", out _));
         Assert.True(defs.TryGetProperty("DocumentScope", out _));
         Assert.True(defs.TryGetProperty("Anchor", out _));
-        Assert.True(defs.TryGetProperty("SymbolPredicate", out _));
         Assert.True(defs.TryGetProperty("SolutionOperation", out _));
+        Assert.True(defs.TryGetProperty("DeclarationPayload", out _));
+        Assert.True(defs.TryGetProperty("ParameterSpec", out _));
+        Assert.False(defs.TryGetProperty("SymbolPredicate", out _));
+        Assert.False(defs.TryGetProperty("IntRange", out _));
+        AssertEveryRefResolves(json, defs);
+    }
+
+    [Fact]
+    public void CompactSchemaDefs_BuildDefsFor_ReturnsTransitiveClosureWithUnchangedDefinitions()
+    {
+        var all = CompactSchemaDefs.BuildActionAlgebraDefs();
+
+        var query = CompactSchemaDefs.BuildDefsFor("SymbolPredicate");
+        Assert.Equal(new[] { "DocumentScope", "IntRange", "SymbolPredicate" }, query.Keys.OrderBy(k => k, StringComparer.Ordinal));
+
+        var transaction = CompactSchemaDefs.BuildDefsFor("SolutionOperation");
+        Assert.Equal(
+            new[] { "Anchor", "DeclarationPayload", "DocumentScope", "ParameterSpec", "SolutionOperation", "TargetCoordinate" },
+            transaction.Keys.OrderBy(k => k, StringComparer.Ordinal));
+
+        foreach (var (name, def) in query.Concat(transaction))
+            Assert.Equal(JsonSerializer.Serialize(all[name]), JsonSerializer.Serialize(def));
+
+        Assert.Throws<ArgumentException>(() => CompactSchemaDefs.BuildDefsFor("Missing"));
+    }
+
+    private static void AssertEveryRefResolves(string schemaJson, JsonElement defs)
+    {
+        foreach (System.Text.RegularExpressions.Match match in
+                 System.Text.RegularExpressions.Regex.Matches(schemaJson, "#/\\$defs/([A-Za-z0-9_]+)"))
+        {
+            Assert.True(defs.TryGetProperty(match.Groups[1].Value, out _), $"Unresolved $ref {match.Value}");
+        }
     }
 
     [Fact]
@@ -63,6 +95,9 @@ public class RoslynTransactionAndQuerySymbolsToolTests
         Assert.True(defs.TryGetProperty("SymbolPredicate", out _));
         Assert.True(defs.TryGetProperty("DocumentScope", out _));
         Assert.True(defs.TryGetProperty("IntRange", out _));
+        foreach (var unreached in new[] { "SolutionOperation", "DeclarationPayload", "ParameterSpec", "TargetCoordinate", "Anchor" })
+            Assert.False(defs.TryGetProperty(unreached, out _), unreached);
+        AssertEveryRefResolves(json, defs);
     }
 
     [Fact]
