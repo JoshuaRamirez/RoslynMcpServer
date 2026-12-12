@@ -106,10 +106,24 @@ public sealed class WorkspaceContext : IDisposable
     /// This method uses a semaphore to prevent race conditions when multiple
     /// commit operations are attempted concurrently on the same workspace context.
     /// Files are written sequentially to avoid file locking issues.
+    /// When a <see cref="CommitTidy"/> scope is active, the written C# files are then tidied (usings and format).
     /// </remarks>
     public async Task<CommitResult> CommitChangesAsync(
         Solution newSolution,
         CancellationToken cancellationToken = default)
+    {
+        var result = await CommitCoreAsync(newSolution, cancellationToken);
+        if (result.Success && CommitTidy.Current is { } tidy)
+        {
+            await tidy.RunAsync(this, result.FilesModified.Concat(result.FilesCreated), cancellationToken);
+        }
+
+        return result;
+    }
+
+    private async Task<CommitResult> CommitCoreAsync(
+        Solution newSolution,
+        CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
 

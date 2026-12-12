@@ -6,6 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+The MCP tool list is smaller and edits tidy themselves. Release this as 0.20.0: tool names changed.
+
+### Breaking
+
+Twenty-one MCP tools were folded into nine. The old names are gone from `tools/list`, with no aliases (an alias would cost the schema size this release removes). Each old tool's behavior is unchanged under its new name and mode. The standalone CLI (`roslyn-cli`) keeps its command names.
+
+| Old MCP tool | New MCP tool and arguments |
+| --- | --- |
+| `add_missing_usings` | `organize_usings` with `removeUnused: false, sort: false` |
+| `remove_unused_usings` | `organize_usings` with `add: false, sort: false` |
+| `sort_usings` | `organize_usings` with `add: false, removeUnused: false` |
+| `find_callers` | `find_references` with `mode: "callers"`; `callerFile` is now `referenceFile` |
+| `inline_variable` | `inline_symbol` with `kind: "variable"`; `variableName` is now `name` |
+| `inline_method` | `inline_symbol` with `kind: "method"`; `methodName` is now `name`, `removeMethod` is now `removeDeclaration` |
+| `inline_constant` | `inline_symbol` with `kind: "constant"`; `constantName` is now `name`, `removeConstant` is now `removeDeclaration` |
+| `make_static` | `set_static` with `isStatic: true` |
+| `make_non_static` | `set_static` with `isStatic: false` |
+| `add_braces` | `edit_braces` with `action: "add"` |
+| `remove_braces` | `edit_braces` with `action: "remove"` |
+| `analyze_control_flow` | `analyze_flow` with `kind: "control"` |
+| `analyze_data_flow` | `analyze_flow` with `kind: "data"` |
+| `convert_anonymous_to_class` | `convert_to_named_type` with `from: "anonymous"` |
+| `convert_tuple_to_struct` | `convert_to_named_type` with `from: "tuple"` |
+| `convert_foreach_linq` | `convert_statement` with `kind: "foreach_to_linq"` |
+| `convert_to_interpolated_string` | `convert_statement` with `kind: "interpolated_string"` |
+| `convert_to_pattern_matching` | `convert_statement` with `kind: "pattern_matching"` |
+| `invert_if` | `convert_statement` with `kind: "invert_if"` |
+| `implement_interface` | `implement_members` with `kind: "interface"` |
+| `implement_abstract` | `implement_members` with `kind: "abstract"` |
+
+Edit tools now tidy the files they change by default (see Added); pass `tidy: false` for the old behavior.
+
+### Added
+
+- `tidy` on every edit and rename tool (default `true`): after the edit is written, the server adds missing usings, removes unused usings, sorts usings and formats each C# file the edit changed, in the same call and the same loaded workspace. The result gains a `tidy` object (`filesTidied`, `usingsAdded`, `usingsRemoved`, and `warnings` when a step could not run). A tidy step that fails never undoes the edit. Not added to `organize_usings`, `format_document`, `rename_file_to_match_type` or `roslyn_transaction`.
+- `organize_usings`: add missing, remove unused and sort usings in one call and one workspace load (`add`, `removeUnused`, `sort`, `systemFirst`, each default `true`).
+
+### Changed
+
+- Tool descriptions and parameter descriptions are short and exact: the edge-case essays, examples and peer-tool comparisons are gone, and shared parameters read the same in every tool. `roslyn_query_symbols` and `roslyn_transaction` carry only the `$defs` they reference.
+
 ## [0.19.2] - 2026-12-11
 
 v0.19.1 was tagged and released on GitHub, but its NuGet publish failed, so its packages never reached NuGet.org. v0.19.2 supersedes it and ships everything listed under 0.19.1 below.
