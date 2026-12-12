@@ -56,6 +56,7 @@ Edit tools now tidy the files they change by default (see Added); pass `tidy: fa
 ### Fixed
 
 - Files written back to disk after an edit now keep their original encoding and byte order mark (BOM). Every tool that writes a changed file (`rename_symbol`, `add_parameter`, `format_document`, `organize_usings`, `roslyn_transaction`, the `tidy` pass and the rest) wrote it as UTF-8 with a BOM, so a file without one gained a BOM and its first line showed up in every diff. Project files rewritten by `rename_file_to_match_type`, `rename_namespace`, `move_type_to_namespace`, `extract_interface` and `extract_base_class` went the other way and lost an existing BOM. Now a file without a BOM is written as UTF-8 without one, a file with a UTF-8, UTF-16 or UTF-32 BOM keeps that encoding and BOM, and a new file (for example from `move_type_to_file`) is UTF-8 without a BOM.
+- Tests: two `tidy` tests (`TidyToolHandlerTests`) compared a raw-string expectation, which carries CRLF on a Windows checkout, with LF-normalized file text, so they failed on Windows (the release PR's Windows run). They now ignore line-ending differences.
 
 ## [0.19.2] - 2026-12-11
 

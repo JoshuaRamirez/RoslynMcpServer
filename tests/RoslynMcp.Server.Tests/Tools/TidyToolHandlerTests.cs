@@ -58,7 +58,7 @@ public class TidyToolHandlerTests
     {
         var (text, resultJson) = await RenameCountToTotalAsync(false);
 
-        Assert.Equal(Source.Replace("Count( )", "Total( )").Replace("WriteLine(Count())", "WriteLine(Total())"), text);
+        Assert.Equal(Source.Replace("Count( )", "Total( )").Replace("WriteLine(Count())", "WriteLine(Total())"), text, ignoreLineEndingDifferences: true);
         Assert.False(resultJson.TryGetProperty("tidy", out _));
     }
 
@@ -81,7 +81,7 @@ public class TidyToolHandlerTests
             var result = await tool.ExecuteAsync(args);
 
             Assert.False(result.IsError, result.Content[0].Text);
-            Assert.Equal(Source, Normalize(await File.ReadAllTextAsync(file)));
+            Assert.Equal(Source, Normalize(await File.ReadAllTextAsync(file)), ignoreLineEndingDifferences: true);
         }
         finally
         {
