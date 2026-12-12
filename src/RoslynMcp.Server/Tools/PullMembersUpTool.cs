@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Hierarchy;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class PullMembersUpTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Move selected members from a derived type onto an existing base class or interface. allFiles: true walks every C# file and pulls every pullable member from each eligible derived type onto its default target (nearest class base, or the single implemented interface; sourceFile optional when true; cannot be combined with typeName, line, column, members, or targetBaseType). line (optional) picks the type whose identifier or declaration span covers that line when several types share the name; omitted keeps today's typeName FirstOrDefault pick. column (optional) picks the type whose identifier or declaration span covers that 1-based column when set with line (identifier preferred, then smallest containing type); omitted keeps today's typeName + optional line pick; column without line keeps today's first-match after the typeName filter. makeAbstract / preview remain valid with allFiles. sourceFile, typeName, and members are required when allFiles is false.";
+        "Move members from a derived type onto an existing base class or interface. Without allFiles, give sourceFile, typeName and members; allFiles pulls every pullable member of each eligible type onto its nearest class base (or its single interface) and excludes typeName, line, column, members and targetBaseType.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,62 +43,16 @@ public sealed class PullMembersUpTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the derived type. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with typeName, line, column, members, or targetBaseType. Each eligible derived type pulls every pullable member onto its default target.",
-                @default = false
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the derived class or struct. Required when allFiles is false. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation when several types share the name. When set, selects the type whose identifier or declaration span covers that line (identifier preferred, then smallest containing type). Omitted keeps today's typeName FirstOrDefault pick. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the type whose identifier or declaration span covers that column (identifier preferred, then smallest containing type). Omitted keeps today's typeName + optional line pick. Column without line keeps today's first-match after the typeName filter. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            members = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Names of members to move to the base class or interface. Indexers match Item, this[], and this[int i]. Required when allFiles is false. Single-site only; cannot be combined with allFiles."
-            },
-            targetBaseType = new
-            {
-                type = "string",
-                description = "Target base class or interface name. Uses the nearest base if omitted. Single-site only; cannot be combined with allFiles."
-            },
-            makeAbstract = new
-            {
-                type = "boolean",
-                description = "Declare abstract members on the base class and keep overrides on the derived type. Valid with allFiles.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Derived class or struct"),
+            line = Line,
+            column = Column,
+            members = Strings("Members to move; an indexer is Item, this[] or this[int i]"),
+            targetBaseType = Str("Base class or interface; omitted = nearest base"),
+            makeAbstract = Bool(false, "Declare abstract on the base, keep overrides in the derived type"),
+            preview = Preview
         },
         oneOf = new object[]
         {

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Encapsulate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class EncapsulateFieldTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Convert a field to a property with backing field. line (optional) picks the field whose identifier or declaration span covers that line when several fields share the name; omitted keeps today's fieldName FirstOrDefault pick. column (optional) picks the field whose identifier or declaration span covers that 1-based column when set with line (identifier preferred, then smallest covering declarator/field); omitted keeps today's fieldName + optional line pick; column without line keeps today's first-match after the fieldName filter. updateReferences (default true) rewrites external references to the new property; false still encapsulates (private field + property) but leaves external callers on the field. Same-class references stay on the field. Preview describes whether references will be updated and writes nothing. allFiles: true walks every C# file and encapsulates every eligible field (sourceFile optional when true to limit the walk; cannot be combined with fieldName, line, column, or propertyName).";
+        "Wrap a field in a property, keeping the field as its private backing field; references in the same class stay on the field. Without allFiles, sourceFile is required; allFiles encapsulates every eligible field and excludes fieldName, line, column and propertyName.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,62 +43,16 @@ public sealed class EncapsulateFieldTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the field. Required when allFiles is false. When allFiles is true, optional — supply to limit the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional (omit to walk the whole solution; supply to limit the walk to that one file). Cannot be combined with fieldName, line, column, or propertyName.",
-                @default = false
-            },
-            fieldName = new
-            {
-                type = "string",
-                description = "Name of the field to encapsulate. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation when several fields share the name. When set, selects the field whose identifier or declaration span covers that line (identifier preferred, then smallest covering declarator/field). Omitted keeps today's fieldName FirstOrDefault pick. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the field whose identifier or declaration span covers that column (identifier preferred, then smallest covering declarator/field). Omitted keeps today's fieldName + optional line pick. Column without line keeps today's first-match after the fieldName filter. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            propertyName = new
-            {
-                type = "string",
-                description = "Name for the property. If not specified, derives from field name (e.g., _name -> Name). Single-site only; cannot be combined with allFiles."
-            },
-            readOnly = new
-            {
-                type = "boolean",
-                description = "Create read-only property (getter only)",
-                @default = false
-            },
-            updateReferences = new
-            {
-                type = "boolean",
-                description = "Update external references to use the new property. Default true keeps today's rewrite. False still encapsulates (private field + property) but leaves external callers on the field.",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Describes whether references will be updated and writes nothing.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            fieldName = Str("Field to encapsulate"),
+            line = Line,
+            column = Column,
+            propertyName = Str("Property name; omitted derives it (_name -> Name)"),
+            readOnly = Bool(false, "Getter only"),
+            updateReferences = Bool(true, "Point references outside the class at the property"),
+            preview = Preview
         },
         additionalProperties = false
     };
