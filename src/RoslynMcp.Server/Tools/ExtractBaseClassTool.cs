@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class ExtractBaseClassTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Extract members to a new base class, including indexers as this[...] declarations. allFiles: true walks every C# file and extracts {TypeName}Base for every eligible non-static class with extractable members into a sibling {TypeName}Base.cs (sourceFile optional when true; cannot be combined with typeName, line, column, baseClassName, members, or targetFile). line (optional) picks the type whose identifier or declaration span covers that line when several types share the name; omitted keeps today's typeName FirstOrDefault pick. column (optional) picks the type whose identifier or declaration span covers that 1-based column when set with line (identifier preferred, then smallest containing type); omitted keeps today's typeName + optional line pick; column without line keeps today's first-match after the typeName filter. When makeAbstract is true, extracted methods, properties, events, and indexers become abstract on the new base and the derived type keeps override implementations. When separateFile is true and targetFile is omitted (single-site), the base class is written to {BaseClassName}.cs next to the source file. makeAbstract / preview remain valid with allFiles.";
+        "Move members, indexers included, into a new base class. Single-site needs sourceFile, typeName, baseClassName and members; line and column pick among same-named types. allFiles writes {TypeName}Base to a sibling {TypeName}Base.cs for every eligible non-static class and excludes typeName, line, column, baseClassName, members and targetFile.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,73 +43,18 @@ public sealed class ExtractBaseClassTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with typeName, line, column, baseClassName, members, or targetFile. Each eligible class gets {TypeName}Base written to a sibling {TypeName}Base.cs.",
-                @default = false
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the type to extract base class from. Required when allFiles is false. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation when several types share the name. When set, selects the type whose identifier or declaration span covers that line (identifier preferred, then smallest containing type). Omitted keeps today's typeName FirstOrDefault pick. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the type whose identifier or declaration span covers that column (identifier preferred, then smallest containing type). Omitted keeps today's typeName + optional line pick. Column without line keeps today's first-match after the typeName filter. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            baseClassName = new
-            {
-                type = "string",
-                description = "Name for the new base class. Required when allFiles is false. Single-site only; cannot be combined with allFiles. When allFiles is true, each base class is named {TypeName}Base."
-            },
-            members = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Names of members to move to base class. Indexers match Item, this[], and this[int i]. Required when allFiles is false. Single-site only; cannot be combined with allFiles."
-            },
-            targetFile = new
-            {
-                type = "string",
-                description = "Absolute path for the base class file. If set, wins over separateFile. If neither is set, creates in the same file. Single-site only; cannot be combined with allFiles."
-            },
-            separateFile = new
-            {
-                type = "boolean",
-                description = "When true and targetFile is omitted (single-site), write the base class to {BaseClassName}.cs next to the source file. allFiles always writes sibling {TypeName}Base.cs files.",
-                @default = false
-            },
-            makeAbstract = new
-            {
-                type = "boolean",
-                description = "When true, extracted methods, properties, events, and indexers become abstract on the new base and the derived type keeps override implementations. Fields still move as concrete. The new class is marked abstract. Valid with allFiles.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to extract from"),
+            line = Line,
+            column = Column,
+            baseClassName = Str("New base class name"),
+            members = Strings("Members to move; indexer: Item, this[] or this[int i]"),
+            targetFile = Str("Absolute base class file path; wins over separateFile; omitted, same file"),
+            separateFile = Bool(false, "Write {BaseClassName}.cs beside the source when targetFile is omitted"),
+            makeAbstract = Bool(false, "Abstract base; members abstract with overrides kept, fields concrete"),
+            preview = Preview
         },
         oneOf = new object[]
         {

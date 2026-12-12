@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Rename;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class RenameNamespaceTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Rename a C# namespace across the solution, updating declarations, using directives, and qualified name references. When updateFolders is true, also move folders whose path matches the old namespace. column (optional) picks the smallest namespace whose name or declaration span covers that column when set with line (name preferred, then smallest covering declaration); omitted keeps today's namespaceName + optional line pick; column without line keeps today's omitted-line path. sourceFile and namespaceName are required when allFiles is omitted or false. allFiles: true walks every C# file and renames every eligible top-level namespace declaration to newName under today's single-site validation (sourceFile optional when true; cannot be combined with namespaceName, line, or column; newName remains required). updateFolders / renameInComments / renameInStrings / preview remain valid with allFiles. Omitted / false renameInComments / renameInStrings keep today's no-comment / no-string rewrite on the last-segment Renamer path; full-namespace rewrites stay declaration + reference only.";
+        "Rename a C# namespace: declarations, usings and qualified references. Single-site needs sourceFile and namespaceName; line with column picks the smallest namespace covering that column. allFiles applies to every eligible top-level namespace declaration and excludes namespaceName, line and column. renameInComments and renameInStrings apply only to last-segment renames.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,68 +43,17 @@ public sealed class RenameNamespaceTool : IToolHandler
         required = new[] { "solutionPath", "newName" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to a source file that declares the namespace. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "When true, walk every C# document (or the optional single sourceFile) and rename every eligible top-level namespace declaration to newName. Cannot be combined with namespaceName, line, or column. Default false.",
-                @default = false
-            },
-            namespaceName = new
-            {
-                type = "string",
-                description = "Current namespace name (simple or fully qualified). Single-site only; cannot be combined with allFiles."
-            },
-            newName = new
-            {
-                type = "string",
-                description = "New namespace name (simple or fully qualified). Required for both single-site and allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number used to select a namespace declaration when the file has more than one. When column is omitted, matching stays today's covering-span line pick. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the smallest namespace whose name or declaration span covers that column (name preferred, then smallest covering declaration). Omitted keeps today's namespaceName + optional line pick. Column without line keeps today's omitted-line path. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            updateFolders = new
-            {
-                type = "boolean",
-                description = "Also move folders whose path matches the old namespace (for example src/Old/Ns to src/New/Ns). Default false leaves folders in place. Valid with allFiles; later destination claims are skipped on collision.",
-                @default = false
-            },
-            renameInComments = new
-            {
-                type = "boolean",
-                description = "Also rename matching identifier text inside comments on the last-segment Renamer path. Default false (today's behavior). Valid with allFiles. Full-namespace rewrites stay declaration + reference only.",
-                @default = false
-            },
-            renameInStrings = new
-            {
-                type = "boolean",
-                description = "Also rename matching identifier text inside string literals on the last-segment Renamer path. Default false (today's behavior). Valid with allFiles. Full-namespace rewrites stay declaration + reference only.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            namespaceName = Str("Current namespace, simple or fully qualified"),
+            newName = Str("New namespace, simple or fully qualified"),
+            line = Line,
+            column = Column,
+            updateFolders = Bool(false, "Also move folders whose path matches the old namespace"),
+            renameInComments = Bool(false, "Also rename matching text in comments"),
+            renameInStrings = Bool(false, "Also rename matching text in string literals"),
+            preview = Preview
         },
         oneOf = new object[]
         {

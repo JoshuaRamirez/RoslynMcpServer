@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class IntroduceFieldTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Turn a selected local variable or expression into a class field, optionally initializing it in a constructor. allFiles: true walks every C# file and promotes every eligible local (field named from that local; sourceFile optional when true; cannot be combined with startLine, startColumn, endLine, endColumn, or fieldName). isReadonly / isStatic / initializeInConstructor / replaceAll / preview remain valid with allFiles where they apply (sites that cannot honor them are skipped).";
+        "Turn a selected local or expression into a field of its class. Single-site needs sourceFile, the selection range and fieldName. allFiles promotes every eligible local (naming each field from it) and excludes the range and fieldName; sites that cannot honor the options are skipped.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,81 +43,19 @@ public sealed class IntroduceFieldTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with startLine, startColumn, endLine, endColumn, or fieldName.",
-                @default = false
-            },
-            startLine = new
-            {
-                type = "integer",
-                description = "Start line of the local variable or expression (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            startColumn = new
-            {
-                type = "integer",
-                description = "Start column of the local variable or expression (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endLine = new
-            {
-                type = "integer",
-                description = "End line of the local variable or expression (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endColumn = new
-            {
-                type = "integer",
-                description = "End column of the local variable or expression (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            fieldName = new
-            {
-                type = "string",
-                description = "Name for the new field. Required when allFiles is false. Single-site only; cannot be combined with allFiles. When allFiles is true, each field is named from its local."
-            },
-            isReadonly = new
-            {
-                type = "boolean",
-                description = "Create as a readonly field. Valid with allFiles.",
-                @default = false
-            },
-            isStatic = new
-            {
-                type = "boolean",
-                description = "Create as a static field. Valid with allFiles.",
-                @default = false
-            },
-            initializeInConstructor = new
-            {
-                type = "boolean",
-                description = "Initialize the field in a constructor instead of inline. Valid with allFiles.",
-                @default = false
-            },
-            replaceAll = new
-            {
-                type = "boolean",
-                description = "Replace all identical expressions in the containing type (single-site expression path). Valid with allFiles but ignored for local promote.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            startLine = LineOf("selection start"),
+            startColumn = ColumnOf("selection start"),
+            endLine = LineOf("selection end"),
+            endColumn = ColumnOf("selection end"),
+            fieldName = Str("New field name"),
+            isReadonly = Bool(false, "Make the field readonly"),
+            isStatic = Bool(false, "Make the field static"),
+            initializeInConstructor = Bool(false, "Initialize in a constructor instead of inline"),
+            replaceAll = Bool(false, "Expressions only: also replace identical ones in the type"),
+            preview = Preview
         },
         additionalProperties = false
     };

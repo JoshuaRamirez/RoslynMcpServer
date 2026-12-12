@@ -83,9 +83,8 @@ public class IntroduceFieldToolTests
         Assert.True(properties.TryGetProperty("allFiles", out var allFiles));
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("fieldName", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes the range and fieldName", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("Single-site needs sourceFile, the selection range and fieldName", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]

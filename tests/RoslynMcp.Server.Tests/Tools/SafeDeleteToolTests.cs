@@ -98,9 +98,8 @@ public class SafeDeleteToolTests
         Assert.True(properties.TryGetProperty("allFiles", out var allFiles));
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("C# files", description!, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile", description!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("unused private or local", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("excludes the range and symbolName", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
