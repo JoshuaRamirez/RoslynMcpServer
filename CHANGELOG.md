@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
-The MCP tool list is smaller and edits tidy themselves. Release this as 0.20.0: tool names changed.
+## [0.20.0] - 2026-12-11
+
+The MCP tool list is smaller and edits tidy themselves. This is a minor version because MCP tool names changed.
+
+v0.19.2 was merged but never tagged, released or published to NuGet.org, and v0.19.1 never reached NuGet.org either. v0.20.0 is the first NuGet release since 0.19.0 and also ships everything listed under 0.19.1 and 0.19.2 below.
 
 ### Breaking
 
@@ -52,6 +56,7 @@ Edit tools now tidy the files they change by default (see Added); pass `tidy: fa
 ### Fixed
 
 - Files written back to disk after an edit now keep their original encoding and byte order mark (BOM). Every tool that writes a changed file (`rename_symbol`, `add_parameter`, `format_document`, `organize_usings`, `roslyn_transaction`, the `tidy` pass and the rest) wrote it as UTF-8 with a BOM, so a file without one gained a BOM and its first line showed up in every diff. Project files rewritten by `rename_file_to_match_type`, `rename_namespace`, `move_type_to_namespace`, `extract_interface` and `extract_base_class` went the other way and lost an existing BOM. Now a file without a BOM is written as UTF-8 without one, a file with a UTF-8, UTF-16 or UTF-32 BOM keeps that encoding and BOM, and a new file (for example from `move_type_to_file`) is UTF-8 without a BOM.
+- Tests: two `tidy` tests (`TidyToolHandlerTests`) compared a raw-string expectation, which carries CRLF on a Windows checkout, with LF-normalized file text, so they failed on Windows (the release PR's Windows run). They now ignore line-ending differences.
 
 ## [0.19.2] - 2026-12-11
 
@@ -1068,7 +1073,8 @@ v0.19.1 was tagged and released on GitHub, but its NuGet publish failed, so its 
 - Cross-platform .NET global tool (`roslyn-mcp`)
 - MCP protocol support for Claude Code and Claude Desktop
 
-[Unreleased]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.19.2...HEAD
+[Unreleased]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.19.1...v0.20.0
 [0.19.2]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/JoshuaRamirez/RoslynMcpServer/compare/v0.18.0...v0.19.0
