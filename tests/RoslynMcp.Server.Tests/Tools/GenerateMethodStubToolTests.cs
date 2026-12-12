@@ -100,16 +100,12 @@ public class GenerateMethodStubToolTests
 
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("methodName", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void GetDefinition_DescriptionMentionsAllFiles()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes line, column and methodName", _tool.Description);
     }
 
     [Fact]
@@ -123,12 +119,6 @@ public class GenerateMethodStubToolTests
         Assert.Equal("boolean", throwNotImplemented.GetProperty("type").GetString());
         Assert.True(throwNotImplemented.GetProperty("default").GetBoolean());
         Assert.Contains("NotImplementedException", throwNotImplemented.GetProperty("description").GetString());
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsThrowNotImplemented()
-    {
-        Assert.Contains("throwNotImplemented", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -146,12 +136,6 @@ public class GenerateMethodStubToolTests
         Assert.DoesNotContain("replaceExisting", requiredFields);
         var description = replaceExisting.GetProperty("description").GetString();
         Assert.Contains("Replace", description, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsReplaceExisting()
-    {
-        Assert.Contains("replaceExisting", _tool.Description);
     }
 
     #endregion

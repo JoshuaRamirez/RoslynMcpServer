@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Convert;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class ConvertToAsyncTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Convert a synchronous method to async/await pattern. column (optional) picks the method whose identifier or declaration span covers that column. Omitted keeps today's MethodName + Line pick. renameToAsync (default true) rewrites call-site identifiers to the Async name. updateCallers (default false) wraps already-async callers in await and skips synchronous callers that cannot legally await. Preview describes caller updates and writes nothing. allFiles: true walks every C# file and converts every distinct eligible sync method (sourceFile optional when true to limit the walk; cannot be combined with methodName, line, or column).";
+        "Convert a synchronous method to async/await. Without allFiles, give sourceFile and methodName; line/column pick among same-named methods. allFiles applies to every distinct eligible sync method and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,55 +43,15 @@ public sealed class ConvertToAsyncTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. When allFiles is true, optional — supply to limit the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional (omit to walk the whole solution; supply to limit the walk to that one file). Cannot be combined with methodName, line, or column.",
-                @default = false
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method to convert. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number for disambiguation if multiple methods have the same name (1-based). Single-site only; cannot be combined with allFiles."
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set, selects the method whose identifier or declaration span covers that column. Omitted keeps today's MethodName + Line pick. Single-site only; cannot be combined with allFiles."
-            },
-            renameToAsync = new
-            {
-                type = "boolean",
-                description = "Rename method by adding Async suffix",
-                @default = true
-            },
-            updateCallers = new
-            {
-                type = "boolean",
-                description = "Update callers to await the converted method. Default false leaves callers unaugmented (identifier rename still applies when renameToAsync is true). True wraps already-async callers in await and skips synchronous callers that cannot legally await.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method to convert"),
+            line = new { type = "integer", description = "1-based line, to pick among matches" },
+            column = new { type = "integer", description = "1-based column on line, to pick among matches" },
+            renameToAsync = Bool(true, "Add the Async suffix, renaming call sites too"),
+            updateCallers = Bool(false, "Await in async callers; sync callers are skipped"),
+            preview = Preview
         },
         additionalProperties = false
     };
