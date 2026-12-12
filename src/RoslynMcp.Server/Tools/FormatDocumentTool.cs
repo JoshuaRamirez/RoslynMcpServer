@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Format;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class FormatDocumentTool : IToolHandler
     public string Name => "format_document";
 
     /// <inheritdoc />
-    public string Description => "Format a C# source file using Roslyn's built-in formatter. Process a single file or all files in the solution. allFiles: true walks every C# file (sourceFile optional when true to limit the walk). preview returns computed changes without applying.";
+    public string Description => "Format a C# file with Roslyn's formatter, or with allFiles every C# file in the solution (sourceFile optional then).";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,28 +42,10 @@ public sealed class FormatDocumentTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. Optional when allFiles is true to limit the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional (omit to walk the whole solution; supply to limit the walk to that one file).",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = Str("Absolute .cs path; required unless allFiles, where it limits the walk"),
+            allFiles = Bool(false, "Format every C# file; sourceFile is optional then"),
+            preview = Preview
         },
         additionalProperties = false
     };

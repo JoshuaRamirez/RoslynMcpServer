@@ -4,6 +4,7 @@ using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class GoToDefinitionTool : IToolHandler
     public string Name => "go_to_definition";
 
     /// <inheritdoc />
-    public string Description => "Navigate to a C# symbol's definition. Returns the file, line, and column where the symbol is declared, including support for partial classes with multiple locations. Optional maxResults caps the returned Definitions list (omit = no cap). sourceFile locates the symbol; optional definitionFile restricts reported Definitions to locations in that file (applied before maxResults, so totalCount/truncated reflect the filtered set; metadata definitions are excluded when set); optional projectPath (absolute .csproj path of a project in the loaded solution) restricts reported Definitions to locations in documents of that project, combined with definitionFile and applied before maxResults (omit = unchanged; metadata definitions are excluded when set).";
+    public string Description => "Find where a C# symbol is declared: file, line and column of each definition (several for partial types). definitionFile and projectPath filter before maxResults and exclude metadata definitions.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,49 +42,14 @@ public sealed class GoToDefinitionTool : IToolHandler
         required = new[] { "solutionPath", "sourceFile" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the symbol reference"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Name of the symbol to navigate to"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for position-based symbol resolution",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number for position-based symbol resolution",
-                minimum = 1
-            },
-            maxResults = new
-            {
-                type = "integer",
-                description = "Maximum number of definition locations to return (optional; omit = no cap).",
-                minimum = 1
-            },
-            definitionFile = new
-            {
-                type = "string",
-                description = "Absolute path to a .cs file to restrict reported Definitions to locations in that file (optional; omit to keep the existing unfiltered behavior). Metadata definitions are excluded when set."
-            },
-            projectPath = new
-            {
-                type = "string",
-                description = "Absolute path to a .csproj in the loaded solution to restrict reported Definitions to locations in a document of that project (optional; omit to keep the existing unfiltered behavior). Every target framework of a multi-targeted project is included; combined with definitionFile and applied before maxResults so totalCount/truncated reflect the project-scoped set; metadata definitions are excluded when set; sourceFile may be in another project; a relative or non-.csproj path is rejected and a path matching no project in the workspace returns a source-not-in-workspace error"
-            }
+            solutionPath = SolutionPath,
+            sourceFile = Str("Absolute .cs path containing the symbol reference"),
+            symbolName = SymbolName,
+            line = LineOf("the symbol"),
+            column = ColumnOf("the symbol"),
+            maxResults = MaxResults,
+            definitionFile = Str("Absolute .cs path; only definitions in it"),
+            projectPath = ProjectPath
         },
         additionalProperties = false
     };

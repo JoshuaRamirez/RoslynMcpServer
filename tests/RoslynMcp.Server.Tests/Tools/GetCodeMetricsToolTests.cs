@@ -29,8 +29,6 @@ public class GetCodeMetricsToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("omitted-line", _tool.Description);
     }
 
     [Fact]
@@ -101,8 +99,8 @@ public class GetCodeMetricsToolTests
     [Fact]
     public void GetDefinition_Description_MentionsColumn()
     {
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("omitted-line", _tool.Description);
+        Assert.Contains("column counts only with line", _tool.Description);
+        Assert.Contains("measures the file", _tool.Description);
     }
 
     [Fact]

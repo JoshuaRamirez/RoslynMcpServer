@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
 namespace RoslynMcp.Server.Tools;
 
 /// <summary>
@@ -15,7 +18,7 @@ public static class CompactSchemaDefs
         ["DocumentScope"] = new
         {
             type = "object",
-            description = "Restricts resolution or evaluation to matching documents, projects, or directory globs.",
+            description = "Limits to matching files, projects or directory globs.",
             properties = new
             {
                 filePaths = new { type = "array", items = new { type = "string" } },
@@ -27,7 +30,7 @@ public static class CompactSchemaDefs
         ["Anchor"] = new
         {
             type = "object",
-            description = "Discriminated location anchor within a document (LineSpan, TextSpan, SymbolPath, or SyntaxIndex).",
+            description = "Location in a document; kind picks which fields apply.",
             required = new[] { "kind" },
             properties = new
             {
@@ -51,7 +54,7 @@ public static class CompactSchemaDefs
         ["TargetCoordinate"] = new
         {
             type = "object",
-            description = "Universal 3-part coordinate (DocumentScope × Anchor × EnclosingNormalization) for targeting syntax nodes and spans.",
+            description = "Scope, anchor and normalization that pick a syntax node or span.",
             required = new[] { "anchor" },
             properties = new
             {
@@ -87,7 +90,7 @@ public static class CompactSchemaDefs
         ["SymbolPredicate"] = new
         {
             type = "object",
-            description = "Composable Layer 2 symbol query predicate AST with boolean combinators and structural/semantic filters.",
+            description = "Symbol predicate; all/any/not combine predicates, other fields filter.",
             properties = new
             {
                 all = new
@@ -116,7 +119,7 @@ public static class CompactSchemaDefs
         ["ParameterSpec"] = new
         {
             type = "object",
-            description = "Method or constructor parameter specification.",
+            description = "Method or constructor parameter.",
             required = new[] { "name", "type" },
             properties = new
             {
@@ -129,7 +132,7 @@ public static class CompactSchemaDefs
         ["DeclarationPayload"] = new
         {
             type = "object",
-            description = "Structured declaration payload for SyntaxGeneratorOperation.",
+            description = "Declaration for the syntax_generator op.",
             properties = new
             {
                 name = new { type = "string" },
@@ -151,7 +154,7 @@ public static class CompactSchemaDefs
         ["SolutionOperation"] = new
         {
             type = "object",
-            description = "Polymorphic refactoring or code-generation operation step in a SolutionTransaction pipeline.",
+            description = "One transaction step; op picks which other fields apply.",
             required = new[] { "op" },
             properties = new
             {
@@ -214,4 +217,38 @@ public static class CompactSchemaDefs
             additionalProperties = false
         }
     };
+
+    /// <summary>
+    /// Builds the <c>$defs</c> a tool needs: the named root definitions plus every definition they reach through
+    /// <c>$ref</c>, in the order of <see cref="BuildActionAlgebraDefs"/>.
+    /// </summary>
+    /// <param name="roots">Names of the definitions the tool's own schema references.</param>
+    /// <returns>A dictionary suitable for the <c>$defs</c> property of a JSON Schema object.</returns>
+    public static IReadOnlyDictionary<string, object> BuildDefsFor(params string[] roots)
+    {
+        var all = BuildActionAlgebraDefs();
+        var reached = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Stack<string>(roots);
+        while (pending.Count > 0)
+        {
+            var name = pending.Pop();
+            if (!all.TryGetValue(name, out var def))
+                throw new ArgumentException($"Unknown schema definition '{name}'.", nameof(roots));
+            if (!reached.Add(name))
+                continue;
+            foreach (Match match in DefRef.Matches(JsonSerializer.Serialize(def)))
+                pending.Push(match.Groups[1].Value);
+        }
+
+        var result = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (var (name, def) in all)
+        {
+            if (reached.Contains(name))
+                result[name] = def;
+        }
+
+        return result;
+    }
+
+    private static readonly Regex DefRef = new("#/\\$defs/([A-Za-z0-9_]+)", RegexOptions.Compiled);
 }
