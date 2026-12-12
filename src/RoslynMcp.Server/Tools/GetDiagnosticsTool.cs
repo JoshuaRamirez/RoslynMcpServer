@@ -40,7 +40,7 @@ public sealed class GetDiagnosticsTool : IToolHandler
     public string Name => "get_diagnostics";
 
     /// <inheritdoc />
-    public string Description => "Compiler diagnostics for the solution, one project or one file. The site filters (namespace, accessibility, kind, name, static) judge each diagnostic's site: the member it is attached to, else the enclosing member or type, looking through lambdas and local functions; namespace-level diagnostics and those with no source location never match them. All filters combine with AND and apply before maxResults; when truncated, note gives the next offset.";
+    public string Description => "Compiler diagnostics for the solution, one project or one file. The site filters (namespace, accessibility, kind, name, static) judge each diagnostic's site: the member it is attached to, else the enclosing member or type, looking through lambdas and local functions; namespace-level diagnostics and those with no source location never match them. All filters combine with AND and apply before maxResults; when truncated, note gives the next offset. summary returns per-ID counts instead of rows.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -67,7 +67,8 @@ public sealed class GetDiagnosticsTool : IToolHandler
             messageFilter = Str("Only diagnostics whose message contains this (case-insensitive)"),
             kindFilter = KindFilter,
             nameFilter = NameFilter,
-            staticFilter = StaticFilter
+            staticFilter = StaticFilter,
+            summary = Bool(false, "Return counts per ID and severity over all matches, no rows; offset and maxResults do not apply")
         },
         additionalProperties = false
     };
@@ -101,7 +102,8 @@ public sealed class GetDiagnosticsTool : IToolHandler
                 MessageFilter = args.MessageFilter,
                 KindFilter = args.KindFilter,
                 NameFilter = args.NameFilter,
-                StaticFilter = args.StaticFilter
+                StaticFilter = args.StaticFilter,
+                Summary = args.Summary
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -141,5 +143,6 @@ public sealed class GetDiagnosticsTool : IToolHandler
         public string? KindFilter { get; init; }
         public string? NameFilter { get; init; }
         public bool? StaticFilter { get; init; }
+        public bool? Summary { get; init; }
     }
 }

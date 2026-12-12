@@ -463,4 +463,20 @@ public class GetDiagnosticsToolTests
     {
         return result.Content.FirstOrDefault()?.Text ?? string.Empty;
     }
+
+    [Fact]
+    public void GetDefinition_Summary_IsOptionalBooleanDefaultFalse()
+    {
+        var json = JsonSerializer.Serialize(_tool.InputSchema);
+        var doc = JsonDocument.Parse(json);
+        var summary = doc.RootElement.GetProperty("properties").GetProperty("summary");
+
+        Assert.Equal("boolean", summary.GetProperty("type").GetString());
+        Assert.False(summary.GetProperty("default").GetBoolean());
+        Assert.Contains("offset and maxResults do not apply", summary.GetProperty("description").GetString(), StringComparison.Ordinal);
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("summary", required);
+        Assert.Contains("summary returns per-ID counts", _tool.Description, StringComparison.Ordinal);
+    }
 }

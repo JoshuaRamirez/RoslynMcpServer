@@ -130,6 +130,9 @@ roslyn-cli C:/path/to/MySolution.sln rename-symbol --source-file C:/path/to/Foo.
 # Get compiler diagnostics (errors only), pipe to jq
 roslyn-cli C:/path/to/MySolution.sln get-diagnostics --severity-filter Error | jq '.data'
 
+# Count diagnostics per ID and severity instead of listing them
+roslyn-cli C:/path/to/MySolution.sln get-diagnostics --summary
+
 # Preview a refactoring without applying
 roslyn-cli C:/path/to/MySolution.sln extract-method --source-file Foo.cs --start-line 10 --end-line 20 --method-name DoWork --preview
 ```
@@ -201,7 +204,7 @@ Config file locations:
 
 | Tool | Description | Parameters |
 |------|-------------|------------|
-| `get_diagnostics` | Compiler diagnostics for the solution, one project or one file. The site filters (namespace, accessibility, kind, name, static) judge each diagnostic's site: the member it is attached to, else the enclosing member or type, looking through lambdas and local functions; namespace-level diagnostics and those with no source location never match them. All filters combine with AND and apply before maxResults; when truncated, note gives the next offset. | `sourceFile`, `severityFilter`, `maxResults`, `offset`, `diagnosticIds`, `excludeDiagnosticIds`, `projectPath`, `namespaceFilter`, `accessibilityFilter`, `messageFilter`, `kindFilter`, `nameFilter`, `staticFilter` |
+| `get_diagnostics` | Compiler diagnostics for the solution, one project or one file. The site filters (namespace, accessibility, kind, name, static) judge each diagnostic's site: the member it is attached to, else the enclosing member or type, looking through lambdas and local functions; namespace-level diagnostics and those with no source location never match them. All filters combine with AND and apply before maxResults; when truncated, note gives the next offset. summary returns per-ID counts instead of rows: a summary entry per diagnostic ID (count, fileCount, most severe severity, first message and location; most frequent first) and severityCounts, over every match (offset and maxResults do not apply). | `sourceFile`, `severityFilter`, `maxResults`, `offset`, `diagnosticIds`, `excludeDiagnosticIds`, `projectPath`, `namespaceFilter`, `accessibilityFilter`, `messageFilter`, `kindFilter`, `nameFilter`, `staticFilter`, `summary` |
 | `get_code_metrics` | Calculate cyclomatic complexity, lines of code, maintainability index, class coupling and inheritance depth for a C# type, method or whole file. With no symbolName or line, measures the file; column counts only with line. | `sourceFile`, `symbolName`, `line`, `column` |
 | `analyze_flow` | Analyze a region of C# code. kind control: reachability, returns, exit points (break, continue, goto, throw) and entry points. kind data: variables read, written, captured, and flowing in and out. The region is whole lines unless startColumn/endColumn trim it. | `sourceFile`, `kind`, `startLine`, `endLine`, `startColumn`, `endColumn` |
 | `diagnose` | Check the Roslyn MCP server's environment and workspace health. | `verbose` |
