@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-12
+
+`get_diagnostics` can count instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `get_diagnostics` takes `summary` (CLI `get-diagnostics --summary`, default `false`) (#3700). With `summary: true` the result has no rows (`diagnostics` is empty). Instead, `summary` has one entry per diagnostic ID: `id`, `severity` (the most severe one seen for that ID), `count`, `fileCount` (distinct source files), and the first matching diagnostic's `message`, `file`, `line` and `column`. Entries are sorted most frequent first, ties by ID. `severityCounts` gives the number of `error`, `warning`, `info` and `hidden` diagnostics. Both cover every diagnostic that passes the filters, and `totalCount` is their number. `offset` and `maxResults` do not apply, so the default cap of 500 rows cannot hide anything from the counts. Every filter (`severityFilter`, `diagnosticIds`, `excludeDiagnosticIds`, `sourceFile`, `projectPath`, `messageFilter` and the site filters) still applies. Without `summary`, or with `false`, the result is unchanged and the new fields are left out of the JSON. Use it to triage a solution with thousands of diagnostics in one small call, then ask for the rows of one ID with `diagnosticIds`.
+
 ## [0.20.0] - 2026-12-11
 
 The MCP tool list is smaller and edits tidy themselves. This is a minor version because MCP tool names changed.
