@@ -22,6 +22,7 @@ public class TidyToolHandlerTests
         {
             public int   Count( ) { return new List<int>().Count; }
             public void Use() { Console.WriteLine(Count()); }
+            public int   Other( )   { return  1; }
         }
         """;
 
@@ -41,16 +42,18 @@ public class TidyToolHandlerTests
     [Theory]
     [InlineData(true)]
     [InlineData(null)]
-    public async Task Rename_WithTidyOnOrOmitted_SortsRemovesUnusedAndFormats(bool? tidy)
+    public async Task Rename_WithTidyOnOrOmitted_ChangesOnlyTheRenamedLines(bool? tidy)
     {
         var (text, resultJson) = await RenameCountToTotalAsync(tidy);
 
-        Assert.DoesNotContain("using System.Text;", text);
-        Assert.StartsWith("using System;\nusing System.Collections.Generic;\n", text);
-        Assert.Contains("public int Total() { return new List<int>().Count; }", text);
-        Assert.Contains("Console.WriteLine(Total());", text);
+        // The two renamed lines are formatted; the usings (unused and unsorted before the edit) and the
+        // badly spaced Other line the rename did not touch stay byte for byte as they were.
+        var expected = Source
+            .Replace("public int   Count( ) { return new List<int>().Count; }", "public int Total() { return new List<int>().Count; }")
+            .Replace("WriteLine(Count())", "WriteLine(Total())");
+        Assert.Equal(expected, text, ignoreLineEndingDifferences: true);
         Assert.True(resultJson.TryGetProperty("tidy", out var summary), resultJson.GetRawText());
-        Assert.Equal(1, summary.GetProperty("usingsRemoved").GetInt32());
+        Assert.Equal(0, summary.GetProperty("usingsRemoved").GetInt32());
     }
 
     [Fact]

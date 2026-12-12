@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Tidy changes only what the edit changed.** `tidy` on edit tools no longer reformats whole files. A `rename_symbol` used to sort every using, drop usings that were already unused and reformat lines the rename never touched. Now tidy compares each file with how it was before the edit: it formats only the lines the edit changed, removes only usings the edit made unused, adds the usings the edit needs, and sorts the usings only when the block was sorted before the edit. A created file is tidied whole, as before.
+
 ## [0.22.0] - 2026-12-12
 
 Idle servers give their memory back. v0.21.0 was merged but never published to NuGet.org; v0.22.0 also ships everything listed under 0.21.0 below.

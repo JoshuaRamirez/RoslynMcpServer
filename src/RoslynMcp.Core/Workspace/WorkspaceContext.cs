@@ -112,10 +112,11 @@ public sealed class WorkspaceContext : IDisposable
         Solution newSolution,
         CancellationToken cancellationToken = default)
     {
+        var before = _solution;
         var result = await CommitCoreAsync(newSolution, cancellationToken);
         if (result.Success && CommitTidy.Current is { } tidy)
         {
-            await tidy.RunAsync(this, result.FilesModified.Concat(result.FilesCreated), cancellationToken);
+            await tidy.RunAsync(this, before, result.FilesModified.Concat(result.FilesCreated), cancellationToken);
         }
 
         return result;

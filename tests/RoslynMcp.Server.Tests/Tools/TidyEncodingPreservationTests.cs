@@ -49,7 +49,8 @@ public class TidyEncodingPreservationTests
     private static void AssertEditedAndTidied(string text)
     {
         text = text.Replace("\r\n", "\n");
-        Assert.StartsWith("using System;\nusing System.Collections.Generic;\n", text);
+        // The tidy pass formats only the renamed lines; the usings the rename did not touch stay as they were.
+        Assert.StartsWith("using System.Text;\nusing System.Collections.Generic;\nusing System;\n", text);
         Assert.Contains("public int Total() { return new List<int>().Count; }", text);
     }
 
