@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Rename;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class RenameFileToMatchTypeTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Rename a source file so its name matches the primary type declared in it, without renaming the type or its references. Process a single file or all files in the solution. allFiles: true walks every C# file and renames each unambiguous mismatched single-type file (sourceFile optional when true to limit the walk; cannot be combined with typeName, line, or column). column (optional) picks the smallest type whose identifier or declaration span covers that column when set with line (identifier preferred, then smallest covering declaration); omitted keeps today's typeName + optional line pick; column without line keeps today's omitted-line path.";
+        "Rename a source file to match the primary type it declares; the type is not renamed. Single-site needs sourceFile; typeName, or line with column (smallest type covering it), picks among several types. allFiles applies to every unambiguous mismatched single-type file and excludes typeName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,45 +43,13 @@ public sealed class RenameFileToMatchTypeTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file to rename. Required when allFiles is false. When allFiles is true, optional — supply to limit the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional (omit to walk the whole solution; supply to limit the walk to that one file). Cannot be combined with typeName, line, or column.",
-                @default = false
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Type name used to disambiguate when the file declares more than one type. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number used to select a type when the file declares more than one. When column is omitted, matching stays today's covering-span line pick. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the smallest type whose identifier or declaration span covers that column (identifier preferred, then smallest covering declaration). Omitted keeps today's typeName + optional line pick. Column without line keeps today's omitted-line path. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to match, when the file declares several"),
+            line = Line,
+            column = Column,
+            preview = Preview
         },
         additionalProperties = false
     };

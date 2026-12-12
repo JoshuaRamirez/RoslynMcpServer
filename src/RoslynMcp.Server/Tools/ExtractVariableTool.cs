@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class ExtractVariableTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Extract an expression to a local variable. sourceFile, startLine, startColumn, endLine, endColumn, and variableName are required when allFiles is omitted or false. allFiles: true walks every C# file and extracts every eligible outermost non-trivial expression (variable named from expression text; sourceFile optional when true; cannot be combined with startLine, startColumn, endLine, endColumn, or variableName). useVar / replaceAll / preview remain valid with allFiles where they apply (sites that cannot honor them are skipped).";
+        "Extract an expression into a local variable. Single-site needs sourceFile, the expression range and variableName. allFiles applies to every eligible outermost non-trivial expression (naming each variable from its text) and excludes the range and variableName; sites that cannot honor useVar or replaceAll are skipped.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,69 +43,17 @@ public sealed class ExtractVariableTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with startLine, startColumn, endLine, endColumn, or variableName.",
-                @default = false
-            },
-            startLine = new
-            {
-                type = "integer",
-                description = "Start line of the expression (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            startColumn = new
-            {
-                type = "integer",
-                description = "Start column of the expression (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endLine = new
-            {
-                type = "integer",
-                description = "End line of the expression (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endColumn = new
-            {
-                type = "integer",
-                description = "End column of the expression (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            variableName = new
-            {
-                type = "string",
-                description = "Name for the new variable. Required when allFiles is false. Single-site only; cannot be combined with allFiles. When allFiles is true, each variable is named from its expression text."
-            },
-            useVar = new
-            {
-                type = "boolean",
-                description = "Use var instead of explicit type. Valid with allFiles.",
-                @default = true
-            },
-            replaceAll = new
-            {
-                type = "boolean",
-                description = "Replace all equivalent occurrences in the same containing method or block. Valid with allFiles.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            startLine = LineOf("expression start"),
+            startColumn = ColumnOf("expression start"),
+            endLine = LineOf("expression end"),
+            endColumn = ColumnOf("expression end"),
+            variableName = Str("New variable name"),
+            useVar = Bool(true, "Declare with var instead of the explicit type"),
+            replaceAll = Bool(false, "Also replace equal expressions in the same member or block"),
+            preview = Preview
         },
         oneOf = new object[]
         {

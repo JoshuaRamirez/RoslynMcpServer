@@ -33,11 +33,10 @@ public class RenameNamespaceToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("smallest namespace", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("renameInComments", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("renameInStrings", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("allFiles applies to every eligible", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("excludes namespaceName, line and column", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("last-segment", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -105,9 +104,7 @@ public class RenameNamespaceToolTests
         Assert.True(properties.TryGetProperty("allFiles", out var allFiles));
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("eligible", description!, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile", description!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("eligible", allFiles.GetProperty("description").GetString()!, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -152,10 +149,7 @@ public class RenameNamespaceToolTests
 
         var column = properties.GetProperty("column");
         Assert.Equal("integer", column.GetProperty("type").GetString());
-        Assert.Contains("smallest namespace", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("covers that column", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("optional line pick", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("omitted-line path", column.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Equal(1, column.GetProperty("minimum").GetInt32());
     }
 
     private static bool RequiredFieldsContains(JsonDocument doc, string name)

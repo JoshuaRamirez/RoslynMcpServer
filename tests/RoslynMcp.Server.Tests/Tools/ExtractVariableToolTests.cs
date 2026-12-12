@@ -101,9 +101,7 @@ public class ExtractVariableToolTests
         Assert.True(properties.TryGetProperty("allFiles", out var allFiles));
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("variableName", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes the range and variableName", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]

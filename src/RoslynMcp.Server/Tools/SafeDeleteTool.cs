@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class SafeDeleteTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Delete a selected symbol only when it has no remaining references. If usages exist, reject with their locations. sourceFile, startLine, startColumn, endLine, and endColumn are required when allFiles is omitted or false. allFiles: true walks every C# file and deletes every eligible unused private (or local) declaration under today's single-site rules (public / protected / internal skipped in bulk) (sourceFile optional when true; cannot be combined with startLine, startColumn, endLine, endColumn, or symbolName). preview remains valid with allFiles.";
+        "Delete a selected symbol only if nothing references it; otherwise fail with the usage locations. Single-site needs sourceFile and the symbol's range. allFiles applies to every unused private or local declaration and excludes the range and symbolName.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,57 +43,15 @@ public sealed class SafeDeleteTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Deletes every eligible unused private (or local) declaration. Cannot be combined with startLine, startColumn, endLine, endColumn, or symbolName.",
-                @default = false
-            },
-            startLine = new
-            {
-                type = "integer",
-                description = "Start line of the selected symbol (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            startColumn = new
-            {
-                type = "integer",
-                description = "Start column of the selected symbol (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endLine = new
-            {
-                type = "integer",
-                description = "End line of the selected symbol (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endColumn = new
-            {
-                type = "integer",
-                description = "End column of the selected symbol (1-based). Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Optional symbol name used to confirm the selection. Single-site only; cannot be combined with allFiles."
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            startLine = LineOf("symbol start"),
+            startColumn = ColumnOf("symbol start"),
+            endLine = LineOf("symbol end"),
+            endColumn = ColumnOf("symbol end"),
+            symbolName = Str("Name that must match the selection"),
+            preview = Preview
         },
         oneOf = new object[]
         {

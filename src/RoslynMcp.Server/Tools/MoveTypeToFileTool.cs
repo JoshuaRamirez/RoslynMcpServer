@@ -3,6 +3,7 @@ using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class MoveTypeToFileTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Move a C# type declaration to a different file within the solution. Updates all references automatically. line (optional) disambiguates same-named top-level types by line (the declaration's start line, i.e. its first attribute list or modifier, or the type identifier's line; a line that matches more than one is SymbolAmbiguous); omitted with several matches is SymbolAmbiguous; a single match ignores line. column (optional) picks the top-level type whose identifier or declaration span covers that 1-based column when set with line (identifier preferred, then smallest covering type); omitted keeps today's symbolName + optional line pick; column without line keeps today's omitted-line path. sourceFile, symbolName, and targetFile are required when allFiles is omitted or false. allFiles: true walks every C# file and extracts every eligible top-level type into {directory}/{TypeName}.cs (sourceFile optional when true — limits the walk via FilterAllFilesDocumentsBySourceFile; cannot be combined with symbolName, targetFile, line, or column).";
+        "Move a C# type declaration to another file and update references. Single-site needs sourceFile, symbolName and targetFile; several same-named top-level types without a picking line (declaration or identifier line, plus column) fail as ambiguous. allFiles moves every eligible top-level type to {directory}/{TypeName}.cs and excludes symbolName, targetFile, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,56 +42,15 @@ public sealed class MoveTypeToFileTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type. Required when allFiles is false. When allFiles is true, optional: limits the walk via FilterAllFilesDocumentsBySourceFile."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional (omit to walk the whole solution; supply to limit the walk via FilterAllFilesDocumentsBySourceFile). Cannot be combined with symbolName, targetFile, line, or column. Walks every eligible top-level type into {directory}/{TypeName}.cs rather than broadening search for one symbolName.",
-                @default = false
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Name of the type to move (simple or fully qualified). Required when allFiles is false. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation if multiple types match. When column is omitted, the declaration's start line (first attribute list or modifier) or the type identifier's line matches; a line that matches more than one type is SymbolAmbiguous. A single match ignores line. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the top-level type whose identifier or declaration span covers that column (identifier preferred, then smallest covering type). Omitted keeps today's symbolName + optional line pick. Column without line keeps today's omitted-line path. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            targetFile = new
-            {
-                type = "string",
-                description = "Absolute path to the target file. Required when allFiles is false. Single-site only; cannot be combined with allFiles. Bulk derives each destination as {directory}/{TypeName}.cs."
-            },
-            createTargetFile = new
-            {
-                type = "boolean",
-                description = "Create target file if it does not exist. With allFiles, skip a type when false and the derived destination is missing.",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            symbolName = Str("Type to move, simple or fully qualified"),
+            line = Line,
+            column = Column,
+            targetFile = Str("Absolute destination .cs path"),
+            createTargetFile = Bool(true, "Create the target file if missing; when false, a missing one skips"),
+            preview = Preview
         },
         additionalProperties = false
     };

@@ -101,9 +101,7 @@ public class ExtractConstantToolTests
         Assert.True(properties.TryGetProperty("allFiles", out var allFiles));
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("constantName", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes the range and constantName", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
