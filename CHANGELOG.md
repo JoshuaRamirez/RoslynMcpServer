@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Idle servers no longer hold gigabytes of memory.** Each Claude Code session starts its own `roslyn-mcp`, and an idle one kept about 1 GB after a single call on a large solution; on 11 Dec 2026, 38 idle servers held 51.9 GB together and froze a 128 GB Mac. The server now gives its memory back while idle:
+  - After 5 minutes with no tool call (`ROSLYN_MCP_IDLE_UNLOAD_MINUTES`, `0` turns it off) it unloads its warm solution sessions and runs a compacting collection of every generation, including the large object heap. The process keeps running, so the session keeps its tools; the next tool call loads the solution again from the `solutionPath` it carries.
+  - At most 6 servers on the machine hold a loaded workspace at once (`ROSLYN_MCP_MAX_LOADED_SERVERS`, `0` turns the cap off). Each holder keeps a lease file in `~/.local/state/roslyn-mcp/leases` (`ROSLYN_MCP_LEASE_DIR` overrides it); a server about to load past the cap asks the least recently used live holder to unload, and that holder does so on its next idle check (within 30 seconds). Leases of exited processes are ignored and removed.
+  - The server runs with workstation, non-concurrent garbage collection and `System.GC.ConserveMemory` 7.
+
 ## [0.20.0] - 2026-12-11
 
 The MCP tool list is smaller and edits tidy themselves. This is a minor version because MCP tool names changed.
