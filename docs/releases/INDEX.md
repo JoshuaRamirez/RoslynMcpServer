@@ -1,5 +1,7 @@
 # Release Notes Index
 
+- [`v0.22.0` — 2026-12-12 (idle servers unload their workspaces and compact after 5 minutes; at most 6 servers per machine hold a loaded workspace; ships v0.21.0)](v0.22.0.md)
+- [`v0.21.0` — 2026-12-12 (get_diagnostics summary: counts per diagnostic ID and severity instead of rows; never published, use v0.22.0)](v0.21.0.md)
 - [`v0.20.0` — 2026-12-11 (breaking: 21 MCP tools folded into 9, 68 to 55 tools; edits tidy usings and formatting; files keep their encoding and BOM)](v0.20.0.md)
 - [`v0.19.2` — 2026-12-11 (supersedes v0.19.1, which never reached NuGet; Windows publish fix; never released, use v0.20.0)](v0.19.2.md)
 - [`v0.19.1` — 2026-12-09 (tool results capped so a large response cannot disconnect the server; refactoring correctness fixes; not published to NuGet, use v0.19.2)](v0.19.1.md)

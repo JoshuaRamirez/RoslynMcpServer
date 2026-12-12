@@ -225,6 +225,19 @@ public sealed class GetDiagnosticsOperation : QueryOperationBase<GetDiagnosticsP
         }
 
         var totalCount = diagnostics.Count;
+
+        // summary: counts over every matching diagnostic instead of rows; offset / maxResults do not apply.
+        if (@params.Summary == true)
+        {
+            return QueryResult<GetDiagnosticsResult>.Succeeded(operationId, new GetDiagnosticsResult
+            {
+                Diagnostics = Array.Empty<DiagnosticInfo>(),
+                TotalCount = totalCount,
+                Summary = BuildSummary(diagnostics),
+                SeverityCounts = CountSeverities(diagnostics)
+            });
+        }
+
         var offset = Math.Min(@params.Offset ?? 0, totalCount);
         IEnumerable<DiagnosticInfo> page = diagnostics.Skip(offset);
         if (@params.MaxResults.HasValue)
@@ -257,6 +270,54 @@ public sealed class GetDiagnosticsOperation : QueryOperationBase<GetDiagnosticsP
 
         return QueryResult<GetDiagnosticsResult>.Succeeded(operationId, result);
     }
+
+    private static List<DiagnosticIdSummary> BuildSummary(List<DiagnosticInfo> diagnostics)
+    {
+        return diagnostics
+            .GroupBy(d => d.Id, StringComparer.Ordinal)
+            .Select(group =>
+            {
+                var first = group.First();
+                return new DiagnosticIdSummary
+                {
+                    Id = group.Key,
+                    Severity = group.Select(d => d.Severity).MaxBy(SeverityRank)!,
+                    Count = group.Count(),
+                    FileCount = group
+                        .Where(d => d.File != null)
+                        .Select(d => d.File!)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Count(),
+                    Message = first.Message,
+                    File = first.File,
+                    Line = first.File == null ? null : first.Line,
+                    Column = first.File == null ? null : first.Column
+                };
+            })
+            .OrderByDescending(entry => entry.Count)
+            .ThenBy(entry => entry.Id, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static DiagnosticSeverityCounts CountSeverities(List<DiagnosticInfo> diagnostics)
+    {
+        int Count(DiagnosticSeverity severity)
+        {
+            var name = severity.ToString();
+            return diagnostics.Count(d => string.Equals(d.Severity, name, StringComparison.Ordinal));
+        }
+
+        return new DiagnosticSeverityCounts
+        {
+            Error = Count(DiagnosticSeverity.Error),
+            Warning = Count(DiagnosticSeverity.Warning),
+            Info = Count(DiagnosticSeverity.Info),
+            Hidden = Count(DiagnosticSeverity.Hidden)
+        };
+    }
+
+    private static int SeverityRank(string severity) =>
+        Enum.TryParse<DiagnosticSeverity>(severity, out var parsed) ? (int)parsed : -1;
 
     private static HashSet<string>? BuildIdFilter(IReadOnlyList<string>? diagnosticIds)
     {

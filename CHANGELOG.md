@@ -6,12 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-12
+
+Idle servers give their memory back. v0.21.0 was merged but never published to NuGet.org; v0.22.0 also ships everything listed under 0.21.0 below.
+
 ### Fixed
 
 - **Idle servers no longer hold gigabytes of memory.** Each Claude Code session starts its own `roslyn-mcp`, and an idle one kept about 1 GB after a single call on a large solution; on 11 Dec 2026, 38 idle servers held 51.9 GB together and froze a 128 GB Mac. The server now gives its memory back while idle:
-  - After 5 minutes with no tool call (`ROSLYN_MCP_IDLE_UNLOAD_MINUTES`, `0` turns it off) it unloads its warm solution sessions and runs a compacting collection of every generation, including the large object heap. The process keeps running, so the session keeps its tools; the next tool call loads the solution again from the `solutionPath` it carries.
+  - After 5 minutes with no tool call (`ROSLYN_MCP_IDLE_UNLOAD_MINUTES`, `0` turns it off) it unloads its warm solution sessions and runs a compacting collection of every generation, including the large object heap. The process keeps running, so the session keeps its tools; the next tool call loads the solution again from the `solutionPath` it carries. Measured on a 230,000-line solution: 990 MB idle before this change (it never dropped); 1,009 MB after the call and 419 to 434 MB once the unload fires.
   - At most 6 servers on the machine hold a loaded workspace at once (`ROSLYN_MCP_MAX_LOADED_SERVERS`, `0` turns the cap off). Each holder keeps a lease file in `~/.local/state/roslyn-mcp/leases` (`ROSLYN_MCP_LEASE_DIR` overrides it); a server about to load past the cap asks the least recently used live holder to unload, and that holder does so on its next idle check (within 30 seconds). Leases of exited processes are ignored and removed.
   - The server runs with workstation, non-concurrent garbage collection and `System.GC.ConserveMemory` 7.
+
+## [0.21.0] - 2026-12-12
+
+`get_diagnostics` can count instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `get_diagnostics` takes `summary` (CLI `get-diagnostics --summary`, default `false`) (#3700). With `summary: true` the result has no rows (`diagnostics` is empty). Instead, `summary` has one entry per diagnostic ID: `id`, `severity` (the most severe one seen for that ID), `count`, `fileCount` (distinct source files), and the first matching diagnostic's `message`, `file`, `line` and `column`. Entries are sorted most frequent first, ties by ID. `severityCounts` gives the number of `error`, `warning`, `info` and `hidden` diagnostics. Both cover every diagnostic that passes the filters, and `totalCount` is their number. `offset` and `maxResults` do not apply, so the default cap of 500 rows cannot hide anything from the counts. Every filter (`severityFilter`, `diagnosticIds`, `excludeDiagnosticIds`, `sourceFile`, `projectPath`, `messageFilter` and the site filters) still applies. Without `summary`, or with `false`, the result is unchanged and the new fields are left out of the JSON. Use it to triage a solution with thousands of diagnostics in one small call, then ask for the rows of one ID with `diagnosticIds`.
 
 ## [0.20.0] - 2026-12-11
 
