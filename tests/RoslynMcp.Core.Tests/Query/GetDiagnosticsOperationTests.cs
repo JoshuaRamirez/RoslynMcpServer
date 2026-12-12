@@ -4143,6 +4143,170 @@ public class GetDiagnosticsOperationTests
     #endregion
 
 
+    #region summary
+
+    private const string SummarySource = """
+        #warning One
+        #warning Two
+        #warning Three
+        class C
+        {
+            void M()
+            {
+                int unused;
+                int bad = "s";
+            }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task Summary_GroupsMatchesById_MostFrequentFirst_WithSeverityCounts()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SummarySource);
+        var operation = new GetDiagnosticsOperation(workspace.Context);
+
+        var full = await operation.ExecuteAsync(new GetDiagnosticsParams { SeverityFilter = "Warning" });
+        Assert.True(full.Success);
+        Assert.NotNull(full.Data);
+
+        var result = await operation.ExecuteAsync(new GetDiagnosticsParams { SeverityFilter = "Warning", Summary = true });
+
+        Assert.True(result.Success);
+        var data = result.Data!;
+        Assert.Empty(data.Diagnostics);
+        Assert.False(data.Truncated);
+        Assert.Null(data.Note);
+        Assert.Equal(full.Data.TotalCount, data.TotalCount);
+        Assert.NotNull(data.Summary);
+        Assert.NotNull(data.SeverityCounts);
+
+        // Every ID in the full list appears once, with its full count.
+        var expectedIds = full.Data.Diagnostics.Select(d => d.Id).Distinct().OrderBy(id => id, StringComparer.Ordinal).ToList();
+        Assert.Equal(expectedIds, data.Summary.Select(e => e.Id).OrderBy(id => id, StringComparer.Ordinal).ToList());
+        foreach (var entry in data.Summary)
+            Assert.Equal(full.Data.Diagnostics.Count(d => d.Id == entry.Id), entry.Count);
+        Assert.Equal(data.TotalCount, data.Summary.Sum(e => e.Count));
+
+        // Most frequent first: the three #warning directives (CS1030).
+        var top = data.Summary[0];
+        Assert.Equal("CS1030", top.Id);
+        Assert.Equal(3, top.Count);
+        Assert.Equal(1, top.FileCount);
+        Assert.Equal("Warning", top.Severity);
+        Assert.Contains("One", top.Message, StringComparison.Ordinal);
+        Assert.Equal(workspace.SourcePath, top.File);
+        Assert.Equal(1, top.Line);
+        for (var i = 1; i < data.Summary.Count; i++)
+            Assert.True(data.Summary[i - 1].Count >= data.Summary[i].Count);
+
+        var error = Assert.Single(data.Summary, e => e.Id == "CS0029");
+        Assert.Equal("Error", error.Severity);
+        Assert.Equal(9, error.Line);
+
+        Assert.Equal(full.Data.Diagnostics.Count(d => d.Severity == "Error"), data.SeverityCounts.Error);
+        Assert.Equal(full.Data.Diagnostics.Count(d => d.Severity == "Warning"), data.SeverityCounts.Warning);
+        Assert.True(data.SeverityCounts.Error >= 1);
+        Assert.True(data.SeverityCounts.Warning >= 4);
+        Assert.Equal(0, data.SeverityCounts.Info);
+        Assert.Equal(0, data.SeverityCounts.Hidden);
+    }
+
+    [SkippableFact]
+    public async Task Summary_AppliesFilters_ButNotOffsetOrMaxResults()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SummarySource);
+        var operation = new GetDiagnosticsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GetDiagnosticsParams
+        {
+            SeverityFilter = "Warning",
+            DiagnosticIds = ["cs1030"],
+            Offset = 2,
+            MaxResults = 1,
+            Summary = true
+        });
+
+        Assert.True(result.Success);
+        var data = result.Data!;
+        Assert.Empty(data.Diagnostics);
+        Assert.Equal(3, data.TotalCount);
+        Assert.Equal(0, data.Offset);
+        Assert.False(data.Truncated);
+        Assert.Null(data.Note);
+        var entry = Assert.Single(data.Summary!);
+        Assert.Equal("CS1030", entry.Id);
+        Assert.Equal(3, entry.Count);
+        Assert.Equal(0, data.SeverityCounts!.Error);
+        Assert.Equal(3, data.SeverityCounts.Warning);
+    }
+
+    [SkippableFact]
+    public async Task Summary_FileCount_CountsDistinctFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            SummarySource,
+            extraFiles: new Dictionary<string, string> { ["Bar.cs"] = "#warning Four\nclass B {}\n" });
+        var operation = new GetDiagnosticsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GetDiagnosticsParams
+        {
+            DiagnosticIds = ["CS1030"],
+            Summary = true
+        });
+
+        Assert.True(result.Success);
+        var entry = Assert.Single(result.Data!.Summary!);
+        Assert.Equal(4, entry.Count);
+        Assert.Equal(2, entry.FileCount);
+        Assert.Equal(4, result.Data.TotalCount);
+    }
+
+    [SkippableFact]
+    public async Task Summary_NoMatches_ReturnsEmptySummaryAndZeroCounts()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SummarySource);
+        var operation = new GetDiagnosticsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GetDiagnosticsParams
+        {
+            DiagnosticIds = ["CS9999"],
+            Summary = true
+        });
+
+        Assert.True(result.Success);
+        var data = result.Data!;
+        Assert.Equal(0, data.TotalCount);
+        Assert.Empty(data.Diagnostics);
+        Assert.NotNull(data.Summary);
+        Assert.Empty(data.Summary);
+        Assert.Equal(0, data.SeverityCounts!.Error + data.SeverityCounts.Warning + data.SeverityCounts.Info + data.SeverityCounts.Hidden);
+    }
+
+    [SkippableFact]
+    public async Task Summary_OmittedOrFalse_KeepsRows_AndSerializesWithoutSummaryFields()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SummarySource);
+        var operation = new GetDiagnosticsOperation(workspace.Context);
+        var json = new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase };
+
+        foreach (var summary in new bool?[] { null, false })
+        {
+            var result = await operation.ExecuteAsync(new GetDiagnosticsParams { DiagnosticIds = ["CS1030"], Summary = summary });
+
+            Assert.True(result.Success);
+            var data = result.Data!;
+            Assert.Equal(3, data.Diagnostics.Count);
+            Assert.Null(data.Summary);
+            Assert.Null(data.SeverityCounts);
+
+            var text = System.Text.Json.JsonSerializer.Serialize(data, json);
+            Assert.DoesNotContain("\"summary\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"severityCounts\"", text, StringComparison.Ordinal);
+        }
+    }
+
+    #endregion
+
     private sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }

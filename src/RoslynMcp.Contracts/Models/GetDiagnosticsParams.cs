@@ -237,4 +237,13 @@ public sealed class GetDiagnosticsParams
     /// together with <see cref="MaxResults"/>. Applied after every filter. Omit for 0. Must be &gt;= 0.
     /// </summary>
     public int? Offset { get; init; }
+
+    /// <summary>
+    /// When <c>true</c>, return counts instead of rows: <see cref="GetDiagnosticsResult.Diagnostics"/> is
+    /// empty, <see cref="GetDiagnosticsResult.Summary"/> has one entry per diagnostic ID and
+    /// <see cref="GetDiagnosticsResult.SeverityCounts"/> counts each severity. Both are computed over every
+    /// diagnostic that passes the filters; <see cref="Offset"/> and <see cref="MaxResults"/> do not apply.
+    /// Omit or <c>false</c> for the usual list.
+    /// </summary>
+    public bool? Summary { get; init; }
 }
