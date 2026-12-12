@@ -62,45 +62,20 @@ public sealed class AddMissingUsingsOperation : RefactoringOperationBase<AddMiss
     }
 
     /// <summary>
-    /// Processes a single file to add missing using directives.
+    /// The namespaces whose using directives would resolve the file's unresolved type names (empty when none are
+    /// unresolved). Shared by the single-file path and the commit tidy.
     /// </summary>
-    private async Task<RefactoringResult> ExecuteSingleFileAsync(
-        Guid operationId,
-        string sourceFile,
-        bool preview,
+    internal static HashSet<string> FindNamespacesToAdd(
+        CompilationUnitSyntax root,
+        SemanticModel semanticModel,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(sourceFile);
-        var root = await document.GetSyntaxRootAsync(cancellationToken) as CompilationUnitSyntax;
-        var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
-
-        if (root == null || semanticModel == null)
-        {
-            throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
-        }
-
         // Find unresolved type names using defined diagnostic IDs
         var diagnostics = semanticModel.GetDiagnostics(cancellationToken: cancellationToken)
             .Where(d => d.Id == DiagnosticIds.TypeOrNamespaceNotFound ||
                         d.Id == DiagnosticIds.NameDoesNotExist ||
                         d.Id == DiagnosticIds.TypeOrNamespaceDoesNotExistInNamespace)
             .ToList();
-
-        if (diagnostics.Count == 0)
-        {
-            // No missing usings
-            return RefactoringResult.Succeeded(
-                operationId,
-                new FileChanges
-                {
-                    FilesModified = [],
-                    FilesCreated = [],
-                    FilesDeleted = []
-                },
-                null,
-                0,
-                0);
-        }
 
         // Find candidate namespaces for each unresolved symbol
         var namespacesToAdd = new HashSet<string>();
@@ -139,6 +114,29 @@ public sealed class AddMissingUsingsOperation : RefactoringOperationBase<AddMiss
                 namespacesToAdd.Add(best);
             }
         }
+
+        return namespacesToAdd;
+    }
+
+    /// <summary>
+    /// Processes a single file to add missing using directives.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteSingleFileAsync(
+        Guid operationId,
+        string sourceFile,
+        bool preview,
+        CancellationToken cancellationToken)
+    {
+        var document = GetDocumentOrThrow(sourceFile);
+        var root = await document.GetSyntaxRootAsync(cancellationToken) as CompilationUnitSyntax;
+        var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
+
+        if (root == null || semanticModel == null)
+        {
+            throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+        }
+
+        var namespacesToAdd = FindNamespacesToAdd(root, semanticModel, cancellationToken);
 
         if (namespacesToAdd.Count == 0)
         {
@@ -623,7 +621,7 @@ public sealed class AddMissingUsingsOperation : RefactoringOperationBase<AddMiss
     /// end-of-line trivia), so an LF-only file does not gain CRLF lines and end up with mixed line
     /// endings (#3087). CRLF only when the file has no line break at all.
     /// </summary>
-    private static SyntaxTrivia DetectEndOfLine(SyntaxNode root)
+    internal static SyntaxTrivia DetectEndOfLine(SyntaxNode root)
     {
         foreach (var trivia in root.DescendantTrivia(descendIntoTrivia: true))
         {

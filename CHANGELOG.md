@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- `tidy` on edit tools no longer reformats whole files. A `rename_symbol` used to sort every using, drop usings that were already unused and reformat lines the rename never touched. Now tidy compares each file with how it was before the edit: it formats only the lines the edit changed, removes only usings the edit made unused, adds the usings the edit needs, and sorts the usings only when the block was sorted before the edit. A created file is tidied whole, as before.
+
 ## [0.20.0] - 2026-12-11
 
 The MCP tool list is smaller and edits tidy themselves. This is a minor version because MCP tool names changed.

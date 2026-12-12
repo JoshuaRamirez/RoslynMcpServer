@@ -182,7 +182,7 @@ Config file locations:
 
 ## Available Tools
 
-55 tools. All take `solutionPath` (absolute `.sln`, `.slnx` or `.csproj`). Edit tools take `preview` (return the changes without writing) and `tidy` (default `true`: after the edit, add missing usings, remove unused usings, sort usings and format the changed files, in the same call; `false` leaves them as the edit wrote them). Tools with a mode argument (`mode`, `kind`, `action`, `from`, `isStatic`) serve several related operations; see the CHANGELOG for the names they replace.
+55 tools. All take `solutionPath` (absolute `.sln`, `.slnx` or `.csproj`). Edit tools take `preview` (return the changes without writing) and `tidy` (default `true`: after the edit, in the same call, add the usings the edit needs, remove the usings it made unused, sort the usings when they were sorted before, and format the lines the edit changed, leaving every other line as it was; `false` leaves them as the edit wrote them). Tools with a mode argument (`mode`, `kind`, `action`, `from`, `isStatic`) serve several related operations; see the CHANGELOG for the names they replace.
 
 ### Navigation and query
 
