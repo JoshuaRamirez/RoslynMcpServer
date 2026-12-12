@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class ExtractMethodTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Extract selected code into a new method. Automatically detects parameters and return values. sourceFile, startLine, startColumn, endLine, endColumn, and methodName are required when allFiles is omitted or false. allFiles: true walks every C# file and extracts every eligible contiguous ≥2-statement proper-subset run inside method/accessor/local-function blocks (method named from statement text; sourceFile optional when true; cannot be combined with startLine, startColumn, endLine, endColumn, or methodName). visibility / makeStatic / preview remain valid with allFiles where they apply (sites that cannot honor them are skipped).";
+        "Extract a selection into a new method; parameters and return values are detected. Single-site needs sourceFile, the selection range and methodName. allFiles applies to every eligible run of 2+ statements (naming each method from its text) and excludes the range and methodName; sites that cannot honor visibility or makeStatic are skipped.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,69 +43,23 @@ public sealed class ExtractMethodTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with startLine, startColumn, endLine, endColumn, or methodName.",
-                @default = false
-            },
-            startLine = new
-            {
-                type = "integer",
-                description = "1-based start line of selection. Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            startColumn = new
-            {
-                type = "integer",
-                description = "1-based start column of selection. Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endLine = new
-            {
-                type = "integer",
-                description = "1-based end line of selection. Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            endColumn = new
-            {
-                type = "integer",
-                description = "1-based end column of selection. Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name for the new method. Required when allFiles is false. Single-site only; cannot be combined with allFiles. When allFiles is true, each method is named from its statement text."
-            },
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            startLine = LineOf("selection start"),
+            startColumn = ColumnOf("selection start"),
+            endLine = LineOf("selection end"),
+            endColumn = ColumnOf("selection end"),
+            methodName = Str("New method name"),
             visibility = new
             {
                 type = "string",
-                description = "Visibility for the new method. Valid with allFiles.",
+                description = "New method's visibility",
                 @enum = new[] { "private", "internal", "protected", "public" },
                 @default = "private"
             },
-            makeStatic = new
-            {
-                type = "boolean",
-                description = "Force the method to be static (otherwise auto-detected). Valid with allFiles."
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            makeStatic = BoolFilter("Force static; omitted, detected"),
+            preview = Preview
         },
         oneOf = new object[]
         {

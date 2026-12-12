@@ -98,7 +98,7 @@ public class FormatDocumentToolTests
         var doc = JsonDocument.Parse(json);
         var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
         var description = sourceFile.GetProperty("description").GetString();
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("limits the walk", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -135,9 +135,12 @@ public class FormatDocumentToolTests
     }
 
     [Fact]
-    public void GetDefinition_Description_MentionsPreview()
+    public void GetDefinition_PreviewProperty_SaysNoWrite()
     {
-        Assert.Contains("preview", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        var json = JsonSerializer.Serialize(_tool.InputSchema);
+        var doc = JsonDocument.Parse(json);
+        var preview = doc.RootElement.GetProperty("properties").GetProperty("preview");
+        Assert.Contains("without writing", preview.GetProperty("description").GetString());
     }
 
     #endregion

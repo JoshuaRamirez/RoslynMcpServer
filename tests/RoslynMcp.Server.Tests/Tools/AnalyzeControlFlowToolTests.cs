@@ -7,21 +7,21 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for AnalyzeControlFlowTool.
+/// Unit tests for analyze_flow with kind control (served by AnalyzeControlFlowTool).
 /// </summary>
 public class AnalyzeControlFlowToolTests
 {
-    private readonly AnalyzeControlFlowTool _tool;
+    private readonly IToolHandler _tool;
 
     public AnalyzeControlFlowToolTests()
     {
-        _tool = new AnalyzeControlFlowTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.AnalyzeFlow(new ThrowingWorkspaceProvider()), "kind", "control");
     }
 
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("analyze_control_flow", _tool.Name);
+        Assert.Equal("analyze_flow", _tool.Name);
     }
 
     [Fact]
@@ -60,6 +60,7 @@ public class AnalyzeControlFlowToolTests
 
         Assert.Contains("solutionPath", requiredFields);
         Assert.Contains("sourceFile", requiredFields);
+        Assert.Contains("kind", requiredFields);
         Assert.Contains("startLine", requiredFields);
         Assert.Contains("endLine", requiredFields);
         Assert.DoesNotContain("startColumn", requiredFields);
@@ -76,6 +77,7 @@ public class AnalyzeControlFlowToolTests
 
         Assert.True(properties.TryGetProperty("solutionPath", out _));
         Assert.True(properties.TryGetProperty("sourceFile", out _));
+        Assert.True(properties.TryGetProperty("kind", out _));
         Assert.True(properties.TryGetProperty("startLine", out _));
         Assert.True(properties.TryGetProperty("endLine", out _));
         Assert.True(properties.TryGetProperty("startColumn", out _));
@@ -117,7 +119,7 @@ public class AnalyzeControlFlowToolTests
     {
         Assert.Contains("startColumn", _tool.Description, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("endColumn", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("whole-line", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("whole lines", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

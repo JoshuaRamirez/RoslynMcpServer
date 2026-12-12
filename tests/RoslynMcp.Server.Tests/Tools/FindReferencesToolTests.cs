@@ -7,17 +7,17 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for FindReferencesTool.
+/// Unit tests for the find_references tool in its default references mode, which runs FindReferencesTool.
 /// Tests tool definition and argument validation.
 /// </summary>
 public class FindReferencesToolTests
 {
-    private readonly FindReferencesTool _tool;
+    private readonly IToolHandler _tool;
 
     public FindReferencesToolTests()
     {
         // Fails loudly if workspace creation is attempted; argument validation is exercised via ExecuteAsync error paths.
-        _tool = new FindReferencesTool(new ThrowingWorkspaceProvider());
+        _tool = ConsolidatedTools.FindReferences(new ThrowingWorkspaceProvider());
     }
 
     #region GetDefinition Tests
@@ -96,6 +96,25 @@ public class FindReferencesToolTests
         Assert.True(properties.TryGetProperty("namespaceFilter", out _));
         Assert.True(properties.TryGetProperty("accessibilityFilter", out _));
         Assert.True(properties.TryGetProperty("nameFilter", out _));
+        Assert.True(properties.TryGetProperty("kindFilter", out _));
+        Assert.True(properties.TryGetProperty("staticFilter", out _));
+        Assert.True(properties.TryGetProperty("mode", out _));
+    }
+
+    [Fact]
+    public void GetDefinition_Mode_IsOptionalEnum_DefaultingToReferences()
+    {
+        var json = JsonSerializer.Serialize(_tool.InputSchema);
+        var doc = JsonDocument.Parse(json);
+        var mode = doc.RootElement.GetProperty("properties").GetProperty("mode");
+
+        Assert.Equal("string", mode.GetProperty("type").GetString());
+        var modes = mode.GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Equal(new[] { "references", "callers" }, modes);
+        Assert.Contains("references (default)", mode.GetProperty("description").GetString());
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("mode", required);
     }
 
     [Fact]
@@ -106,10 +125,11 @@ public class FindReferencesToolTests
         var includeDeclaration = doc.RootElement.GetProperty("properties").GetProperty("includeDeclaration");
 
         Assert.Equal("boolean", includeDeclaration.GetProperty("type").GetString());
+        Assert.True(includeDeclaration.GetProperty("default").GetBoolean());
+        Assert.Contains("references mode", includeDeclaration.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("includeDeclaration", required);
-        Assert.Contains("includeDeclaration", _tool.Description);
     }
 
     [Fact]
@@ -120,10 +140,10 @@ public class FindReferencesToolTests
         var referenceFile = doc.RootElement.GetProperty("properties").GetProperty("referenceFile");
 
         Assert.Equal("string", referenceFile.GetProperty("type").GetString());
+        Assert.Contains("only sites in that file", referenceFile.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("referenceFile", required);
-        Assert.Contains("referenceFile", _tool.Description);
     }
 
     [Fact]
@@ -139,7 +159,6 @@ public class FindReferencesToolTests
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("projectPath", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("projectPath", _tool.Description);
     }
 
     [Fact]
@@ -150,13 +169,10 @@ public class FindReferencesToolTests
         var namespaceFilter = doc.RootElement.GetProperty("properties").GetProperty("namespaceFilter");
 
         Assert.Equal("string", namespaceFilter.GetProperty("type").GetString());
-        Assert.Contains("nested inside it", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("reference site", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols namespaceFilter", namespaceFilter.GetProperty("description").GetString());
+        Assert.Contains("nested in it", namespaceFilter.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("namespaceFilter", required);
-        Assert.Contains("namespaceFilter", _tool.Description);
     }
 
     [Fact]
@@ -167,13 +183,14 @@ public class FindReferencesToolTests
         var accessibilityFilter = doc.RootElement.GetProperty("properties").GetProperty("accessibilityFilter");
 
         Assert.Equal("string", accessibilityFilter.GetProperty("type").GetString());
-        Assert.Contains("DeclaredAccessibility", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("enclosing symbol", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("search_symbols", accessibilityFilter.GetProperty("description").GetString());
+        Assert.Contains("declared accessibility", accessibilityFilter.GetProperty("description").GetString());
+        var values = accessibilityFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Contains("public", values);
+        Assert.Contains("protected internal", values);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("accessibilityFilter", required);
-        Assert.Contains("accessibilityFilter", _tool.Description);
+        Assert.Contains("enclosing member", _tool.Description);
     }
 
     [Fact]
@@ -184,17 +201,11 @@ public class FindReferencesToolTests
         var nameFilter = doc.RootElement.GetProperty("properties").GetProperty("nameFilter");
 
         Assert.Equal("string", nameFilter.GetProperty("type").GetString());
-        var description = nameFilter.GetProperty("description").GetString();
-        Assert.Contains("enclosing symbol", description);
-        Assert.Contains("case-insensitive", description);
-        Assert.Contains("get_type_hierarchy", description);
-        Assert.Contains("before maxResults", description);
+        Assert.Contains("case-insensitive", nameFilter.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("nameFilter", required);
-        Assert.Contains("nameFilter", _tool.Description);
-        Assert.Contains("nameFilter", doc.RootElement.GetProperty("properties").GetProperty("accessibilityFilter").GetProperty("description").GetString());
-        Assert.Contains("nameFilter", doc.RootElement.GetProperty("properties").GetProperty("namespaceFilter").GetProperty("description").GetString());
+        Assert.Contains("before maxResults", _tool.Description);
     }
 
     [Fact]
@@ -206,19 +217,13 @@ public class FindReferencesToolTests
         var kindFilter = properties.GetProperty("kindFilter");
 
         Assert.Equal("string", kindFilter.GetProperty("type").GetString());
-        var description = kindFilter.GetProperty("description").GetString();
-        Assert.Contains("enclosing symbol", description);
-        Assert.Contains("case-insensitive", description);
-        Assert.Contains("InvalidSymbolKind", description);
-        Assert.Contains("find_callers", description);
-        Assert.Contains("before maxResults", description);
+        Assert.Contains("symbol kind", kindFilter.GetProperty("description").GetString());
+        var kinds = kindFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Contains("Method", kinds);
+        Assert.Contains("Namespace", kinds);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("kindFilter", required);
-        Assert.Contains("kindFilter", _tool.Description);
-        Assert.Contains("kindFilter", properties.GetProperty("accessibilityFilter").GetProperty("description").GetString());
-        Assert.Contains("kindFilter", properties.GetProperty("namespaceFilter").GetProperty("description").GetString());
-        Assert.Contains("kindFilter", properties.GetProperty("nameFilter").GetProperty("description").GetString());
     }
 
     #endregion
@@ -276,6 +281,41 @@ public class FindReferencesToolTests
 
         // Assert
         Assert.True(result.IsError);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_UnknownMode_ReturnsDispatcherError()
+    {
+        var args = JsonDocument.Parse(@"{
+            ""solutionPath"": ""C:/test/test.sln"",
+            ""sourceFile"": ""C:/test/Lib/Target.cs"",
+            ""symbolName"": ""Run"",
+            ""mode"": ""usages""
+        }").RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        var text = GetResultText(result);
+        Assert.Contains("mode must be one of: references, callers.", text);
+        Assert.DoesNotContain("Workspace creation should not have been attempted", text);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ExplicitReferencesModeWithIncludeDeclaration_ReachesWorkspace()
+    {
+        var args = JsonDocument.Parse(@"{
+            ""solutionPath"": ""C:/test/test.sln"",
+            ""sourceFile"": ""C:/test/Lib/Target.cs"",
+            ""symbolName"": ""Run"",
+            ""mode"": ""references"",
+            ""includeDeclaration"": false
+        }").RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        Assert.Contains("Workspace creation should not have been attempted", GetResultText(result));
     }
 
     [Fact]

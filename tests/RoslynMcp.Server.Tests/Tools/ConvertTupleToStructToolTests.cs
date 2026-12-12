@@ -7,17 +7,17 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for ConvertTupleToStructTool.
+/// Unit tests for convert_to_named_type with from = tuple (served by ConvertTupleToStructTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class ConvertTupleToStructToolTests
 {
-    private readonly ConvertTupleToStructTool _tool;
+    private readonly IToolHandler _tool;
 
     public ConvertTupleToStructToolTests()
     {
         // Fails loudly if workspace creation is attempted; argument validation is exercised via ExecuteAsync error paths.
-        _tool = new ConvertTupleToStructTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.ConvertToNamedType(new ThrowingWorkspaceProvider()), "from", "tuple");
     }
 
     #region GetDefinition Tests
@@ -25,7 +25,7 @@ public class ConvertTupleToStructToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("convert_tuple_to_struct", _tool.Name);
+        Assert.Equal("convert_to_named_type", _tool.Name);
     }
 
     [Fact]
@@ -64,6 +64,7 @@ public class ConvertTupleToStructToolTests
 
         Assert.Contains("solutionPath", requiredFields);
         Assert.Contains("sourceFile", requiredFields);
+        Assert.Contains("from", requiredFields);
         Assert.Contains("line", requiredFields);
         Assert.Contains("newTypeName", requiredFields);
     }
@@ -83,23 +84,21 @@ public class ConvertTupleToStructToolTests
         Assert.True(properties.TryGetProperty("column", out _));
         Assert.True(properties.TryGetProperty("asRecord", out _));
         Assert.True(properties.TryGetProperty("preview", out _));
+        Assert.True(properties.TryGetProperty("from", out var from));
+        Assert.Contains("tuple", from.GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
 
         var asRecord = properties.GetProperty("asRecord");
         Assert.Equal("boolean", asRecord.GetProperty("type").GetString());
 
         var column = properties.GetProperty("column");
         Assert.Equal("integer", column.GetProperty("type").GetString());
-        Assert.Contains("covers that column", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("exclusive-end", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("line pick", column.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Contains("creation expression", column.GetProperty("description").GetString(), StringComparison.Ordinal);
     }
 
     [Fact]
-    public void GetDefinition_DescriptionMentionsExclusiveEndColumn()
+    public void GetDefinition_DescriptionMentionsTupleToStruct()
     {
-        Assert.Contains("covers that column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("exclusive-end", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line pick", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("tuple (to a struct)", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     #endregion

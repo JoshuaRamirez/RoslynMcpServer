@@ -88,18 +88,8 @@ public class SimplifyNameToolTests
 
         var column = properties.GetProperty("column");
         Assert.Equal("integer", column.GetProperty("type").GetString());
-        Assert.Contains("covers that column", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("exclusive-end", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("SpanStart", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("required-line", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void GetDefinition_DescriptionMentionsExclusiveEndColumn()
-    {
-        Assert.Contains("covers that column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("exclusive-end", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("SpanStart", _tool.Description, StringComparison.Ordinal);
+        Assert.Equal(1, column.GetProperty("minimum").GetInt32());
+        Assert.Contains("1-based", column.GetProperty("description").GetString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -122,26 +112,14 @@ public class SimplifyNameToolTests
         var doc = JsonDocument.Parse(json);
         var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
         var description = sourceFile.GetProperty("description").GetString();
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void GetDefinition_AllFilesProperty_MentionsOptionalSourceFile()
-    {
-        var schema = _tool.InputSchema;
-        var json = JsonSerializer.Serialize(schema);
-        var doc = JsonDocument.Parse(json);
-        var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("limits the walk", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void GetDefinition_Description_MentionsAllFilesOptionalSourceFile()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Without allFiles, give sourceFile", _tool.Description);
+        Assert.Contains("excludes scope location", _tool.Description);
     }
 
     [Fact]

@@ -33,9 +33,7 @@ public class MoveTypeToNamespaceToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("omitted-line", _tool.Description);
+        Assert.Contains("ambiguous", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -112,19 +110,13 @@ public class MoveTypeToNamespaceToolTests
 
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("symbolName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void GetDefinition_DescriptionMentionsAllFiles()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile and symbolName are required", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes symbolName, line and column", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("Single-site needs sourceFile and symbolName", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -177,7 +169,6 @@ public class MoveTypeToNamespaceToolTests
     public void GetDefinition_Description_MentionsColumn()
     {
         Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("omitted-line", _tool.Description);
     }
 
     #endregion

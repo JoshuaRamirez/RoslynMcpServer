@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Convert;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class ConvertPropertyTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Convert a C# property between auto-property and full property with backing field. column (optional) picks the smallest property whose identifier or declaration span covers that column on the given line. Omitted keeps today's propertyName and/or line start-line pick. Preview describes the rewrite and writes nothing. allFiles: true walks every C# file and converts every distinct eligible property (sourceFile optional when true to limit the walk; cannot be combined with propertyName, line, or column).";
+        "Convert a property between auto-property and full property with a backing field. Without allFiles, give sourceFile and propertyName or line; line/column pick among matches. allFiles applies to every distinct eligible property and excludes propertyName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,50 +43,14 @@ public sealed class ConvertPropertyTool : IToolHandler
         required = new[] { "solutionPath", "direction" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. When allFiles is true, optional — supply to limit the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional (omit to walk the whole solution; supply to limit the walk to that one file). Cannot be combined with propertyName, line, or column.",
-                @default = false
-            },
-            direction = new
-            {
-                type = "string",
-                description = "Conversion direction: 'ToFullProperty' or 'ToAutoProperty'"
-            },
-            propertyName = new
-            {
-                type = "string",
-                description = "Name of the property to convert. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number for disambiguation if multiple properties have the same name (1-based). Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set, selects the smallest property whose identifier or declaration span covers that column on the given line. Omitted keeps today's propertyName and/or line start-line pick. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            direction = Str("ToFullProperty or ToAutoProperty"),
+            propertyName = Str("Property to convert"),
+            line = Line,
+            column = Column,
+            preview = Preview
         },
         additionalProperties = false
     };

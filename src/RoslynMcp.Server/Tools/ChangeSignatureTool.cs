@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Signature;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class ChangeSignatureTool : IToolHandler
     public string Name => "change_signature";
 
     /// <inheritdoc />
-    public string Description => "Add, remove, or reorder method parameters and update all call sites. column (optional) picks the smallest method whose identifier or declaration span covers that column; omitted keeps today's methodName and/or line start-line pick. allFiles: true walks every C# file and applies the same parameters list to every eligible method (sourceFile optional when true; cannot be combined with methodName, line, or column; parameters remains required).";
+    public string Description => "Add, remove or reorder a method's parameters and update all call sites. Without allFiles, sourceFile is required; allFiles applies the same parameters to every eligible method and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,37 +42,12 @@ public sealed class ChangeSignatureTool : IToolHandler
         required = new[] { "solutionPath", "parameters" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the method. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "When true, walk every C# document (or the optional single sourceFile) and apply parameters to every eligible method. Cannot be combined with methodName, line, or column. Default false.",
-                @default = false
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method to modify. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number for disambiguation if multiple methods have the same name (1-based). Single-site only; cannot be combined with allFiles."
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set, selects the smallest method whose identifier or declaration span covers that column. Omitted keeps today's MethodName and/or Line start-line pick. Single-site only; cannot be combined with allFiles."
-            },
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method to change"),
+            line = Line,
+            column = Column,
             parameters = new
             {
                 type = "array",
@@ -116,12 +92,7 @@ public sealed class ChangeSignatureTool : IToolHandler
                 },
                 description = "Parameter changes to apply"
             },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying. Valid with allFiles.",
-                @default = false
-            }
+            preview = Preview
         },
         additionalProperties = false
     };

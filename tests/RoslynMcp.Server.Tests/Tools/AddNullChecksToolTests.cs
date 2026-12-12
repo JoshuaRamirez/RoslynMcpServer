@@ -102,12 +102,6 @@ public class AddNullChecksToolTests
 
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("methodName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -118,15 +112,14 @@ public class AddNullChecksToolTests
         var doc = JsonDocument.Parse(json);
         var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
         var description = sourceFile.GetProperty("description").GetString();
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("limits the walk", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void GetDefinition_DescriptionMentionsAllFiles()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes methodName, line and column", _tool.Description);
+        Assert.Contains("Without allFiles, give sourceFile", _tool.Description);
     }
 
     #endregion

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class IntroduceParameterTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Promote a local variable to a method parameter and update all call sites. column (optional) picks the matching local whose identifier or declaration span covers that 1-based column when set with line (identifier preferred, then smallest covering declarator); omitted keeps today's start-line equality on the local declaration statement, then variableName FirstOrDefault; a continuation-line identifier is eligible when column is set — do not require the declaration statement to start on line. allFiles: true walks every C# file and promotes every eligible local (sourceFile optional when true; cannot be combined with variableName, line, or column).";
+        "Promote a local variable to a parameter of its method and update every call site. Single-site needs sourceFile and line; variableName or column picks the local, and with column the line may be a continuation line. allFiles promotes every eligible local and excludes variableName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,45 +43,13 @@ public sealed class IntroduceParameterTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. When allFiles is true, optional and limits the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional. Cannot be combined with variableName, line, or column.",
-                @default = false
-            },
-            variableName = new
-            {
-                type = "string",
-                description = "Name of the local variable to promote to a parameter. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number where the variable is declared. Required when allFiles is false. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set with line, selects the matching local whose identifier or declaration span covers that column (identifier preferred, then smallest covering declarator). A continuation-line identifier is eligible — do not require the declaration statement to start on line. Omitted keeps today's start-line equality on the local declaration statement, then variableName FirstOrDefault. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            variableName = Str("Local to promote"),
+            line = LineOf("the local's declaration"),
+            column = Column,
+            preview = Preview
         },
         additionalProperties = false
     };

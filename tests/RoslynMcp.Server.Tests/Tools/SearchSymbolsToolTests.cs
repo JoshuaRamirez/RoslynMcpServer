@@ -109,7 +109,30 @@ public class SearchSymbolsToolTests
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("projectPath", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("projectPath", _tool.Description);
+    }
+
+    [Fact]
+    public void GetDefinition_DescriptionStatesSharedFilterRules()
+    {
+        Assert.Contains("metadata symbols are never returned", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("AND", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("before maxResults", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("drops namespaces", _tool.Description, StringComparison.Ordinal);
+        Assert.True(_tool.Description.Length < 600);
+    }
+
+    [Fact]
+    public void GetDefinition_KindFilter_EnumRejectsLocalAndParameter()
+    {
+        var json = JsonSerializer.Serialize(_tool.InputSchema);
+        var doc = JsonDocument.Parse(json);
+        var kinds = doc.RootElement.GetProperty("properties").GetProperty("kindFilter")
+            .GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+
+        Assert.Contains("Method", kinds);
+        Assert.Contains("Namespace", kinds);
+        Assert.DoesNotContain("Local", kinds);
+        Assert.DoesNotContain("Parameter", kinds);
     }
 
     [Fact]
@@ -122,12 +145,12 @@ public class SearchSymbolsToolTests
         Assert.Equal("string", accessibilityFilter.GetProperty("type").GetString());
         var description = accessibilityFilter.GetProperty("description").GetString();
         Assert.False(string.IsNullOrWhiteSpace(description));
-        Assert.Contains("protected internal", description);
-        Assert.Contains("private protected", description);
+        var values = accessibilityFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Contains("protected internal", values);
+        Assert.Contains("private protected", values);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("accessibilityFilter", required);
-        Assert.Contains("accessibilityFilter", _tool.Description);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
     }
 
@@ -143,7 +166,6 @@ public class SearchSymbolsToolTests
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("namespaceFilter", required);
-        Assert.Contains("namespaceFilter", _tool.Description);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
     }
 
@@ -159,7 +181,7 @@ public class SearchSymbolsToolTests
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("exactMatch", required);
-        Assert.Contains("exactMatch", _tool.Description);
+        Assert.False(exactMatch.TryGetProperty("default", out _));
     }
 
     [Fact]
@@ -174,7 +196,7 @@ public class SearchSymbolsToolTests
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("caseSensitive", required);
-        Assert.Contains("caseSensitive", _tool.Description);
+        Assert.False(caseSensitive.TryGetProperty("default", out _));
     }
 
     [Fact]
@@ -504,27 +526,6 @@ public class SearchSymbolsToolTests
         Assert.Contains("abstractFilter", _tool.Description, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void GetDefinition_AbstractFilter_DocumentsSourceOnlyPeerDifferencesAndCliRules()
-    {
-        var json = JsonSerializer.Serialize(_tool.InputSchema);
-        var doc = JsonDocument.Parse(json);
-        var schemaText = doc.RootElement.GetProperty("properties").GetProperty("abstractFilter")
-            .GetProperty("description").GetString();
-        Assert.NotNull(schemaText);
-
-        foreach (var text in new[] { schemaText, _tool.Description })
-        {
-            Assert.Contains("search_symbols never returns metadata symbols", text, StringComparison.Ordinal);
-            Assert.Contains("get_type_hierarchy judges only derived types", text, StringComparison.Ordinal);
-            Assert.Contains("find_implementations judges only implementers", text, StringComparison.Ordinal);
-            Assert.Contains("a static class is static but not abstract", text, StringComparison.Ordinal);
-            Assert.Contains("abstract indexers and static abstract operators are never returned", text, StringComparison.Ordinal);
-            Assert.Contains("CLI: bare --abstract-filter = true", text, StringComparison.Ordinal);
-            Assert.DoesNotContain("Same IsAbstract test", text, StringComparison.OrdinalIgnoreCase);
-        }
-    }
-
     [Theory]
     [InlineData("\"yes\"")]
     [InlineData("\"true\"")]
@@ -582,45 +583,9 @@ public class SearchSymbolsToolTests
     }
 
     [Fact]
-    public void GetDefinition_SealedFilter_DocumentsEdgeKindsAndCliRules()
+    public void GetDefinition_Description_StatesKindsNotSearched()
     {
-        var json = JsonSerializer.Serialize(_tool.InputSchema);
-        var doc = JsonDocument.Parse(json);
-        var schemaText = doc.RootElement.GetProperty("properties").GetProperty("sealedFilter")
-            .GetProperty("description").GetString();
-        Assert.NotNull(schemaText);
-
-        foreach (var text in new[] { schemaText, _tool.Description })
-        {
-            Assert.Contains("ISymbol.IsSealed", text, StringComparison.Ordinal);
-            Assert.Contains("a static class is static but not sealed", text, StringComparison.Ordinal);
-            Assert.Contains("a struct is sealed but its members are not", text, StringComparison.Ordinal);
-            Assert.Contains("a metadata name such as String gives an empty result for every sealedFilter value", text, StringComparison.Ordinal);
-            Assert.Contains("CLI: bare --sealed-filter = true", text, StringComparison.Ordinal);
-        }
-    }
-
-    [Fact]
-    public void GetDefinition_SealedFilter_DocumentsCliCaseRuleSymbolKindsAndPeerDifferences()
-    {
-        var json = JsonSerializer.Serialize(_tool.InputSchema);
-        var doc = JsonDocument.Parse(json);
-        var schemaText = doc.RootElement.GetProperty("properties").GetProperty("sealedFilter")
-            .GetProperty("description").GetString();
-        Assert.NotNull(schemaText);
-
-        foreach (var text in new[] { schemaText, _tool.Description })
-        {
-            Assert.Contains("a value other than true/false (case-insensitive) is rejected", text, StringComparison.Ordinal);
-            Assert.Contains("search_symbols never returns indexers (so a sealed override indexer is never returned), operators and conversion operators, accessors, constructors, or explicit interface implementations", text, StringComparison.Ordinal);
-            Assert.Contains("a finalizer is returned (as an instance method named Finalize) and counts as unsealed", text, StringComparison.Ordinal);
-            Assert.Contains("sealedFilter exists only on search_symbols and get_symbol_info (which filters only one target's Members); get_document_outline, get_type_hierarchy and find_implementations have abstractFilter but no sealedFilter, and all of them also have staticFilter except get_type_hierarchy", text, StringComparison.Ordinal);
-            Assert.Contains("interfaces and body-less interface members are abstract but not sealed; static classes are neither; structs, enums and delegates are sealed but not abstract", text, StringComparison.Ordinal);
-            Assert.Contains("search_symbols returns a flat, source-only list from GetSymbolsWithName, so there is no container rule (unlike get_document_outline) and no target-only member filtering (unlike get_symbol_info)", text, StringComparison.Ordinal);
-        }
-
-        // The sealedFilter text in the Description is the schema text, verbatim.
-        Assert.Contains(schemaText, _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("Operators, constructors, indexers, accessors and explicit interface implementations are not searched", _tool.Description, StringComparison.Ordinal);
     }
 
     [Theory]

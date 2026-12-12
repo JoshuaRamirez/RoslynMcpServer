@@ -7,16 +7,16 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for RemoveUnusedUsingsTool.
+/// Unit tests for organize_usings with only its removeUnused step on (formerly remove_unused_usings).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class RemoveUnusedUsingsToolTests
 {
-    private readonly RemoveUnusedUsingsTool _tool;
+    private readonly IToolHandler _tool;
 
     public RemoveUnusedUsingsToolTests()
     {
-        _tool = new RemoveUnusedUsingsTool(new ThrowingWorkspaceProvider());
+        _tool = FixedArgs.OrganizeUsingsStep(new ThrowingWorkspaceProvider(), add: false, removeUnused: true, sort: false);
     }
 
     #region GetDefinition Tests
@@ -24,7 +24,7 @@ public class RemoveUnusedUsingsToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("remove_unused_usings", _tool.Name);
+        Assert.Equal("organize_usings", _tool.Name);
     }
 
     [Fact]
@@ -85,17 +85,19 @@ public class RemoveUnusedUsingsToolTests
         // Assert - Optional properties
         Assert.True(properties.TryGetProperty("preview", out _));
         Assert.True(properties.TryGetProperty("allFiles", out _));
+        Assert.True(properties.TryGetProperty("removeUnused", out var removeUnused));
+        Assert.True(removeUnused.GetProperty("default").GetBoolean());
     }
 
     [Fact]
-    public void GetDefinition_SourceFileProperty_MentionsLimitWalkWhenAllFiles()
+    public void GetDefinition_SourceFileProperty_RequiredUnlessAllFiles()
     {
         var schema = _tool.InputSchema;
         var json = JsonSerializer.Serialize(schema);
         var doc = JsonDocument.Parse(json);
         var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
         var description = sourceFile.GetProperty("description").GetString();
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("required unless allFiles", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -106,14 +108,13 @@ public class RemoveUnusedUsingsToolTests
         var doc = JsonDocument.Parse(json);
         var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
         var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("only sourceFile if given", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void GetDefinition_Description_MentionsAllFilesOptionalSourceFile()
+    public void GetDefinition_Description_NamesRemoveUnusedStep()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("remove unused", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     #endregion

@@ -31,3 +31,19 @@ Authoritative catalog of every user-facing capability in `RoslynMcpServer` (`ros
 ## 4. Environment & Diagnostics (`1` Tool)
 
 - **Health Check (`1`)**: `diagnose`
+
+## 5. MCP Tool Surface (`Unreleased`, `55` Tools)
+
+Sections 2 and 3 list operations (the CLI keeps one command per operation). The MCP server serves them as 55 tools: these consolidated tools pick the operation by a mode argument.
+
+- `organize_usings` (`add`, `removeUnused`, `sort`): `add_missing_usings`, `remove_unused_usings`, `sort_usings`
+- `find_references` (`mode`: `references` | `callers`): `find_references`, `find_callers`
+- `inline_symbol` (`kind`: `variable` | `method` | `constant`): `inline_variable`, `inline_method`, `inline_constant`
+- `set_static` (`isStatic`): `make_static`, `make_non_static`
+- `edit_braces` (`action`: `add` | `remove`): `add_braces`, `remove_braces`
+- `analyze_flow` (`kind`: `control` | `data`): `analyze_control_flow`, `analyze_data_flow`
+- `convert_to_named_type` (`from`: `anonymous` | `tuple`): `convert_anonymous_to_class`, `convert_tuple_to_struct`
+- `convert_statement` (`kind`: `foreach_to_linq` | `interpolated_string` | `pattern_matching` | `invert_if`): `convert_foreach_linq`, `convert_to_interpolated_string`, `convert_to_pattern_matching`, `invert_if`
+- `implement_members` (`kind`: `interface` | `abstract`): `implement_interface`, `implement_abstract`
+
+Every edit and rename tool takes `tidy` (default `true`): after the edit, add missing usings, remove unused usings, sort usings and format the changed files in the same call.

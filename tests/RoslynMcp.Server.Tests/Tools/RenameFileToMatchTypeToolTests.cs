@@ -33,8 +33,7 @@ public class RenameFileToMatchTypeToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("smallest type", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("column (smallest type", _tool.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -89,10 +88,7 @@ public class RenameFileToMatchTypeToolTests
 
         var column = properties.GetProperty("column");
         Assert.Equal("integer", column.GetProperty("type").GetString());
-        Assert.Contains("smallest type", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("covers that column", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("optional line pick", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("omitted-line path", column.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Equal(1, column.GetProperty("minimum").GetInt32());
     }
 
     [Fact]
@@ -105,12 +101,6 @@ public class RenameFileToMatchTypeToolTests
 
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("typeName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -121,15 +111,14 @@ public class RenameFileToMatchTypeToolTests
         var doc = JsonDocument.Parse(json);
         var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
         var description = sourceFile.GetProperty("description").GetString();
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("limits the walk", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void GetDefinition_DescriptionMentionsAllFiles()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("allFiles applies to every", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("excludes typeName, line and column", _tool.Description, StringComparison.Ordinal);
     }
 
     #endregion

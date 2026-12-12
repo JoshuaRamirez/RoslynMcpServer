@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class AddNullChecksTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Add null-check statements to method or constructor parameters for non-nullable reference types. column (optional) picks the smallest method or constructor whose identifier or declaration span covers that column. Omitted keeps today's MethodName and optional Line start-line pick. style is throw (ArgumentNullException.ThrowIfNull) or guard (if-throw). Preview describes the rewrite and writes nothing. allFiles: true walks every C# file and adds checks to every eligible method or constructor with a block body (sourceFile optional when true to limit the walk; cannot be combined with methodName, line, or column).";
+        "Add null checks for the non-nullable reference-type parameters of a method or constructor. Without allFiles, give sourceFile and methodName; line/column pick among overloads. allFiles applies to every block-bodied method and constructor and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,50 +43,14 @@ public sealed class AddNullChecksTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the method. Required when allFiles is false. When allFiles is true, optional — supply to limit the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional (omit to walk the whole solution; supply to limit the walk to that one file). Cannot be combined with methodName, line, or column.",
-                @default = false
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method or constructor to add null checks to. Single-site only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation when multiple overloads exist. Single-site only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set, selects the smallest method or constructor whose identifier or declaration span covers that column. Omitted keeps today's MethodName and optional Line start-line pick. Single-site only; cannot be combined with allFiles."
-            },
-            style = new
-            {
-                type = "string",
-                description = "Null-check style: \"throw\" (ArgumentNullException.ThrowIfNull) or \"guard\" (if-throw)",
-                @enum = new[] { "throw", "guard" }
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method or constructor to add checks to"),
+            line = Line,
+            column = new { type = "integer", description = "1-based column on line, to pick among matches" },
+            style = Enum("throw: ArgumentNullException.ThrowIfNull; guard: if-throw", "throw", "guard"),
+            preview = Preview
         },
         additionalProperties = false
     };

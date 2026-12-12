@@ -45,8 +45,7 @@ public class ChangeSignatureToolTests
         var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("methodName", description!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes methodName", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

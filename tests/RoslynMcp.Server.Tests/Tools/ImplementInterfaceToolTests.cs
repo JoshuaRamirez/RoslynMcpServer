@@ -7,17 +7,17 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for ImplementInterfaceTool.
+/// Unit tests for implement_members with kind interface (backed by ImplementInterfaceTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class ImplementInterfaceToolTests
 {
-    private readonly ImplementInterfaceTool _tool;
+    private readonly IToolHandler _tool;
 
     public ImplementInterfaceToolTests()
     {
         // Fails loudly if workspace creation is attempted; argument validation is exercised via ExecuteAsync error paths.
-        _tool = new ImplementInterfaceTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.ImplementMembers(new ThrowingWorkspaceProvider()), "kind", "interface");
     }
 
     #region GetDefinition Tests
@@ -25,7 +25,7 @@ public class ImplementInterfaceToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("implement_interface", _tool.Name);
+        Assert.Equal("implement_members", _tool.Name);
     }
 
     [Fact]
@@ -67,6 +67,7 @@ public class ImplementInterfaceToolTests
 
         // Assert
         Assert.Contains("solutionPath", requiredFields);
+        Assert.Contains("kind", requiredFields);
         Assert.DoesNotContain("sourceFile", requiredFields);
         Assert.DoesNotContain("typeName", requiredFields);
         Assert.DoesNotContain("interfaceName", requiredFields);
@@ -84,6 +85,7 @@ public class ImplementInterfaceToolTests
 
         // Assert - Required properties
         Assert.True(properties.TryGetProperty("solutionPath", out _));
+        Assert.True(properties.TryGetProperty("kind", out _));
         Assert.True(properties.TryGetProperty("sourceFile", out _));
         Assert.True(properties.TryGetProperty("allFiles", out _));
         Assert.True(properties.TryGetProperty("typeName", out _));
@@ -111,19 +113,13 @@ public class ImplementInterfaceToolTests
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
         var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("typeName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("interfaceName", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("members", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("line", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("every eligible site", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void GetDefinition_DescriptionMentionsAllFiles()
+    public void GetDefinition_DescriptionNamesInterfaceKind()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("kind interface", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -146,7 +142,7 @@ public class ImplementInterfaceToolTests
         Assert.DoesNotContain("column", requiredFields);
         var description = line.GetProperty("description").GetString();
         Assert.Contains("1-based", description);
-        Assert.Contains("FirstOrDefault", description);
+        Assert.Contains("pick among matches", description);
     }
 
     [Fact]
@@ -168,21 +164,7 @@ public class ImplementInterfaceToolTests
         Assert.DoesNotContain("column", requiredFields);
         var description = column.GetProperty("description").GetString();
         Assert.Contains("1-based", description);
-        Assert.Contains("first-match", description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsLine()
-    {
-        Assert.Contains("line", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("FirstOrDefault", _tool.Description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsColumn()
-    {
-        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("first-match", _tool.Description);
+        Assert.Contains("pick among matches", description);
     }
 
     [Fact]
@@ -230,13 +212,7 @@ public class ImplementInterfaceToolTests
         Assert.False(replaceExisting.GetProperty("default").GetBoolean());
         Assert.DoesNotContain("replaceExisting", requiredFields);
         var description = replaceExisting.GetProperty("description").GetString();
-        Assert.Contains("Replace already-implemented", description);
-    }
-
-    [Fact]
-    public void GetDefinition_Description_MentionsReplaceExisting()
-    {
-        Assert.Contains("replaceExisting", _tool.Description);
+        Assert.Contains("already implemented", description);
     }
 
     #endregion

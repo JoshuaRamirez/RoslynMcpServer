@@ -7,16 +7,16 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for AddBracesTool.
+/// Unit tests for edit_braces with action add (served by AddBracesTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class AddBracesToolTests
 {
-    private readonly AddBracesTool _tool;
+    private readonly IToolHandler _tool;
 
     public AddBracesToolTests()
     {
-        _tool = new AddBracesTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.EditBraces(new ThrowingWorkspaceProvider()), "action", "add");
     }
 
     #region GetDefinition Tests
@@ -24,7 +24,7 @@ public class AddBracesToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("add_braces", _tool.Name);
+        Assert.Equal("edit_braces", _tool.Name);
     }
 
     [Fact]
@@ -62,12 +62,13 @@ public class AddBracesToolTests
         }
 
         Assert.Contains("solutionPath", requiredFields);
+        Assert.Contains("action", requiredFields);
         Assert.DoesNotContain("sourceFile", requiredFields);
         Assert.DoesNotContain("allFiles", requiredFields);
         Assert.DoesNotContain("line", requiredFields);
         Assert.DoesNotContain("scope", requiredFields);
         Assert.DoesNotContain("typeName", requiredFields);
-        Assert.Single(requiredFields);
+        Assert.Equal(2, requiredFields.Count);
     }
 
     [Fact]
@@ -80,6 +81,7 @@ public class AddBracesToolTests
 
         Assert.True(properties.TryGetProperty("solutionPath", out _));
         Assert.True(properties.TryGetProperty("sourceFile", out _));
+        Assert.True(properties.TryGetProperty("action", out _));
         Assert.True(properties.TryGetProperty("allFiles", out _));
         Assert.True(properties.TryGetProperty("line", out _));
         Assert.True(properties.TryGetProperty("column", out _));
@@ -90,18 +92,7 @@ public class AddBracesToolTests
 
         var column = properties.GetProperty("column");
         Assert.Equal("integer", column.GetProperty("type").GetString());
-        Assert.Contains("covers that column", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("exclusive-end", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("SpanStart", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-        Assert.Contains("required-line", column.GetProperty("description").GetString(), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void GetDefinition_DescriptionMentionsExclusiveEndColumn()
-    {
-        Assert.Contains("covers that column", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("exclusive-end", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("SpanStart", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("control keyword", column.GetProperty("description").GetString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -124,26 +115,26 @@ public class AddBracesToolTests
         var doc = JsonDocument.Parse(json);
         var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
         var description = sourceFile.GetProperty("description").GetString();
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("limits the walk", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void GetDefinition_AllFilesProperty_MentionsOptionalSourceFile()
+    public void GetDefinition_AllFilesProperty_MentionsEveryEligibleSite()
     {
         var schema = _tool.InputSchema;
         var json = JsonSerializer.Serialize(schema);
         var doc = JsonDocument.Parse(json);
         var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
         var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("limit the walk", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("every eligible site", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no single-site selectors", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void GetDefinition_Description_MentionsAllFilesOptionalSourceFile()
+    public void GetDefinition_Description_MentionsAddOrRemoveOnSingleStatementBodies()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Add or remove braces", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("single-statement bodies", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     #endregion

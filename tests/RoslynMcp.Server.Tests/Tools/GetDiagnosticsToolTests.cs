@@ -32,6 +32,16 @@ public class GetDiagnosticsToolTests
     }
 
     [Fact]
+    public void GetDefinition_Description_StatesSharedFilterRules()
+    {
+        Assert.Contains("site", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("AND", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("before maxResults", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("no source location never match", _tool.Description, StringComparison.Ordinal);
+        Assert.True(_tool.Description.Length < 600);
+    }
+
+    [Fact]
     public void GetDefinition_ReturnsCorrectSchema()
     {
         var schema = _tool.InputSchema;
@@ -93,7 +103,6 @@ public class GetDiagnosticsToolTests
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("diagnosticIds", required);
-        Assert.Contains("diagnosticIds", _tool.Description);
     }
 
     [Fact]
@@ -109,7 +118,7 @@ public class GetDiagnosticsToolTests
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("excludeDiagnosticIds", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("excludeDiagnosticIds", _tool.Description);
+        Assert.Contains("diagnosticIds", excludeDiagnosticIds.GetProperty("description").GetString());
     }
 
     [Fact]
@@ -125,7 +134,6 @@ public class GetDiagnosticsToolTests
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("projectPath", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("projectPath", _tool.Description);
     }
 
     [Fact]
@@ -136,15 +144,11 @@ public class GetDiagnosticsToolTests
         var namespaceFilter = doc.RootElement.GetProperty("properties").GetProperty("namespaceFilter");
 
         Assert.Equal("string", namespaceFilter.GetProperty("type").GetString());
-        Assert.Contains("nested inside it", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("diagnostic site", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("find_references", namespaceFilter.GetProperty("description").GetString());
-        Assert.Contains("before maxResults", namespaceFilter.GetProperty("description").GetString());
+        Assert.Contains("nested", namespaceFilter.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("namespaceFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("namespaceFilter", _tool.Description);
     }
 
     [Fact]
@@ -191,14 +195,12 @@ public class GetDiagnosticsToolTests
 
         Assert.Equal("string", messageFilter.GetProperty("type").GetString());
         var description = messageFilter.GetProperty("description").GetString();
-        Assert.Contains("case-insensitive substring", description);
-        Assert.Contains("nameFilter", description);
-        Assert.Contains("before maxResults", description);
+        Assert.Contains("contains", description);
+        Assert.Contains("case-insensitive", description);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("messageFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("messageFilter", _tool.Description);
     }
 
     [Fact]
@@ -245,16 +247,11 @@ public class GetDiagnosticsToolTests
 
         Assert.Equal("string", nameFilter.GetProperty("type").GetString());
         var description = nameFilter.GetProperty("description").GetString();
-        Assert.Contains("diagnostic site", description);
         Assert.Contains("case-insensitive", description);
-        Assert.Contains("ISymbol.Name", description);
-        Assert.Contains("find_references", description);
-        Assert.Contains("before maxResults", description);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("nameFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("nameFilter", _tool.Description);
     }
 
     [Fact]
@@ -299,17 +296,13 @@ public class GetDiagnosticsToolTests
         var kindFilter = doc.RootElement.GetProperty("properties").GetProperty("kindFilter");
 
         Assert.Equal("string", kindFilter.GetProperty("type").GetString());
-        var description = kindFilter.GetProperty("description").GetString();
-        Assert.Contains("SymbolKind", description);
-        Assert.Contains("diagnostic site", description);
-        Assert.Contains("find_references", description);
-        Assert.Contains("before maxResults", description);
-        Assert.Contains("InvalidSymbolKind", description);
+        var kinds = kindFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Contains("Method", kinds);
+        Assert.Contains("Field", kinds);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("kindFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("kindFilter", _tool.Description);
     }
 
     [Fact]
@@ -354,16 +347,13 @@ public class GetDiagnosticsToolTests
         var accessibilityFilter = doc.RootElement.GetProperty("properties").GetProperty("accessibilityFilter");
 
         Assert.Equal("string", accessibilityFilter.GetProperty("type").GetString());
-        Assert.Contains("DeclaredAccessibility", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("diagnostic site", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("find_references", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("before maxResults", accessibilityFilter.GetProperty("description").GetString());
-        Assert.Contains("InvalidVisibility", accessibilityFilter.GetProperty("description").GetString());
+        var values = accessibilityFilter.GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Contains("private protected", values);
+        Assert.Contains("exactly", accessibilityFilter.GetProperty("description").GetString());
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("accessibilityFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("accessibilityFilter", _tool.Description);
     }
 
     [Fact]
@@ -403,19 +393,12 @@ public class GetDiagnosticsToolTests
 
         Assert.Equal("boolean", staticFilter.GetProperty("type").GetString());
         var description = staticFilter.GetProperty("description").GetString();
-        Assert.Contains("diagnostic site", description);
-        Assert.Contains("IsStatic", description);
-        Assert.Contains("find_references", description);
-        Assert.Contains("find_callers", description);
-        Assert.Contains("find_implementations", description);
-        Assert.Contains("before maxResults", description);
-        Assert.Contains("INTERNAL_ERROR", description);
-        Assert.Contains("never match either value", description);
+        Assert.Contains("static", description);
+        Assert.Contains("instance", description);
 
         var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
         Assert.DoesNotContain("staticFilter", required);
         Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
-        Assert.Contains("staticFilter", _tool.Description);
     }
 
     [Theory]
