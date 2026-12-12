@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- Every tool that writes a changed file back to disk (`rename_symbol`, `add_parameter`, `format_document`, `roslyn_transaction` and the rest) added a UTF-8 byte order mark to source files that had none, so a one-line edit showed up as a change to the first line of every touched file. Files now keep their original encoding and BOM: a file without a BOM is written as UTF-8 without one, a file with a UTF-8, UTF-16 or UTF-32 BOM keeps that encoding and BOM, and a new file (for example from `move_type_to_file`) is written as UTF-8 without a BOM. Project files rewritten by `rename_file_to_match_type`, `rename_namespace`, `move_type_to_namespace`, `extract_interface` and `extract_base_class` likewise keep their BOM instead of losing it.
+
 ## [0.19.2] - 2026-12-11
 
 v0.19.1 was tagged and released on GitHub, but its NuGet publish failed, so its packages never reached NuGet.org. v0.19.2 supersedes it and ships everything listed under 0.19.1 below.

@@ -183,7 +183,7 @@ public sealed class RenameFileToMatchTypeOperation : RefactoringOperationBase<Re
         {
             try
             {
-                File.WriteAllText(projectPath, updatedProjectText);
+                TextFileEncoding.WriteAllText(projectPath, updatedProjectText);
             }
             catch (IOException ex)
             {
@@ -394,7 +394,7 @@ public sealed class RenameFileToMatchTypeOperation : RefactoringOperationBase<Re
         {
             try
             {
-                File.WriteAllText(projectPath, updatedProjectText);
+                TextFileEncoding.WriteAllText(projectPath, updatedProjectText);
                 filesModified.Add(projectPath);
             }
             catch (IOException ex)

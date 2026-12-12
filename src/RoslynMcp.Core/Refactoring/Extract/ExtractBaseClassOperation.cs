@@ -753,7 +753,7 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
             foreach (var (projectPath, projectText) in pendingProjectUpdates
                 .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
             {
-                File.WriteAllText(projectPath, projectText);
+                TextFileEncoding.WriteAllText(projectPath, projectText);
                 if (!filesModified.Contains(projectPath, StringComparer.OrdinalIgnoreCase))
                     filesModified.Add(projectPath);
             }
@@ -1776,7 +1776,7 @@ public sealed class ExtractBaseClassOperation : RefactoringOperationBase<Extract
     {
         try
         {
-            File.WriteAllText(projectPath, projectText);
+            TextFileEncoding.WriteAllText(projectPath, projectText);
         }
         catch (IOException ex)
         {
