@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Convert;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class ConvertExpressionBodyTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Convert a C# member between expression body (=>) and block body forms. Direction is ToExpressionBody or ToBlockBody. column (optional) picks the member whose identifier or declaration span covers that column on the given line. Omitted keeps today's first-match on the line. Preview describes the rewrite and writes nothing. allFiles: true walks every C# file and converts every eligible supported member (sourceFile optional when true to limit the walk; cannot be combined with memberName, line, or column).";
+        "Convert a member between expression body (=>) and block body. Without allFiles, give sourceFile and memberName or line; column picks among members on that line. allFiles applies to every eligible member and excludes memberName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,49 +43,14 @@ public sealed class ConvertExpressionBodyTool : IToolHandler
         required = new[] { "solutionPath", "direction" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. Optional when allFiles is true to limit the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional (omit to walk the whole solution; supply to limit the walk to that one file). Cannot be combined with memberName, line, or column.",
-                @default = false
-            },
-            direction = new
-            {
-                type = "string",
-                description = "Conversion direction: 'ToExpressionBody' or 'ToBlockBody'"
-            },
-            memberName = new
-            {
-                type = "string",
-                description = "Name of the member to convert. Single-member only; cannot be combined with allFiles."
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number for disambiguation if multiple members have the same name (1-based). Single-member only; cannot be combined with allFiles.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column for disambiguation. When set, selects the member whose identifier or declaration span covers that column on the given line. Single-member only; cannot be combined with allFiles."
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            direction = Str("ToExpressionBody or ToBlockBody"),
+            memberName = Str("Member to convert"),
+            line = Line,
+            column = Column,
+            preview = Preview
         },
         additionalProperties = false
     };

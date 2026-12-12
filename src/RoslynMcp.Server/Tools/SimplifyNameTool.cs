@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Convert;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,7 +34,7 @@ public sealed class SimplifyNameTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Remove redundant namespace qualifications from type (and similar) references when a using directive or the current namespace already makes the short name bind to the same symbol. Process a single file or all files in the solution. allFiles: true walks every C# file (sourceFile optional when true to limit the walk). scope is file (default; every eligible qualified name in the file) or location (the qualified name at line / optional column; single-file only). column (optional) picks the name whose span covers that column when set with line (exclusive-end; FirstOrDefault among covering names); omitted keeps today's first/leftmost-name-on-line-by-SpanStart pick; column without line keeps today's required-line validation. Names that would become ambiguous or bind differently are skipped and reported. Preview describes the simplifications and writes nothing.";
+        "Remove redundant namespace qualifications where the short name binds to the same symbol; names that would bind differently are skipped and reported. Without allFiles, give sourceFile. allFiles applies to every eligible name and excludes scope location.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -42,47 +43,19 @@ public sealed class SimplifyNameTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file. Required when allFiles is false. Optional when allFiles is true to limit the walk to that one file."
-            },
-            allFiles = new
-            {
-                type = "boolean",
-                description = "Process all C# files in the solution. When true, sourceFile is optional (omit to walk the whole solution; supply to limit the walk to that one file). Cannot be combined with scope=location.",
-                @default = false
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line of the qualified name (required when scope is location). When column is omitted, matching stays today's first/leftmost name on the line by SpanStart.",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column on the qualified name. When set with line, selects the name whose span covers that column (exclusive-end; today's FirstOrDefault among covering names). Omitted keeps today's first/leftmost-name-on-line-by-SpanStart pick. Column without line keeps today's required-line validation.",
-                minimum = 1
-            },
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            line = LineOf("the qualified name; required for scope location"),
+            column = ColumnOf("the qualified name; default: leftmost on line"),
             scope = new
             {
                 type = "string",
-                description = "Scope of the operation: file (default) or location",
+                description = "file: every eligible name; location: the name at line/column",
                 @enum = new[] { "file", "location" },
                 @default = "file"
             },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            preview = Preview
         },
         additionalProperties = false
     };

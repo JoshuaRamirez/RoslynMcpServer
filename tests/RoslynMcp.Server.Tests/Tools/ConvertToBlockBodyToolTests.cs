@@ -115,16 +115,13 @@ public class ConvertToBlockBodyToolTests
 
         Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
         Assert.False(allFiles.GetProperty("default").GetBoolean());
-        var description = allFiles.GetProperty("description").GetString();
-        Assert.Contains("sourceFile is optional", description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("memberName", description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void GetDefinition_DescriptionMentionsAllFiles()
     {
-        Assert.Contains("allFiles", _tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("sourceFile optional", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("excludes memberName, line and column", _tool.Description);
+        Assert.Contains("Without allFiles, give sourceFile and memberName or line", _tool.Description);
     }
 
     private static bool RequiredFieldsContains(JsonDocument doc, string name)
