@@ -49,6 +49,10 @@ Edit tools now tidy the files they change by default (see Added); pass `tidy: fa
 - `tools/list` is about a third of its old size: 68 tools and 302,637 characters (about 75,700 tokens) in 0.19.2, now 55 tools and 99,226 characters (about 24,800 tokens), measured the same way both times (each tool's name, description and input schema as JSON). The largest tool went from 21,160 characters (`get_diagnostics`) to 4,679 (`roslyn_transaction`).
 - A consolidated tool's error messages name its own arguments (`name`, `removeDeclaration`, `referenceFile`), not the old tools' argument names.
 
+### Fixed
+
+- Files written back to disk after an edit now keep their original encoding and byte order mark (BOM). Every tool that writes a changed file (`rename_symbol`, `add_parameter`, `format_document`, `organize_usings`, `roslyn_transaction`, the `tidy` pass and the rest) wrote it as UTF-8 with a BOM, so a file without one gained a BOM and its first line showed up in every diff. Project files rewritten by `rename_file_to_match_type`, `rename_namespace`, `move_type_to_namespace`, `extract_interface` and `extract_base_class` went the other way and lost an existing BOM. Now a file without a BOM is written as UTF-8 without one, a file with a UTF-8, UTF-16 or UTF-32 BOM keeps that encoding and BOM, and a new file (for example from `move_type_to_file`) is UTF-8 without a BOM.
+
 ## [0.19.2] - 2026-12-11
 
 v0.19.1 was tagged and released on GitHub, but its NuGet publish failed, so its packages never reached NuGet.org. v0.19.2 supersedes it and ships everything listed under 0.19.1 below.

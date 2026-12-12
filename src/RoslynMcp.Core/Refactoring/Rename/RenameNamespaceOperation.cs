@@ -2224,7 +2224,7 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         {
             try
             {
-                File.WriteAllText(projectPath, text);
+                TextFileEncoding.WriteAllText(projectPath, text);
             }
             catch (IOException ex)
             {

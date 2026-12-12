@@ -1151,7 +1151,7 @@ public sealed class MoveTypeToNamespaceOperation
         try
         {
             foreach (var (projectPath, projectText) in projectUpdates)
-                File.WriteAllText(projectPath, projectText);
+                TextFileEncoding.WriteAllText(projectPath, projectText);
         }
         catch (IOException ex)
         {
@@ -1254,7 +1254,7 @@ public sealed class MoveTypeToNamespaceOperation
         try
         {
             foreach (var (projectPath, projectText) in plan.ProjectTexts)
-                File.WriteAllText(projectPath, projectText);
+                TextFileEncoding.WriteAllText(projectPath, projectText);
         }
         catch (IOException ex)
         {
