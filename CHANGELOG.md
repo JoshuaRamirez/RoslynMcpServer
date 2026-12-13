@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-13
+
+`find_references` can count per file instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `find_references` (mode `references`) takes `summary` (CLI `find-references --summary`, default `false`) (#3706). With `summary: true` the result has no rows (`references` is empty) and no context snippets are read. Instead, `files` has one entry per file: `file`, `count` (matching locations in that file, definitions included), `definitionCount`, and the first location's `line` and `column`. Entries are sorted most locations first, ties by file path (ordinal). `fileCount` is the number of files. Both cover every location that passes the filters, and `totalCount` is their number. `maxResults` does not apply, so `truncated` is `false`. Every filter (`includeDeclaration`, `referenceFile`, `projectPath` and the site filters) still applies. Without `summary`, or with `false`, the result is unchanged and the new fields are left out of the JSON. `summary` does not apply in mode `callers` and is rejected there, like `includeDeclaration`. Use it to see how far a symbol reaches before a rename or move, then ask for the rows of one file with `referenceFile`.
+
 ## [0.22.1] - 2026-12-12
 
 ### Fixed

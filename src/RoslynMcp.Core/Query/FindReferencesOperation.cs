@@ -319,6 +319,40 @@ public sealed class FindReferencesOperation : QueryOperationBase<FindReferencesP
         // so sort every matching location deterministically before maxResults keeps the first N (#3043):
         // file path (ordinal), then line, then column, a definition before a reference at the same
         // position. Snippets are read only for the returned locations.
+        if (@params.Summary == true)
+        {
+            // Summary mode: count every matching location per file; maxResults does not apply and no
+            // snippets are read. The first location of a file uses the same order as the row list.
+            var files = candidates
+                .GroupBy(c => c.File, StringComparer.Ordinal)
+                .Select(g =>
+                {
+                    var first = g.OrderBy(c => c.Line).ThenBy(c => c.Column).ThenBy(c => c.IsDefinition ? 0 : 1).First();
+                    return new ReferenceFileSummary
+                    {
+                        File = g.Key,
+                        Count = g.Count(),
+                        DefinitionCount = g.Count(c => c.IsDefinition),
+                        Line = first.Line,
+                        Column = first.Column
+                    };
+                })
+                .OrderByDescending(f => f.Count)
+                .ThenBy(f => f.File, StringComparer.Ordinal)
+                .ToList();
+
+            return QueryResult<FindReferencesResult>.Succeeded(operationId, new FindReferencesResult
+            {
+                SymbolName = symbol.Name,
+                FullyQualifiedName = symbol.ToDisplayString(),
+                References = [],
+                TotalCount = totalCount,
+                Truncated = false,
+                Files = files,
+                FileCount = files.Count
+            });
+        }
+
         foreach (var candidate in candidates
             .OrderBy(c => c.File, StringComparer.Ordinal)
             .ThenBy(c => c.Line)

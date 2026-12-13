@@ -14,7 +14,7 @@ public static class ConsolidatedTools
     /// </summary>
     public static ModeToolHandler FindReferences(IWorkspaceProvider provider) => new(
         "find_references",
-        "Find references to a C# symbol (mode references) or its call sites (mode callers). Locate it by sourceFile plus symbolName or line/column. Filters judge each site's enclosing member (in callers mode, the calling member), combine with AND, and apply before maxResults.",
+        "Find references to a C# symbol (mode references) or its call sites (mode callers). Locate it by sourceFile plus symbolName or line/column. Filters judge each site's enclosing member (in callers mode, the calling member), combine with AND, and apply before maxResults. summary returns per-file counts instead of rows.",
         new
         {
             type = "object",
@@ -35,7 +35,8 @@ public static class ConsolidatedTools
                 kindFilter = KindFilter,
                 nameFilter = NameFilter,
                 staticFilter = StaticFilter,
-                maxResults = MaxResults
+                maxResults = MaxResults,
+                summary = Bool(false, "references mode: counts per file over all matches, no rows; maxResults does not apply")
             },
             additionalProperties = false
         },
@@ -47,7 +48,7 @@ public static class ConsolidatedTools
             ["callers"] = new(
                 new FindCallersTool(provider),
                 Renames: new Dictionary<string, string> { ["referenceFile"] = "callerFile" },
-                NotAllowed: ["includeDeclaration"])
+                NotAllowed: ["includeDeclaration", "summary"])
         });
 
     /// <summary>

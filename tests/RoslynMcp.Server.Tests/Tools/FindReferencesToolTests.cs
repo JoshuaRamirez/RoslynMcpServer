@@ -133,6 +133,34 @@ public class FindReferencesToolTests
     }
 
     [Fact]
+    public void GetDefinition_Summary_IsOptionalBooleanDefaultFalse()
+    {
+        var json = JsonSerializer.Serialize(_tool.InputSchema);
+        var doc = JsonDocument.Parse(json);
+        var summary = doc.RootElement.GetProperty("properties").GetProperty("summary");
+
+        Assert.Equal("boolean", summary.GetProperty("type").GetString());
+        Assert.False(summary.GetProperty("default").GetBoolean());
+        Assert.Contains("maxResults does not apply", summary.GetProperty("description").GetString(), StringComparison.Ordinal);
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("summary", required);
+        Assert.Contains("summary returns per-file counts", _tool.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Backend_Schema_AcceptsSummary()
+    {
+        var backend = ((ModeToolHandler)_tool).GetBackend("references")!;
+        var json = JsonSerializer.Serialize(backend.InputSchema);
+        var summary = JsonDocument.Parse(json).RootElement.GetProperty("properties").GetProperty("summary");
+
+        Assert.Equal("boolean", summary.GetProperty("type").GetString());
+        Assert.False(summary.GetProperty("default").GetBoolean());
+        Assert.Contains("summary returns per-file counts", backend.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void GetDefinition_ReferenceFile_IsOptionalString()
     {
         var json = JsonSerializer.Serialize(_tool.InputSchema);

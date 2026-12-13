@@ -3322,6 +3322,170 @@ public class FindReferencesOperationTests
 
     #endregion
 
+    #region summary
+
+    [Fact]
+    public void Summary_DefaultsToNull()
+    {
+        var @params = new FindReferencesParams { SourceFile = "/tmp/x.cs", SymbolName = "Foo" };
+        Assert.Null(@params.Summary);
+    }
+
+    [SkippableFact]
+    public async Task Summary_CountsPerFile_MostFirstThenPath_NoRows()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindReferencesOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new FindReferencesParams
+        {
+            SourceFile = workspace.PathOf("Target.cs"),
+            SymbolName = "Run",
+            Summary = true
+        });
+
+        Assert.True(result.Success);
+        var data = result.Data!;
+        Assert.Empty(data.References);
+        Assert.Equal(5, data.TotalCount);
+        Assert.False(data.Truncated);
+        Assert.Equal(3, data.FileCount);
+        var files = data.Files!;
+        Assert.Equal(3, files.Count);
+        Assert.Equal(data.TotalCount, files.Sum(f => f.Count));
+
+        // Target.cs and UserA.cs both have 2 (tie broken by path, ordinal); UserB.cs has 1; Empty.cs is absent.
+        Assert.True(SamePath(files[0].File, workspace.PathOf("Target.cs")));
+        Assert.Equal(2, files[0].Count);
+        Assert.Equal(1, files[0].DefinitionCount);
+        Assert.Equal(3, files[0].Line);
+        Assert.Equal(17, files[0].Column);
+
+        Assert.True(SamePath(files[1].File, workspace.PathOf("UserA.cs")));
+        Assert.Equal(2, files[1].Count);
+        Assert.Equal(0, files[1].DefinitionCount);
+        Assert.Equal(3, files[1].Line);
+
+        Assert.True(SamePath(files[2].File, workspace.PathOf("UserB.cs")));
+        Assert.Equal(1, files[2].Count);
+        Assert.Equal(0, files[2].DefinitionCount);
+        Assert.Equal(3, files[2].Line);
+    }
+
+    [SkippableFact]
+    public async Task Summary_IgnoresMaxResults()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindReferencesOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new FindReferencesParams
+        {
+            SourceFile = workspace.PathOf("Target.cs"),
+            SymbolName = "Run",
+            MaxResults = 1,
+            Summary = true
+        });
+
+        Assert.True(result.Success);
+        var data = result.Data!;
+        Assert.Empty(data.References);
+        Assert.Equal(5, data.TotalCount);
+        Assert.False(data.Truncated);
+        Assert.Equal(5, data.Files!.Sum(f => f.Count));
+    }
+
+    [SkippableFact]
+    public async Task Summary_AppliesFilters()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindReferencesOperation(workspace.Context);
+
+        var usagesOnly = await operation.ExecuteAsync(new FindReferencesParams
+        {
+            SourceFile = workspace.PathOf("Target.cs"),
+            SymbolName = "Run",
+            IncludeDeclaration = false,
+            Summary = true
+        });
+
+        Assert.True(usagesOnly.Success);
+        Assert.Equal(4, usagesOnly.Data!.TotalCount);
+        var target = Assert.Single(usagesOnly.Data.Files!, f => SamePath(f.File, workspace.PathOf("Target.cs")));
+        Assert.Equal(1, target.Count);
+        Assert.Equal(0, target.DefinitionCount);
+        Assert.Equal(4, target.Line);
+        Assert.All(usagesOnly.Data.Files!, f => Assert.Equal(0, f.DefinitionCount));
+
+        var named = await operation.ExecuteAsync(new FindReferencesParams
+        {
+            SourceFile = workspace.PathOf("Target.cs"),
+            SymbolName = "Run",
+            NameFilter = "First",
+            Summary = true
+        });
+
+        Assert.True(named.Success);
+        Assert.Equal(1, named.Data!.TotalCount);
+        Assert.Equal(1, named.Data.FileCount);
+        var only = Assert.Single(named.Data.Files!);
+        Assert.True(SamePath(only.File, workspace.PathOf("UserA.cs")));
+        Assert.Equal(1, only.Count);
+        Assert.Equal(3, only.Line);
+    }
+
+    [SkippableFact]
+    public async Task Summary_NoMatch_GivesEmptyFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindReferencesOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new FindReferencesParams
+        {
+            SourceFile = workspace.PathOf("Target.cs"),
+            SymbolName = "Run",
+            ReferenceFile = workspace.PathOf("Empty.cs"),
+            Summary = true
+        });
+
+        Assert.True(result.Success);
+        var data = result.Data!;
+        Assert.Equal(0, data.TotalCount);
+        Assert.Empty(data.References);
+        Assert.NotNull(data.Files);
+        Assert.Empty(data.Files);
+        Assert.Equal(0, data.FileCount);
+    }
+
+    [SkippableFact]
+    public async Task Summary_OmittedOrFalse_KeepsRows_AndSerializesWithoutSummaryFields()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindReferencesOperation(workspace.Context);
+        var json = new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase };
+
+        foreach (var summary in new bool?[] { null, false })
+        {
+            var result = await operation.ExecuteAsync(new FindReferencesParams
+            {
+                SourceFile = workspace.PathOf("Target.cs"),
+                SymbolName = "Run",
+                Summary = summary
+            });
+
+            Assert.True(result.Success);
+            var data = result.Data!;
+            Assert.Equal(5, data.References.Count);
+            Assert.Null(data.Files);
+            Assert.Null(data.FileCount);
+
+            var text = System.Text.Json.JsonSerializer.Serialize(data, json);
+            Assert.DoesNotContain("\"files\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"fileCount\"", text, StringComparison.Ordinal);
+        }
+    }
+
+    #endregion
+
     private sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }

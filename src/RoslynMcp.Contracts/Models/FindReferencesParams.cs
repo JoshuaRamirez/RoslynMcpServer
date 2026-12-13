@@ -209,4 +209,15 @@ public sealed class FindReferencesParams
     /// is rejected by the <c>find_references</c> tool with <c>INTERNAL_ERROR</c>.
     /// </summary>
     public bool? StaticFilter { get; init; }
+
+    /// <summary>
+    /// When <c>true</c>, return counts per file instead of rows: <see cref="FindReferencesResult.References"/>
+    /// is empty, <see cref="FindReferencesResult.Files"/> has one entry per file and
+    /// <see cref="FindReferencesResult.FileCount"/> is the number of files. Both are computed over every
+    /// location that passes the filters (<see cref="IncludeDeclaration"/>, <see cref="ReferenceFile"/>,
+    /// <see cref="ProjectPath"/>, <see cref="NamespaceFilter"/>, <see cref="AccessibilityFilter"/>,
+    /// <see cref="NameFilter"/>, <see cref="KindFilter"/>, <see cref="StaticFilter"/>); <see cref="MaxResults"/>
+    /// does not apply, so <c>Truncated</c> is <c>false</c>. Omit or <c>false</c> for the usual list.
+    /// </summary>
+    public bool? Summary { get; init; }
 }
