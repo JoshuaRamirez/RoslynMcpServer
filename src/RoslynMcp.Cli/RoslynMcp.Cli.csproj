@@ -11,6 +11,11 @@
     <!-- .NET Global Tool Configuration -->
     <IsPackable>true</IsPackable>
     <PackAsTool>true</PackAsTool>
+    <!-- Roll forward to the newest installed .NET major runtime, so the tool starts on machines that have
+         .NET 10+ but not the .NET 9 runtime it targets (#3708). LatestMajor also moves off .NET 9 when a newer
+         runtime is installed, so MSBuild from the newest SDK can be loaded. -->
+    <RollForward>LatestMajor</RollForward>
+
     <ToolCommandName>roslyn-cli</ToolCommandName>
 
     <PackageId>RoslynMcp.Cli</PackageId>
