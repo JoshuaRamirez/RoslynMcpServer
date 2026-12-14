@@ -8,15 +8,16 @@ namespace RoslynMcp.Server.Tests;
 /// The global tools target net9.0. Without a roll-forward policy they refuse to start on a machine that has
 /// .NET 10 or later but no .NET 9 runtime (#3708). LatestMajor lets them run on the newest installed runtime,
 /// which also lets MSBuildLocator load MSBuild from the newest SDK.
+/// The roslyn-cli cases live in RoslynMcp.Cli.Tests, whose project references the CLI.
 /// </summary>
 public class ToolRollForwardTests
 {
-    [Theory]
-    [InlineData("RoslynMcp.Server")]
-    [InlineData("RoslynMcp.Cli")]
-    public void ToolProject_RollsForwardToLatestMajor(string project)
+    private const string Project = "RoslynMcp.Server";
+
+    [Fact]
+    public void ToolProject_RollsForwardToLatestMajor()
     {
-        var csproj = Path.Combine(FindRepositoryRoot(), "src", project, project + ".csproj");
+        var csproj = Path.Combine(FindRepositoryRoot(), "src", Project, Project + ".csproj");
         var rollForward = XDocument.Load(csproj)
             .Descendants("RollForward")
             .Select(e => e.Value.Trim())
@@ -25,16 +26,12 @@ public class ToolRollForwardTests
         Assert.Equal("LatestMajor", rollForward);
     }
 
-    [Theory]
-    [InlineData("RoslynMcp.Server")]
-    [InlineData("RoslynMcp.Cli")]
-    public void BuiltToolRuntimeConfig_RollsForwardToLatestMajor(string project)
+    [Fact]
+    public void BuiltToolRuntimeConfig_RollsForwardToLatestMajor()
     {
-        // The referenced tool is built before the tests, in the same configuration and target framework folder.
-        var baseDirectory = new DirectoryInfo(AppContext.BaseDirectory);
-        var configuration = baseDirectory.Parent!.Name;
-        var runtimeConfig = Path.Combine(
-            FindRepositoryRoot(), "src", project, "bin", configuration, baseDirectory.Name, project + ".runtimeconfig.json");
+        // Building this test project builds the referenced server, whose runtimeconfig.json is copied next to the
+        // test assembly, in the same configuration. Reading that copy never depends on a separate build.
+        var runtimeConfig = Path.Combine(AppContext.BaseDirectory, Project + ".runtimeconfig.json");
 
         Assert.True(File.Exists(runtimeConfig), $"Built runtimeconfig not found: {runtimeConfig}");
 
