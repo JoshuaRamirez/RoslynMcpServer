@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **The global tools start on .NET 10+ without the .NET 9 runtime.** `roslyn-mcp` (`RoslynMcp.Server`) and `roslyn-cli` (`RoslynMcp.Cli`) target `net9.0` and had no roll-forward policy, so on a machine with .NET 10 or 11 but no .NET 9 runtime they exited at once with "You must install or update .NET to run this application" (#3708). Both tools now set `RollForward` to `LatestMajor`, so they run on the newest installed .NET runtime. Running on the newest runtime also lets MSBuildLocator find and load MSBuild from the newest installed SDK.
+
 ## [0.23.0] - 2026-12-13
 
 `find_references` can count per file instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
