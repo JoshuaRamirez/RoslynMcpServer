@@ -120,6 +120,24 @@ public class FindCallersToolTests
     }
 
     [Fact]
+    public async Task ExecuteAsync_Summary_IsRefusedInCallersMode()
+    {
+        var args = JsonDocument.Parse(@"{
+            ""solutionPath"": ""C:/test/test.sln"",
+            ""sourceFile"": ""C:/test/Lib/Target.cs"",
+            ""symbolName"": ""Run"",
+            ""summary"": true
+        }").RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        var text = result.Content.FirstOrDefault()?.Text ?? "";
+        Assert.Contains("summary does not apply when mode is callers.", text);
+        Assert.DoesNotContain("Workspace creation should not have been attempted", text);
+    }
+
+    [Fact]
     public async Task ExecuteAsync_IncludeDeclaration_IsRefusedInCallersMode()
     {
         var args = JsonDocument.Parse(@"{

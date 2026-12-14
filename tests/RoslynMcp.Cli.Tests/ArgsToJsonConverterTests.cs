@@ -2147,4 +2147,19 @@ public class ArgsToJsonConverterTests
         // A bare --summary is a boolean flag, not an option missing its value.
         Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(GetDiagnosticsParams)));
     }
+
+    [Fact]
+    public void FindReferences_Summary_BindsAsBooleanFlag()
+    {
+        var dict = new Dictionary<string, string> { ["source-file"] = "/tmp/Foo.cs", ["summary"] = "true" };
+        var json = ArgsToJsonConverter.Convert(dict, typeof(FindReferencesParams));
+        var doc = JsonDocument.Parse(json);
+        Assert.Equal(JsonValueKind.True, doc.RootElement.GetProperty("summary").ValueKind);
+
+        var p = JsonSerializer.Deserialize<FindReferencesParams>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(p.Summary);
+
+        // A bare --summary is a boolean flag, not an option missing its value.
+        Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(FindReferencesParams)));
+    }
 }

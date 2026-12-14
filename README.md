@@ -133,6 +133,9 @@ roslyn-cli C:/path/to/MySolution.sln get-diagnostics --severity-filter Error | j
 # Count diagnostics per ID and severity instead of listing them
 roslyn-cli C:/path/to/MySolution.sln get-diagnostics --summary
 
+# Count references to a symbol per file instead of listing them
+roslyn-cli C:/path/to/MySolution.sln find-references --source-file C:/path/to/Foo.cs --symbol-name Foo --summary
+
 # Preview a refactoring without applying
 roslyn-cli C:/path/to/MySolution.sln extract-method --source-file Foo.cs --start-line 10 --end-line 20 --method-name DoWork --preview
 ```
@@ -191,7 +194,7 @@ Config file locations:
 
 | Tool | Description | Parameters |
 |------|-------------|------------|
-| `find_references` | Find references to a C# symbol (mode references) or its call sites (mode callers). Locate it by sourceFile plus symbolName or line/column. Filters judge each site's enclosing member (in callers mode, the calling member), combine with AND, and apply before maxResults. | `sourceFile`, `symbolName`, `line`, `column`, `mode`, `includeDeclaration`, `referenceFile`, `projectPath`, `namespaceFilter`, `accessibilityFilter`, `kindFilter`, `nameFilter`, `staticFilter`, `maxResults` |
+| `find_references` | Find references to a C# symbol (mode references) or its call sites (mode callers). Locate it by sourceFile plus symbolName or line/column. Filters judge each site's enclosing member (in callers mode, the calling member), combine with AND, and apply before maxResults. summary (references mode) returns per-file counts instead of rows: a files entry per file (count, definitionCount, first line and column; most locations first) and fileCount, over every match (maxResults does not apply). | `sourceFile`, `symbolName`, `line`, `column`, `mode`, `includeDeclaration`, `referenceFile`, `projectPath`, `namespaceFilter`, `accessibilityFilter`, `kindFilter`, `nameFilter`, `staticFilter`, `maxResults`, `summary` |
 | `go_to_definition` | Find where a C# symbol is declared: file, line and column of each definition (several for partial types). definitionFile and projectPath filter before maxResults and exclude metadata definitions. | `sourceFile`, `symbolName`, `line`, `column`, `maxResults`, `definitionFile`, `projectPath` |
 | `get_symbol_info` | Details of a C# symbol: kind, modifiers, type hierarchy, members, parameters, return type and XML docs; metadata types work too. The filters and maxResults apply only to a type's Members (never the target itself, Interfaces or Parameters), judge each member's own symbol, combine with AND and apply before maxResults. Members never include operators, constructors, indexers, accessors or explicit interface implementations. | `sourceFile`, `symbolName`, `line`, `column`, `maxResults`, `kindFilter`, `accessibilityFilter`, `nameFilter`, `namespaceFilter`, `staticFilter`, `abstractFilter`, `sealedFilter` |
 | `find_implementations` | Find the source implementations of a C# interface or interface member across the solution; class targets and overridden class members return nothing. Filters judge each implementation itself (for a member target, the implementing member), combine with AND and apply before maxResults. Metadata implementers are not listed but count toward totalCount. | `sourceFile`, `symbolName`, `line`, `column`, `maxResults`, `implementationFile`, `projectPath`, `transitive`, `namespaceFilter`, `accessibilityFilter`, `kindFilter`, `nameFilter`, `staticFilter`, `abstractFilter` |
