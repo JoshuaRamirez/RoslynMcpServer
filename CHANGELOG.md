@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-15
+
+`search_symbols` can count per kind instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `search_symbols` takes `summary` (CLI `search-symbols --summary`, default `false`) (#3710). With `summary: true` the result has no rows (`symbols` is empty). Instead, `kinds` has one entry per symbol kind: `kind` and `count`, sorted most symbols first, ties by kind name (ordinal). `kindCount` is the number of kinds. Both cover every symbol that passes the filters, and `totalCount` is their number (a symbol seen in several target frameworks is counted once, as before). `maxResults` does not apply, so `truncated` is `false`. Every filter (`kindFilter`, `sourceFile`, `namespaceFilter`, `projectPath`, `accessibilityFilter`, `staticFilter`, `abstractFilter`, `sealedFilter`, `caseSensitive`, `exactMatch`) still applies. Without `summary`, or with `false`, the result is unchanged and the new fields are left out of the JSON. Use it to see what a broad name matches before asking for rows with `kindFilter` or `namespaceFilter`.
+
 ### Fixed
 
 - **The global tools start on .NET 10+ without the .NET 9 runtime.** `roslyn-mcp` (`RoslynMcp.Server`) and `roslyn-cli` (`RoslynMcp.Cli`) target `net9.0` and had no roll-forward policy, so on a machine with .NET 10 or 11 but no .NET 9 runtime they exited at once with "You must install or update .NET to run this application" (#3708). Both tools now set `RollForward` to `LatestMajor`, so they run on the newest installed .NET runtime. Running on the newest runtime also lets MSBuildLocator find and load MSBuild from the newest installed SDK.

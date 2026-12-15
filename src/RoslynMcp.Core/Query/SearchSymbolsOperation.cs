@@ -84,6 +84,8 @@ public sealed class SearchSymbolsOperation : QueryOperationBase<SearchSymbolsPar
 
         var entries = new List<SymbolSearchEntry>();
         var totalCount = 0;
+        var summary = @params.Summary == true;
+        var kindCounts = new Dictionary<Contracts.Enums.SymbolKind, int>();
 
         // Fully qualified names already counted. The same symbol can appear in several compilations
         // (every target-framework variant of a multi-targeted project, or a file linked into more than
@@ -156,6 +158,14 @@ public sealed class SearchSymbolsOperation : QueryOperationBase<SearchSymbolsPar
 
                 totalCount++;
 
+                if (summary)
+                {
+                    // Summary mode: count per kind, build no rows (maxResults does not apply).
+                    var kind = SymbolKindMapper.Map(symbol);
+                    kindCounts[kind] = kindCounts.GetValueOrDefault(kind) + 1;
+                    continue;
+                }
+
                 if (entries.Count < maxResults)
                 {
                     // Prefer the sourceFile-matching location when filtering; otherwise first in-source.
@@ -175,6 +185,25 @@ public sealed class SearchSymbolsOperation : QueryOperationBase<SearchSymbolsPar
                     });
                 }
             }
+        }
+
+        if (summary)
+        {
+            var kinds = kindCounts
+                .Select(kv => new SymbolKindSummary { Kind = kv.Key, Count = kv.Value })
+                .OrderByDescending(k => k.Count)
+                .ThenBy(k => k.Kind.ToString(), StringComparer.Ordinal)
+                .ToList();
+
+            return QueryResult<SearchSymbolsResult>.Succeeded(operationId, new SearchSymbolsResult
+            {
+                Query = query,
+                Symbols = [],
+                TotalCount = totalCount,
+                Truncated = false,
+                Kinds = kinds,
+                KindCount = kinds.Count
+            });
         }
 
         var result = new SearchSymbolsResult

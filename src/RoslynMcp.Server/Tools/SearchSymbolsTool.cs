@@ -33,7 +33,7 @@ public sealed class SearchSymbolsTool : IToolHandler
     public string Name => "search_symbols";
 
     /// <inheritdoc />
-    public string Description => "Find C# symbols declared in source whose name contains query (metadata symbols are never returned). Operators, constructors, indexers, accessors and explicit interface implementations are not searched. Filters judge each symbol itself, combine with AND and apply before maxResults; setting staticFilter, abstractFilter or sealedFilter drops namespaces.";
+    public string Description => "Find C# symbols declared in source whose name contains query (metadata symbols are never returned). Operators, constructors, indexers, accessors and explicit interface implementations are not searched. Filters judge each symbol itself, combine with AND and apply before maxResults; setting staticFilter, abstractFilter or sealedFilter drops namespaces. summary returns per-kind counts (kinds, kindCount) instead of rows and ignores maxResults.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -56,7 +56,13 @@ public sealed class SearchSymbolsTool : IToolHandler
             accessibilityFilter = AccessibilityFilter,
             staticFilter = StaticFilter,
             abstractFilter = AbstractFilter,
-            sealedFilter = SealedFilter
+            sealedFilter = SealedFilter,
+            summary = new
+            {
+                type = "boolean",
+                @default = false,
+                description = "Return counts per symbol kind over all matches, no rows; maxResults does not apply"
+            }
         },
         additionalProperties = false
     };
@@ -89,7 +95,8 @@ public sealed class SearchSymbolsTool : IToolHandler
                 AccessibilityFilter = args.AccessibilityFilter,
                 StaticFilter = args.StaticFilter,
                 AbstractFilter = args.AbstractFilter,
-                SealedFilter = args.SealedFilter
+                SealedFilter = args.SealedFilter,
+                Summary = args.Summary
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -128,5 +135,6 @@ public sealed class SearchSymbolsTool : IToolHandler
         public bool? StaticFilter { get; init; }
         public bool? AbstractFilter { get; init; }
         public bool? SealedFilter { get; init; }
+        public bool? Summary { get; init; }
     }
 }
