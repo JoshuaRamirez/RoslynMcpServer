@@ -179,4 +179,13 @@ public sealed class SearchSymbolsParams
     /// value other than true/false (case-insensitive) is rejected.
     /// </summary>
     public bool? SealedFilter { get; init; }
+
+    /// <summary>
+    /// Optional <c>summary</c> (boolean). Omit or <c>false</c> for today's rows. <c>true</c> returns no rows:
+    /// <c>Symbols</c> is empty, <c>Kinds</c> has one entry per symbol kind (count, most symbols first, ties by
+    /// kind name) and <c>KindCount</c> the number of kinds, over every symbol that passes the filters.
+    /// <see cref="MaxResults"/> does not apply, so <c>Truncated</c> is <c>false</c>; <c>TotalCount</c> is the
+    /// number of distinct matching symbols. CLI: bare <c>--summary</c> = <c>true</c>.
+    /// </summary>
+    public bool? Summary { get; init; }
 }

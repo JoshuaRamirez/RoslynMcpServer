@@ -2987,4 +2987,111 @@ public class SearchSymbolsOperationTests
     }
 
     #endregion
+
+    #region summary
+
+    [Fact]
+    public void Summary_DefaultsToNull()
+    {
+        Assert.Null(new SearchSymbolsParams { Query = "Foo" }.Summary);
+    }
+
+    [SkippableFact]
+    public async Task SearchSymbols_Summary_CountsPerKindWithoutRows()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ExactMatchSource);
+        var operation = new SearchSymbolsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new SearchSymbolsParams { Query = "Add", Summary = true });
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.Data);
+        Assert.Empty(result.Data.Symbols);
+        Assert.False(result.Data.Truncated);
+        Assert.Equal(7, result.Data.TotalCount);
+        Assert.NotNull(result.Data.Kinds);
+        // Most symbols first, ties by kind name: 3 methods, then 2 classes and 2 fields.
+        Assert.Equal(
+            new[] { ("Method", 3), ("Class", 2), ("Field", 2) },
+            result.Data.Kinds.Select(k => (k.Kind.ToString(), k.Count)).ToArray());
+        Assert.Equal(3, result.Data.KindCount);
+        Assert.Equal(result.Data.TotalCount, result.Data.Kinds.Sum(k => k.Count));
+    }
+
+    [SkippableFact]
+    public async Task SearchSymbols_Summary_IgnoresMaxResults()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ExactMatchSource);
+        var operation = new SearchSymbolsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new SearchSymbolsParams { Query = "Add", Summary = true, MaxResults = 1 });
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.Data);
+        Assert.Equal(7, result.Data.TotalCount);
+        Assert.False(result.Data.Truncated);
+        Assert.Equal(7, result.Data.Kinds!.Sum(k => k.Count));
+    }
+
+    [SkippableFact]
+    public async Task SearchSymbols_Summary_StillAppliesFilters()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ExactMatchSource);
+        var operation = new SearchSymbolsOperation(workspace.Context);
+
+        var exact = await operation.ExecuteAsync(new SearchSymbolsParams
+        {
+            Query = "Add",
+            ExactMatch = true,
+            CaseSensitive = true,
+            Summary = true
+        });
+        var methods = await operation.ExecuteAsync(new SearchSymbolsParams
+        {
+            Query = "Add",
+            KindFilter = "Method",
+            Summary = true
+        });
+
+        Assert.NotNull(exact.Data);
+        Assert.Equal(2, exact.Data.TotalCount);
+        Assert.Equal(
+            new[] { ("Class", 1), ("Method", 1) },
+            exact.Data.Kinds!.Select(k => (k.Kind.ToString(), k.Count)).ToArray());
+        Assert.NotNull(methods.Data);
+        Assert.Equal(3, methods.Data.TotalCount);
+        var only = Assert.Single(methods.Data.Kinds!);
+        Assert.Equal("Method", only.Kind.ToString());
+        Assert.Equal(3, only.Count);
+    }
+
+    [SkippableFact]
+    public async Task SearchSymbols_Summary_NoMatch_GivesEmptyKinds()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ExactMatchSource);
+        var operation = new SearchSymbolsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new SearchSymbolsParams { Query = "NoSuchName", Summary = true });
+
+        Assert.NotNull(result.Data);
+        Assert.Equal(0, result.Data.TotalCount);
+        Assert.Empty(result.Data.Kinds!);
+        Assert.Equal(0, result.Data.KindCount);
+    }
+
+    [SkippableFact]
+    public async Task SearchSymbols_SummaryFalse_LeavesResultUnchanged()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(ExactMatchSource);
+        var operation = new SearchSymbolsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new SearchSymbolsParams { Query = "Add", Summary = false });
+
+        Assert.NotNull(result.Data);
+        Assert.Equal(7, result.Data.Symbols.Count);
+        Assert.Null(result.Data.Kinds);
+        Assert.Null(result.Data.KindCount);
+    }
+
+    #endregion
 }

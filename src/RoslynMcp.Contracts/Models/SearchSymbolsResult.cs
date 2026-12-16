@@ -24,6 +24,35 @@ public sealed class SearchSymbolsResult
     /// Whether the result was truncated.
     /// </summary>
     public bool Truncated { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="SearchSymbolsParams.Summary"/> is <c>true</c>: one entry per symbol kind over
+    /// every matching symbol, most symbols first, ties by kind name (ordinal).
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<SymbolKindSummary>? Kinds { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="SearchSymbolsParams.Summary"/> is <c>true</c>: number of distinct kinds in <see cref="Kinds"/>.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? KindCount { get; init; }
+}
+
+/// <summary>
+/// Count of the matching symbols of one kind (search_symbols with summary).
+/// </summary>
+public sealed class SymbolKindSummary
+{
+    /// <summary>
+    /// Symbol kind.
+    /// </summary>
+    public required Enums.SymbolKind Kind { get; init; }
+
+    /// <summary>
+    /// Number of matching symbols of this kind.
+    /// </summary>
+    public required int Count { get; init; }
 }
 
 /// <summary>
