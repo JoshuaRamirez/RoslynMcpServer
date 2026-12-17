@@ -1,6 +1,7 @@
 using System.Text.Json;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Logging;
+using RoslynMcp.Server.Memory;
 using RoslynMcp.Server.Tools;
 using RoslynMcp.Server.Transport;
 
@@ -13,96 +14,51 @@ public sealed class McpServerHost : IAsyncDisposable
 {
     private readonly StdioTransport _transport;
     private readonly ToolRegistry _toolRegistry;
+    private readonly SolutionSessionManager _sessionManager;
     private readonly JsonSerializerOptions _jsonOptions;
 
     /// <summary>
-    /// Creates a new MCP server host.
+    /// Creates a new MCP server host, with the idle memory settings read from the environment.
     /// </summary>
     /// <param name="workspaceProvider">Workspace provider for refactoring operations.</param>
     public McpServerHost(IWorkspaceProvider workspaceProvider)
+        : this(workspaceProvider, new StdioTransport(), MemoryReclaimOptions.FromEnvironment())
     {
-        _transport = new StdioTransport();
+    }
+
+    /// <summary>
+    /// Creates a new MCP server host over a custom transport (for testing), with the idle unload and the
+    /// machine-wide cap off.
+    /// </summary>
+    /// <param name="workspaceProvider">Workspace provider for refactoring operations.</param>
+    /// <param name="transport">Transport the message loop reads from and writes to.</param>
+    public McpServerHost(IWorkspaceProvider workspaceProvider, StdioTransport transport)
+        : this(workspaceProvider, transport, MemoryReclaimOptions.Disabled)
+    {
+    }
+
+    /// <summary>
+    /// Creates a new MCP server host over a custom transport with the given idle memory settings.
+    /// </summary>
+    /// <param name="workspaceProvider">Workspace provider for refactoring operations.</param>
+    /// <param name="transport">Transport the message loop reads from and writes to.</param>
+    /// <param name="memoryOptions">When to unload idle workspaces and how many servers may hold one at once.</param>
+    public McpServerHost(IWorkspaceProvider workspaceProvider, StdioTransport transport, MemoryReclaimOptions memoryOptions)
+    {
+        ArgumentNullException.ThrowIfNull(memoryOptions);
+        _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _toolRegistry = new ToolRegistry();
+        _sessionManager = new SolutionSessionManager(workspaceProvider);
+        var leases = memoryOptions.MaxLoadedServers > 0 && !string.IsNullOrWhiteSpace(memoryOptions.LeaseDirectory)
+            ? new WorkspaceLeaseRegistry(memoryOptions.LeaseDirectory, memoryOptions.MaxLoadedServers)
+            : null;
+        MemoryReclaimer = new IdleMemoryReclaimer(
+            memoryOptions.IdleTimeout,
+            () => _sessionManager.EvictAll(),
+            leases: leases,
+            log: FileLogger.Log);
 
-        // Register tools
-        _toolRegistry.Register(new MoveTypeToFileTool(workspaceProvider));
-        _toolRegistry.Register(new MoveTypeToNamespaceTool(workspaceProvider));
-        _toolRegistry.Register(new DiagnoseTool(workspaceProvider, _toolRegistry.GetToolNames));
-
-        // Phase 1 - Tier 1 Operations
-        _toolRegistry.Register(new RenameSymbolTool(workspaceProvider));
-        _toolRegistry.Register(new RenameFileToMatchTypeTool(workspaceProvider));
-        _toolRegistry.Register(new RenameNamespaceTool(workspaceProvider));
-        _toolRegistry.Register(new ExtractMethodTool(workspaceProvider));
-        _toolRegistry.Register(new AddMissingUsingsTool(workspaceProvider));
-        _toolRegistry.Register(new RemoveUnusedUsingsTool(workspaceProvider));
-        _toolRegistry.Register(new SortUsingsTool(workspaceProvider));
-        _toolRegistry.Register(new GenerateConstructorTool(workspaceProvider));
-
-        // Phase 2 - Expanded Operations
-        _toolRegistry.Register(new ExtractInterfaceTool(workspaceProvider));
-        _toolRegistry.Register(new ImplementInterfaceTool(workspaceProvider));
-        _toolRegistry.Register(new ImplementAbstractTool(workspaceProvider));
-        _toolRegistry.Register(new GenerateOverridesTool(workspaceProvider));
-        _toolRegistry.Register(new ExtractVariableTool(workspaceProvider));
-        _toolRegistry.Register(new InlineVariableTool(workspaceProvider));
-        _toolRegistry.Register(new InlineMethodTool(workspaceProvider));
-        _toolRegistry.Register(new InlineConstantTool(workspaceProvider));
-        _toolRegistry.Register(new ExtractConstantTool(workspaceProvider));
-        _toolRegistry.Register(new ChangeSignatureTool(workspaceProvider));
-        _toolRegistry.Register(new AddParameterTool(workspaceProvider));
-        _toolRegistry.Register(new RemoveParameterTool(workspaceProvider));
-        _toolRegistry.Register(new ReorderParametersTool(workspaceProvider));
-        _toolRegistry.Register(new ChangeReturnTypeTool(workspaceProvider));
-        _toolRegistry.Register(new EncapsulateFieldTool(workspaceProvider));
-        _toolRegistry.Register(new ConvertToAsyncTool(workspaceProvider));
-        _toolRegistry.Register(new ExtractBaseClassTool(workspaceProvider));
-        _toolRegistry.Register(new PullMembersUpTool(workspaceProvider));
-        _toolRegistry.Register(new PushMembersDownTool(workspaceProvider));
-        _toolRegistry.Register(new UseBaseTypeTool(workspaceProvider));
-        _toolRegistry.Register(new IntroduceFieldTool(workspaceProvider));
-        _toolRegistry.Register(new SafeDeleteTool(workspaceProvider));
-        _toolRegistry.Register(new MakeStaticTool(workspaceProvider));
-        _toolRegistry.Register(new MakeNonStaticTool(workspaceProvider));
-
-        // Code Navigation / Query Tools
-        _toolRegistry.Register(new FindReferencesTool(workspaceProvider));
-        _toolRegistry.Register(new GoToDefinitionTool(workspaceProvider));
-        _toolRegistry.Register(new GetSymbolInfoTool(workspaceProvider));
-        _toolRegistry.Register(new FindImplementationsTool(workspaceProvider));
-        _toolRegistry.Register(new SearchSymbolsTool(workspaceProvider));
-
-        // Analysis & Metrics Tools
-        _toolRegistry.Register(new GetDiagnosticsTool(workspaceProvider));
-        _toolRegistry.Register(new GetCodeMetricsTool(workspaceProvider));
-        _toolRegistry.Register(new AnalyzeControlFlowTool(workspaceProvider));
-
-        // Navigation & Hierarchy Tools
-        _toolRegistry.Register(new FindCallersTool(workspaceProvider));
-        _toolRegistry.Register(new GetTypeHierarchyTool(workspaceProvider));
-        _toolRegistry.Register(new GetDocumentOutlineTool(workspaceProvider));
-
-        // Code Generation & Formatting Tools
-        _toolRegistry.Register(new GenerateEqualsHashCodeTool(workspaceProvider));
-        _toolRegistry.Register(new GenerateToStringTool(workspaceProvider));
-        _toolRegistry.Register(new GeneratePropertyTool(workspaceProvider));
-        _toolRegistry.Register(new GenerateMethodStubTool(workspaceProvider));
-        _toolRegistry.Register(new FormatDocumentTool(workspaceProvider));
-        _toolRegistry.Register(new AddNullChecksTool(workspaceProvider));
-
-        // Data Flow & Conversion Tools
-        _toolRegistry.Register(new AnalyzeDataFlowTool(workspaceProvider));
-        _toolRegistry.Register(new ConvertExpressionBodyTool(workspaceProvider));
-        _toolRegistry.Register(new ConvertToBlockBodyTool(workspaceProvider));
-        _toolRegistry.Register(new ConvertPropertyTool(workspaceProvider));
-        _toolRegistry.Register(new IntroduceParameterTool(workspaceProvider));
-
-        // Syntax Conversion Tools
-        _toolRegistry.Register(new ConvertForeachLinqTool(workspaceProvider));
-        _toolRegistry.Register(new ConvertAnonymousToClassTool(workspaceProvider));
-        _toolRegistry.Register(new ConvertTupleToStructTool(workspaceProvider));
-        _toolRegistry.Register(new ConvertToPatternMatchingTool(workspaceProvider));
-        _toolRegistry.Register(new ConvertToInterpolatedStringTool(workspaceProvider));
+        ToolCatalog.RegisterAll(_toolRegistry, workspaceProvider, _sessionManager);
 
         _jsonOptions = new JsonSerializerOptions
         {
@@ -112,6 +68,11 @@ public sealed class McpServerHost : IAsyncDisposable
     }
 
     /// <summary>
+    /// Gives memory back while the server is idle: unloads the warm solution sessions and compacts the heap.
+    /// </summary>
+    public IdleMemoryReclaimer MemoryReclaimer { get; }
+
+    /// <summary>
     /// Runs the MCP server message loop.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -119,6 +80,12 @@ public sealed class McpServerHost : IAsyncDisposable
     {
         // Log startup
         FileLogger.Log("McpServerHost.RunAsync starting message loop...");
+        if (MemoryReclaimer.IdleTimeout > TimeSpan.Zero || MemoryReclaimer.Leases is not null)
+        {
+            MemoryReclaimer.Start(IdleMemoryReclaimer.CheckPeriodFor(MemoryReclaimer.IdleTimeout));
+            FileLogger.Log($"Idle memory reclaim on: unload after {MemoryReclaimer.IdleTimeout.TotalMinutes:F1} min idle; lease directory: {MemoryReclaimer.Leases?.Directory ?? "(cap off)"}.");
+        }
+
         await LogAsync("Roslyn MCP Server starting...");
 
         while (!cancellationToken.IsCancellationRequested)
@@ -178,6 +145,8 @@ public sealed class McpServerHost : IAsyncDisposable
             "tools/list" => HandleToolsList(request),
             "tools/call" => await HandleToolCallAsync(request, cancellationToken),
             "shutdown" => HandleShutdown(request),
+            // MCP base protocol: the receiver of a ping MUST answer promptly with an empty result.
+            "ping" => McpResponse.Success(request.Id, new { }),
             _ => McpResponse.Failure(request.Id, -32601, $"Method not found: {request.Method}")
         };
     }
@@ -242,18 +211,40 @@ public sealed class McpServerHost : IAsyncDisposable
             return McpResponse.Failure(request.Id, -32602, $"Unknown tool: {callParams.Name}");
         }
 
+        var solutionPath = SolutionPathOf(callParams.Arguments);
+        MemoryReclaimer.BeginCall(solutionPath);
         try
         {
             FileLogger.Log($"Executing tool: {callParams.Name}");
             var result = await handler.ExecuteAsync(callParams.Arguments, cancellationToken);
             FileLogger.Log($"Tool completed successfully: {callParams.Name}");
-            return McpResponse.Success(request.Id, result);
+            var limited = ToolResultLimiter.Limit(result, callParams.Name);
+            if (!ReferenceEquals(limited, result))
+                FileLogger.LogWarning($"Tool result over {ToolResultLimiter.DefaultMaxTextChars} characters was truncated: {callParams.Name}");
+            return McpResponse.Success(request.Id, limited);
         }
         catch (Exception ex)
         {
             FileLogger.LogError($"Tool execution failed: {callParams.Name}", ex);
             return McpResponse.Failure(request.Id, -32603, $"Tool execution failed: {ex.Message}");
         }
+        finally
+        {
+            MemoryReclaimer.EndCall(solutionPath);
+        }
+    }
+
+    private static string? SolutionPathOf(JsonElement? arguments)
+    {
+        if (arguments is { ValueKind: JsonValueKind.Object } args &&
+            args.TryGetProperty("solutionPath", out var value) &&
+            value.ValueKind == JsonValueKind.String)
+        {
+            var path = value.GetString();
+            return string.IsNullOrWhiteSpace(path) ? null : path;
+        }
+
+        return null;
     }
 
     private McpResponse HandleShutdown(McpRequest request)
@@ -275,6 +266,8 @@ public sealed class McpServerHost : IAsyncDisposable
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        MemoryReclaimer.Dispose();
+        _sessionManager.Dispose();
         _transport.Dispose();
         await Task.CompletedTask;
     }

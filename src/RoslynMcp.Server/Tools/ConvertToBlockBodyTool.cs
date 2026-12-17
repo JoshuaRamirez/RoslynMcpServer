@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Convert;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,42 +33,23 @@ public sealed class ConvertToBlockBodyTool : IToolHandler
     public string Name => "convert_to_block_body";
 
     /// <inheritdoc />
-    public string Description => "Convert a selected expression-bodied C# member (=> expr) to a block body. Methods become { return expr; } or { expr; } as appropriate; properties and accessors that are expression-bodied are converted too.";
+    public string Description =>
+        "Convert an expression-bodied member (=> expr), property or accessor to a block body. Without allFiles, give sourceFile and memberName or line; column picks among members on that line. allFiles applies to every expression-bodied member and excludes memberName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file"
-            },
-            memberName = new
-            {
-                type = "string",
-                description = "Name of the member to convert"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number of the member (1-based). Required when memberName is omitted.",
-                minimum = 1
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            memberName = Str("Member to convert"),
+            line = LineOf("the member; required without memberName"),
+            column = new { type = "integer", description = "1-based column on line, to pick among matches" },
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -96,8 +78,10 @@ public sealed class ConvertToBlockBodyTool : IToolHandler
             var @params = new ConvertToBlockBodyParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 MemberName = args.MemberName,
                 Line = args.Line,
+                Column = args.Column,
                 Preview = args.Preview ?? false
             };
 
@@ -126,9 +110,11 @@ public sealed class ConvertToBlockBodyTool : IToolHandler
     private sealed class ConvertToBlockBodyArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
         public string? MemberName { get; init; }
         public int? Line { get; init; }
+        public int? Column { get; init; }
         public bool? Preview { get; init; }
     }
 }

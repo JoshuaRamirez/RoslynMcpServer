@@ -114,32 +114,33 @@ This document summarizes all work completed to prepare the RoslynMcp solution fo
 ### GitHub Actions Workflows Created
 
 1. **`.github/workflows/build.yml`** ✓
-   - **Multi-platform builds**: Windows, Linux, macOS
-   - Runs on: push to main/develop, pull requests
-   - Steps:
-     - Checkout code
-     - Setup .NET 9.0
-     - Restore dependencies
-     - Build in Release mode
-     - Run all tests
-     - Upload test results as artifacts
-   - Build summary job for status aggregation
+   - **Fast CI on Linux** for pull requests and pushes to master/develop
+   - `RoslynMcp.Core.Tests` split across 6 parallel shards (`.github/scripts/plan_test_shards.py`)
+   - Server and CLI tests in a separate job that also builds the whole solution
+   - NuGet package cache; restore and build once per job, tests run with `--no-build`
+   - Required check `build (macos-latest)` is a quick stub; `build (ubuntu-latest)` aggregates the Linux test jobs. Release PRs (package `<Version>` changed) also run the full test suite on `windows-latest`, and `build (windows-latest)` fails if those jobs fail; on other PRs and on pushes it is a quick stub. The full Windows/Linux/macOS matrix runs nightly
+   - Test results uploaded as artifacts; build summary job for status aggregation
 
 2. **`.github/workflows/quality.yml`** ✓
-   - **Code quality checks**
+   - **Code quality checks** (runs on Linux)
    - Warnings treated as errors (`/p:TreatWarningsAsErrors=true`)
    - Code analysis enabled
    - Format checking with `dotnet format --verify-no-changes`
-   - Runs on Windows (primary platform)
 
-3. **`.github/workflows/publish.yml`** ✓
+3. **`.github/workflows/nightly.yml`** ✓
+   - **Nightly full matrix** at 09:00 UTC (2:00 AM MST) and on manual dispatch
+   - Full build and all tests on Windows, Linux, and macOS, plus the Windows warnings-as-errors build
+   - Skips scheduled nights when master has not changed since the last successful nightly
+   - Opens or updates one `ci-nightly` issue on failure; closes it on the next green run
+
+4. **`.github/workflows/publish.yml`** ✓
    - **NuGet package publishing**
    - Triggered on: GitHub releases, manual workflow dispatch
    - Steps:
      - Build and test solution
      - Pack RoslynMcp.Contracts
      - Pack RoslynMcp.Core
-     - Push to NuGet.org (requires NUGET_API_KEY secret)
+     - Push to NuGet.org via NuGet Trusted Publishing (OIDC); `NuGet/login@v1` issues a short-lived `NUGET_API_KEY`
      - Upload packages as artifacts
    - Includes version input for manual runs
 
@@ -233,7 +234,7 @@ Build succeeded.
    ```
 
 3. Configure GitHub repository settings
-4. Add NUGET_API_KEY secret
+4. Configure NuGet Trusted Publishing (OIDC); do not add a stored `NUGET_API_KEY` repo secret
 5. Create v0.1.0 release
 
 ---

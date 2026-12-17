@@ -1,9 +1,13 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Convert;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 using Xunit;
 
@@ -71,6 +75,25 @@ public class ConvertAnonymousToClassOperationTests
     }
 
     [Fact]
+    public void Validate_InvalidColumn_Throws()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "RoslynMcpConvertAnonInvalidColumn.cs");
+        File.WriteAllText(path, "class C {}");
+        try
+        {
+            var ex = Assert.Throws<RefactoringException>(() =>
+                ConvertAnonymousToClassOperation.Validate(ValidParams(sourceFile: path, column: 0)));
+
+            Assert.Equal(ErrorCodes.InvalidColumnNumber, ex.ErrorCode);
+            Assert.Equal("1007", ex.ErrorCode);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void Validate_InvalidTypeName_Throws()
     {
         var path = Path.Combine(Path.GetTempPath(), "RoslynMcpConvertAnonInvalidName.cs");
@@ -90,14 +113,14 @@ public class ConvertAnonymousToClassOperationTests
     }
 
     [Fact]
-    public void IsValidTypeName_RejectsInvalidAndKeywords()
+    public void IsValidIdentifier_RejectsInvalidAndKeywords()
     {
-        Assert.False(ConvertAnonymousToClassOperation.IsValidTypeName("123Bad"));
-        Assert.False(ConvertAnonymousToClassOperation.IsValidTypeName("class"));
-        Assert.False(ConvertAnonymousToClassOperation.IsValidTypeName("int"));
-        Assert.False(ConvertAnonymousToClassOperation.IsValidTypeName("@@@"));
-        Assert.True(ConvertAnonymousToClassOperation.IsValidTypeName("Person"));
-        Assert.True(ConvertAnonymousToClassOperation.IsValidTypeName("_Info"));
+        Assert.False(SyntaxIdentifierValidation.IsValidIdentifier("123Bad"));
+        Assert.False(SyntaxIdentifierValidation.IsValidIdentifier("class"));
+        Assert.False(SyntaxIdentifierValidation.IsValidIdentifier("int"));
+        Assert.False(SyntaxIdentifierValidation.IsValidIdentifier("@@@"));
+        Assert.True(SyntaxIdentifierValidation.IsValidIdentifier("Person"));
+        Assert.True(SyntaxIdentifierValidation.IsValidIdentifier("_Info"));
     }
 
     #endregion
@@ -341,6 +364,265 @@ public class ConvertAnonymousToClassOperationTests
         Assert.DoesNotContain("{ class = 1 }", text);
     }
 
+    [SkippableFact]
+    public async Task ConvertAnonymousToClass_ExclusiveEndAtPreviousCreation_ThrowsCannotConvert()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class SameLine
+            {
+                public object Create()
+                {
+                    var first = new { Name = "Ada" }; var second = new { Age = 1 };
+                    return first;
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ConvertAnonymousToClassOperation(workspace.Context);
+        var line = FindLine(source, "var first = new { Name = \"Ada\" }");
+        var firstCreationEndCol = FirstAnonymousCreationEndColumn(source);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ConvertAnonymousToClassParams
+            {
+                SourceFile = workspace.SourcePath,
+                Line = line,
+                Column = firstCreationEndCol,
+                NewTypeName = "Person"
+            }));
+
+        Assert.Equal(ErrorCodes.CannotConvert, ex.ErrorCode);
+        Assert.Equal("3020", ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ConvertAnonymousToClass_Preview_ColumnSelectsSecond_DoesNotModifyFile()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class SameLine
+            {
+                public object Create()
+                {
+                    var first = new { Name = "Ada" }; var second = new { Age = 1 };
+                    return first;
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ConvertAnonymousToClassOperation(workspace.Context);
+        var line = FindLine(source, "var first = new { Name = \"Ada\" }");
+        var secondColumn = ColumnOf(source, "new { Age = 1 }");
+
+        var result = await operation.ExecuteAsync(new ConvertAnonymousToClassParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = secondColumn,
+            NewTypeName = "AgeInfo",
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.NotNull(result.PendingChanges);
+        Assert.Contains(result.PendingChanges, change =>
+            change.AfterSnippet != null &&
+            change.AfterSnippet.Contains("public class AgeInfo") &&
+            change.AfterSnippet.Contains("new AgeInfo { Age = 1 }"));
+        Assert.DoesNotContain(result.PendingChanges, change =>
+            change.AfterSnippet != null &&
+            change.AfterSnippet.Contains("new Person"));
+        Assert.Contains(result.PendingChanges, change =>
+            change.AfterSnippet != null &&
+            change.AfterSnippet.Contains("new { Name = \"Ada\" }"));
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    #endregion
+
+    #region Covering-span column
+
+    [Fact]
+    public void FindAnonymousCreation_OmittedColumn_PicksSingleOnLine()
+    {
+        var root = CSharpSyntaxTree.ParseText(IndentedAnonymousSource).GetRoot();
+        var line = FindLine(IndentedAnonymousSource, "return new { Name = \"Ada\" }");
+        var creation = root.DescendantNodes().OfType<AnonymousObjectCreationExpressionSyntax>().Single();
+        var startCol = creation.GetLocation().GetLineSpan().StartLinePosition.Character + 1;
+        Assert.True(startCol > 1);
+
+        var found = ConvertAnonymousToClassOperation.FindAnonymousCreation(
+            root,
+            new ConvertAnonymousToClassParams
+            {
+                SourceFile = "/tmp/anon.cs",
+                Line = line,
+                NewTypeName = "Person"
+            });
+
+        Assert.Equal(creation.Span, found.Span);
+        Assert.Contains("Name", found.Initializers[0].NameEquals!.Name.Identifier.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FindAnonymousCreation_OmittedColumn_TwoOnLine_ThrowsSymbolAmbiguous()
+    {
+        var root = CSharpSyntaxTree.ParseText(SameLineAnonymousSource).GetRoot();
+        var line = FindLine(SameLineAnonymousSource, "var first = new { Name = \"Ada\" }");
+
+        var ex = Assert.Throws<RefactoringException>(() =>
+            ConvertAnonymousToClassOperation.FindAnonymousCreation(
+                root,
+                new ConvertAnonymousToClassParams
+                {
+                    SourceFile = "/tmp/anon.cs",
+                    Line = line,
+                    NewTypeName = "Person"
+                }));
+
+        Assert.Equal(ErrorCodes.SymbolAmbiguous, ex.ErrorCode);
+        Assert.Contains("column", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void FindAnonymousCreation_ColumnPicksUniqueCoveringCreation()
+    {
+        var root = CSharpSyntaxTree.ParseText(SameLineAnonymousSource).GetRoot();
+        var line = FindLine(SameLineAnonymousSource, "var first = new { Name = \"Ada\" }");
+        var secondColumn = ColumnOf(SameLineAnonymousSource, "new { Age = 1 }");
+
+        var found = ConvertAnonymousToClassOperation.FindAnonymousCreation(
+            root,
+            new ConvertAnonymousToClassParams
+            {
+                SourceFile = "/tmp/anon.cs",
+                Line = line,
+                Column = secondColumn,
+                NewTypeName = "AgeInfo"
+            });
+
+        Assert.Contains("Age", found.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("Name", found.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FindAnonymousCreation_AdjacentCreations_ExclusiveEndDoesNotStealNext()
+    {
+        var root = CSharpSyntaxTree.ParseText(SameLineAnonymousSource).GetRoot();
+        var line = FindLine(SameLineAnonymousSource, "var first = new { Name = \"Ada\" }");
+        var first = root.DescendantNodes().OfType<AnonymousObjectCreationExpressionSyntax>()
+            .First(n => n.ToString().Contains("Name", StringComparison.Ordinal));
+        var firstCreationEndCol = first.GetLocation().GetLineSpan().EndLinePosition.Character + 1;
+        var secondColumn = ColumnOf(SameLineAnonymousSource, "new { Age = 1 }");
+
+        Assert.False(SpanCoverage.SpanCoversColumn(
+            first.GetLocation().GetLineSpan(), line, firstCreationEndCol));
+
+        var exclusiveEnd = Assert.Throws<RefactoringException>(() =>
+            ConvertAnonymousToClassOperation.FindAnonymousCreation(
+                root,
+                new ConvertAnonymousToClassParams
+                {
+                    SourceFile = "/tmp/anon.cs",
+                    Line = line,
+                    Column = firstCreationEndCol,
+                    NewTypeName = "Person"
+                }));
+        Assert.Equal(ErrorCodes.CannotConvert, exclusiveEnd.ErrorCode);
+
+        var atSecond = ConvertAnonymousToClassOperation.FindAnonymousCreation(
+            root,
+            new ConvertAnonymousToClassParams
+            {
+                SourceFile = "/tmp/anon.cs",
+                Line = line,
+                Column = secondColumn,
+                NewTypeName = "AgeInfo"
+            });
+        Assert.Contains("Age", atSecond.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SpanCoversColumn_TreatsEndAsExclusive()
+    {
+        var tree = CSharpSyntaxTree.ParseText(SameLineAnonymousSource);
+        var first = tree.GetRoot().DescendantNodes().OfType<AnonymousObjectCreationExpressionSyntax>()
+            .First(n => n.ToString().Contains("Name", StringComparison.Ordinal));
+        var span = first.GetLocation().GetLineSpan();
+        var line = span.StartLinePosition.Line + 1;
+        var startCol = span.StartLinePosition.Character + 1;
+        var endCol = span.EndLinePosition.Character + 1;
+
+        Assert.True(SpanCoverage.SpanCoversColumn(span, line, startCol));
+        Assert.True(SpanCoverage.SpanCoversColumn(span, line, endCol - 1));
+        Assert.False(SpanCoverage.SpanCoversColumn(span, line, endCol));
+        Assert.False(SpanCoverage.SpanCoversColumn(span, line, startCol - 1));
+    }
+
+    [Fact]
+    public void SpanCoversLine_WithColumn_TreatsEndAsExclusive()
+    {
+        var tree = CSharpSyntaxTree.ParseText(SameLineAnonymousSource);
+        var first = tree.GetRoot().DescendantNodes().OfType<AnonymousObjectCreationExpressionSyntax>()
+            .First(n => n.ToString().Contains("Name", StringComparison.Ordinal));
+        var span = first.GetLocation().GetLineSpan();
+        var line = span.StartLinePosition.Line + 1;
+        var startCol = span.StartLinePosition.Character + 1;
+        var endCol = span.EndLinePosition.Character + 1;
+
+        Assert.True(SpanCoverage.SpanCoversLine(span, line, startCol));
+        Assert.True(SpanCoverage.SpanCoversLine(span, line, endCol - 1));
+        Assert.False(SpanCoverage.SpanCoversLine(span, line, endCol));
+        Assert.False(SpanCoverage.SpanCoversLine(span, line, startCol - 1));
+
+        const string multiLineSource = """
+            class C
+            {
+                void M()
+                {
+                    var first = new
+                    {
+                        Name = "Ada"
+                    };
+                }
+            }
+            """;
+        var multiLineTree = CSharpSyntaxTree.ParseText(multiLineSource);
+        var multiLineFirst = multiLineTree.GetRoot().DescendantNodes().OfType<AnonymousObjectCreationExpressionSyntax>()
+            .First(n => n.ToString().Contains("Name", StringComparison.Ordinal));
+        var multiLineSpan = multiLineFirst.GetLocation().GetLineSpan();
+        var startLine = multiLineSpan.StartLinePosition.Line + 1;
+        var endLine = multiLineSpan.EndLinePosition.Line + 1;
+
+        for (var coveredLine = startLine; coveredLine <= endLine; coveredLine++)
+            Assert.True(SpanCoverage.SpanCoversLine(multiLineSpan, coveredLine, column: null));
+
+        Assert.False(SpanCoverage.SpanCoversLine(multiLineSpan, startLine - 1, column: null));
+        Assert.False(SpanCoverage.SpanCoversLine(multiLineSpan, endLine + 1, column: null));
+    }
+
+    [Fact]
+    public void SpanCoversLine_TreatsEndAsExclusive()
+    {
+        var span = new FileLinePositionSpan(
+            "t.cs",
+            new LinePosition(0, 0),
+            new LinePosition(2, 0));
+
+        Assert.True(SpanCoverage.SpanCoversLine(span, 1, column: null));
+        Assert.True(SpanCoverage.SpanCoversLine(span, 2, column: null));
+        Assert.False(SpanCoverage.SpanCoversLine(span, 3, column: null));
+    }
+
     #endregion
 
     #region Rejects
@@ -421,7 +703,7 @@ public class ConvertAnonymousToClassOperationTests
         var document = workspace.AddDocument(project.Id, "Generated.cs", SourceText.From("class C {}"));
 
         var ex = Assert.Throws<RefactoringException>(() =>
-            ConvertAnonymousToClassOperation.ValidateDocumentIsEditable(document, workspace));
+            DocumentEditableHelpers.ValidateDocumentIsEditable(document, workspace));
 
         Assert.Equal(ErrorCodes.DocumentNotEditable, ex.ErrorCode);
     }
@@ -529,39 +811,73 @@ public class ConvertAnonymousToClassOperationTests
         Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
-    [Fact]
-    public void GetFullNamespaceName_NestedDeclarations_JoinsEnclosingNames()
-    {
-        var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText("""
-            namespace Outer
-            {
-                namespace Inner
-                {
-                    class Worker { }
-                }
-            }
-            """);
-        var inner = tree.GetRoot().DescendantNodes()
-            .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.NamespaceDeclarationSyntax>()
-            .Last();
-
-        Assert.Equal("Inner", inner.Name.ToString());
-        Assert.Equal("Outer.Inner", ConvertAnonymousToClassOperation.GetFullNamespaceName(inner));
-    }
 
     #endregion
 
     #region Helpers
 
+    private const string SameLineAnonymousSource = """
+        class C
+        {
+            void M()
+            {
+                var first = new { Name = "Ada" }; var second = new { Age = 1 };
+            }
+        }
+        """;
+
+    private const string IndentedAnonymousSource = """
+        class C
+        {
+            object M()
+            {
+                return new { Name = "Ada" };
+            }
+        }
+        """;
+
     private static ConvertAnonymousToClassParams ValidParams(
         string? sourceFile = null,
         int line = 7,
-        string newTypeName = "Person") => new()
+        string newTypeName = "Person",
+        int? column = null) => new()
         {
             SourceFile = sourceFile ?? Path.Combine(Path.GetTempPath(), "RoslynMcpConvertAnonMissing.cs"),
             Line = line,
-            NewTypeName = newTypeName
+            NewTypeName = newTypeName,
+            Column = column
         };
+
+    private static int FindLine(string source, string snippet)
+    {
+        var index = source.IndexOf(snippet, StringComparison.Ordinal);
+        Assert.True(index >= 0, $"Snippet not found: {snippet}");
+        var line = 1;
+        for (var i = 0; i < index; i++)
+        {
+            if (source[i] == '\n')
+                line++;
+        }
+
+        return line;
+    }
+
+    private static int ColumnOf(string source, string snippet)
+    {
+        var index = source.IndexOf(snippet, StringComparison.Ordinal);
+        Assert.True(index >= 0, $"Snippet not found: {snippet}");
+        var lineStart = source.LastIndexOf('\n', index) + 1;
+        return index - lineStart + 1;
+    }
+
+    private static int FirstAnonymousCreationEndColumn(string source)
+    {
+        var root = CSharpSyntaxTree.ParseText(source).GetRoot();
+        var first = root.DescendantNodes().OfType<AnonymousObjectCreationExpressionSyntax>()
+            .OrderBy(n => n.SpanStart)
+            .First();
+        return first.GetLocation().GetLineSpan().EndLinePosition.Character + 1;
+    }
 
     private sealed class TempWorkspace : IAsyncDisposable
     {

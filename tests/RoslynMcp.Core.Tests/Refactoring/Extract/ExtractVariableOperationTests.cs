@@ -10,7 +10,7 @@ namespace RoslynMcp.Core.Tests.Refactoring.Extract;
 /// <summary>
 /// Operation-level tests for <see cref="ExtractVariableOperation"/>, including <c>replaceAll</c>.
 /// </summary>
-public class ExtractVariableOperationTests
+public partial class ExtractVariableOperationTests
 {
     private const string DuplicateExpressionSource = """
         namespace TestApp;
@@ -603,6 +603,805 @@ public class ExtractVariableOperationTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    private const string KeywordFollowerSource = """
+        namespace TestApp;
+
+        public record Item(string Name, int Qty);
+
+        public static class P
+        {
+            static object Make() => "hello";
+
+            public static string Run()
+            {
+                var copy = new Item("a", 2) with { Qty = 5 };
+                bool isText = Make() is string;
+                string? asText = Make() as string;
+                int code = Make() switch { string => 1, _ => 0 };
+                return $"{copy.Qty} {isText} {asText} {code}";
+            }
+        }
+        """;
+
+    [SkippableTheory]
+    [InlineData("Make() is", "Make()", "made", "bool isText = made is string;")]
+    [InlineData("Make() as", "Make()", "made", "string? asText = made as string;")]
+    [InlineData("Make() switch", "Make()", "made", "int code = made switch { string => 1, _ => 0 };")]
+    [InlineData("new Item(\"a\", 2) with", "new Item(\"a\", 2)", "item", "var copy = item with { Qty = 5 };")]
+    public async Task ExtractVariable_ExpressionFollowedByKeyword_KeepsSeparatingSpace(
+        string context,
+        string selection,
+        string variableName,
+        string expectedLine)
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(KeywordFollowerSource);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var contextIndex = KeywordFollowerSource.IndexOf(context, StringComparison.Ordinal);
+        Assert.True(contextIndex >= 0);
+        var occurrence = CountOccurrences(KeywordFollowerSource[..contextIndex], selection) + 1;
+        var span = FindSpan(KeywordFollowerSource, selection, occurrence);
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = variableName
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains(expectedLine, updated, StringComparison.Ordinal);
+        var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(updated);
+        Assert.DoesNotContain(
+            tree.GetDiagnostics(),
+            d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+    }
+
+    [SkippableTheory]
+    [InlineData("2147483648", "big")]
+    [InlineData("2_147_483_648", "big")]
+    [InlineData("9223372036854775808", "huge")]
+    [InlineData("9_223_372_036_854_775_808", "huge")]
+    public async Task ExtractVariable_SpecialMinValueUnaryOperand_Fails3116(string operand, string variableName)
+    {
+        // Selecting only the literal operand of -2147483648 / -9223372036854775808
+        // (or digit-separator spellings) must refuse like extract_constant (#3355):
+        // extracting it alone types the local as uint/ulong and breaks the build
+        // (CS0266 / CS0023) or silently widens int→long under var.
+        var source = """
+            namespace TestApp;
+
+            public class Limits
+            {
+                public object Run()
+                {
+                    var value = -OPERAND;
+                    return value;
+                }
+            }
+            """.Replace("OPERAND", operand, StringComparison.Ordinal);
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, operand);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ExtractVariableParams
+            {
+                SourceFile = workspace.SourcePath,
+                StartLine = span.StartLine,
+                StartColumn = span.StartColumn,
+                EndLine = span.EndLine,
+                EndColumn = span.EndColumn,
+                VariableName = variableName
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("special minimum-value unary expression", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(source, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ExtractVariable_FullIntMinValueUnaryExpression_Succeeds()
+    {
+        // Extracting the full -2147483648 expression (not just the operand) stays legal.
+        const string source = """
+            namespace TestApp;
+
+            public class Limits
+            {
+                public int Run()
+                {
+                    int m = -2147483648;
+                    return m;
+                }
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, "-2147483648");
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "min"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("var min = -2147483648;", updated, StringComparison.Ordinal);
+        Assert.Contains("int m = min;", updated, StringComparison.Ordinal);
+        var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(updated);
+        Assert.DoesNotContain(
+            tree.GetDiagnostics(),
+            d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+    }
+
+    [SkippableTheory]
+    [InlineData("var x = -0x8000000000000000;", "0x8000000000000000")]
+    [InlineData("long x = -0x8000000000000000L;", "0x8000000000000000L")]
+    [InlineData("long x = -0x8000_0000_0000_0000;", "0x8000_0000_0000_0000")]
+    [InlineData("var x = -0b1000000000000000000000000000000000000000000000000000000000000000;", "0b1000000000000000000000000000000000000000000000000000000000000000")]
+    [InlineData("int x = -0x80000000;", "0x80000000")]
+    [InlineData("var x = -0x80000000;", "0x80000000")]
+    [InlineData("var x = -0b10000000000000000000000000000000;", "0b10000000000000000000000000000000")]
+    [InlineData("long x = -9223372036854775808L;", "9223372036854775808L")]
+    public async Task ExtractVariable_HexBinarySuffixedMinValueOperand_Fails3116(string declaration, string operand)
+    {
+        // The compiler applies the min-value special case by type, not spelling:
+        // hex / binary / L-suffixed / digit-separated operands typed uint (ulong)
+        // whose negation is int (long) break the same way when extracted alone
+        // (CS0023 / CS0266, or a silent int→long change under var) (#3355).
+        var source = """
+            namespace TestApp;
+
+            public class Limits
+            {
+                public object Run()
+                {
+                    DECLARATION
+                    return x;
+                }
+            }
+            """.Replace("DECLARATION", declaration, StringComparison.Ordinal);
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, operand);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ExtractVariableParams
+            {
+                SourceFile = workspace.SourcePath,
+                StartLine = span.StartLine,
+                StartColumn = span.StartColumn,
+                EndLine = span.EndLine,
+                EndColumn = span.EndColumn,
+                VariableName = "big"
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("special minimum-value unary expression", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(source, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableTheory]
+    [InlineData("var x = -0x8000000000000000;", "0x8000000000000000")]
+    [InlineData("long x = -0x8000000000000000L;", "0x8000000000000000L")]
+    [InlineData("long x = -0x8000_0000_0000_0000;", "0x8000_0000_0000_0000")]
+    [InlineData("var x = -0b1000000000000000000000000000000000000000000000000000000000000000;", "0b1000000000000000000000000000000000000000000000000000000000000000")]
+    [InlineData("int x = -0x80000000;", "0x80000000")]
+    [InlineData("var x = -0x80000000;", "0x80000000")]
+    [InlineData("var x = -0b10000000000000000000000000000000;", "0b10000000000000000000000000000000")]
+    [InlineData("long x = -9223372036854775808L;", "9223372036854775808L")]
+    public async Task ExtractVariable_AllFiles_HexBinarySuffixedMinValueOperand_NotExtractedAlone(string declaration, string operand)
+    {
+        // allFiles skips targets that single-site refuses with 3116 (#3355): the
+        // operand must never become its own local, and the result must compile.
+        var source = """
+            namespace TestApp;
+
+            public class Limits
+            {
+                public object Run()
+                {
+                    DECLARATION
+                    return x;
+                }
+            }
+            """.Replace("DECLARATION", declaration, StringComparison.Ordinal);
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.DoesNotContain("= " + operand + ";", updated, StringComparison.Ordinal);
+        Assert.Contains("-" + operand, updated, StringComparison.Ordinal);
+        AssertCompilesWithoutErrors(updated);
+    }
+
+    [SkippableTheory]
+    [InlineData("2147483648U")]
+    [InlineData("2147483648u")]
+    [InlineData("0x80000000u")]
+    public async Task ExtractVariable_UnsignedSuffixedMinValueOperand_Succeeds(string operand)
+    {
+        // A U suffix makes the negation ordinary uint negation (result long), so
+        // the operand is not the special min-value case and extracts safely (#3355).
+        var source = """
+            namespace TestApp;
+
+            public class Limits
+            {
+                public object Run()
+                {
+                    var value = -OPERAND;
+                    return value;
+                }
+            }
+            """.Replace("OPERAND", operand, StringComparison.Ordinal);
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, operand);
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "big"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("var big = " + operand + ";", updated, StringComparison.Ordinal);
+        Assert.Contains("var value = -big;", updated, StringComparison.Ordinal);
+        AssertCompilesWithoutErrors(updated);
+    }
+
+    [SkippableTheory]
+    [InlineData("0x80000000")]
+    [InlineData("2147483648")]
+    public async Task ExtractVariable_IntMinValueOperandConvertedToLong_Succeeds(string operand)
+    {
+        // `long x = -0x80000000;` types the negation as int and converts it to
+        // long; with the operand extracted, -big is ordinary uint negation (long)
+        // with the same value, so this stays extractable and compiles (#3355).
+        var source = """
+            namespace TestApp;
+
+            public class Limits
+            {
+                public long Run()
+                {
+                    long x = -OPERAND;
+                    return x;
+                }
+            }
+            """.Replace("OPERAND", operand, StringComparison.Ordinal);
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, operand);
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "big"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("var big = " + operand + ";", updated, StringComparison.Ordinal);
+        Assert.Contains("long x = -big;", updated, StringComparison.Ordinal);
+        AssertCompilesWithoutErrors(updated);
+    }
+
+    [SkippableTheory]
+    [InlineData("2147483648")]
+    [InlineData("0x80000000")]
+    public async Task ExtractVariable_IntMinValueOperandInLongArgument_Fails3116(string operand)
+    {
+        // As an argument the int negation is converted to the long parameter, but
+        // extracting the operand would make `-big` a long, so the generic
+        // M<T>(T, string) where T : IEquatable<long> becomes applicable and wins:
+        // still compiles, different method runs. Refuse outside fixed-type targets (#3355, Copilot).
+        var source = """
+            namespace TestApp;
+
+            public static class Calls
+            {
+                public static string M(long x, object y) => "long";
+                public static string M<T>(T x, string y) where T : System.IEquatable<long> => "generic";
+            }
+
+            public class Host
+            {
+                public string Run()
+                {
+                    return Calls.M(-OPERAND, "");
+                }
+            }
+            """.Replace("OPERAND", operand, StringComparison.Ordinal);
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, operand);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ExtractVariableParams
+            {
+                SourceFile = workspace.SourcePath,
+                StartLine = span.StartLine,
+                StartColumn = span.StartColumn,
+                EndLine = span.EndLine,
+                EndColumn = span.EndColumn,
+                VariableName = "big"
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidTargetType, ex.ErrorCode);
+        Assert.Contains("special minimum-value unary expression", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(source, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ExtractVariable_ReplaceAllFromPlainLiteral_SkipsMinValueUnaryOperand()
+    {
+        // Selecting the plain 2147483648 with ReplaceAll must not rewrite the
+        // operand of -2147483648 into `-big` (CS0266 on int) (#3355).
+        const string source = """
+            namespace TestApp;
+
+            public class Limits
+            {
+                public long Run()
+                {
+                    var upper = 2147483648;
+                    var again = 2147483648;
+                    int lower = -2147483648;
+                    return upper + again + lower;
+                }
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, "2147483648");
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "big",
+            ReplaceAll = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("var big = 2147483648;", updated, StringComparison.Ordinal);
+        Assert.Contains("var upper = big;", updated, StringComparison.Ordinal);
+        Assert.Contains("var again = big;", updated, StringComparison.Ordinal);
+        Assert.Contains("int lower = -2147483648;", updated, StringComparison.Ordinal);
+        AssertCompilesWithoutErrors(updated);
+    }
+
+    private static void AssertCompilesWithoutErrors(string code)
+    {
+        var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(code);
+        var trustedAssemblies = ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? string.Empty)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(path => Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(path));
+        var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+            "MinValueCheck",
+            new[] { tree },
+            trustedAssemblies,
+            new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(
+                Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+        Assert.DoesNotContain(
+            compilation.GetDiagnostics(),
+            d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+    }
+
+    [SkippableFact]
+    public async Task ExtractVariable_ExpressionWithTrailingComment_DoesNotDuplicateComment()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Calculator
+            {
+                private static object Make() => "x";
+
+                public bool Run()
+                {
+                    bool isText = Make() /* reason */ is string;
+                    return isText;
+                }
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, "Make() /*");
+        span = (span.StartLine, span.StartColumn, span.EndLine, span.EndColumn - 3);
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "made"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(1, CountOccurrences(updated, "/* reason */"));
+        Assert.Contains("made /* reason */ is string;", updated, StringComparison.Ordinal);
+        Assert.Contains("= Make();", updated, StringComparison.Ordinal);
+        var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(updated);
+        Assert.DoesNotContain(
+            tree.GetDiagnostics(),
+            d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+    }
+
+    #region Declaration placement relative to directive trivia (#2925)
+
+    private const string AfterEndifSource = """
+        using System;
+
+        namespace TestApp;
+
+        public static class Program
+        {
+            static int Price(int qty) => qty * 7;
+
+            public static int Run()
+            {
+                int qty = 4;
+        #if DEBUG
+                Console.WriteLine("debug build");
+        #endif
+                int total = Price(qty) + 1;
+                return total;
+            }
+        }
+        """;
+
+    private const string InsideIfSource = """
+        using System;
+
+        namespace TestApp;
+
+        public static class Program
+        {
+            static int _calls;
+            static int Next() { _calls++; return _calls * 10; }
+
+            public static string Run()
+            {
+                int total = 1;
+        #if DEBUG
+                total += Next() + 5;
+        #else
+                total += 2;
+        #endif
+                return $"total={total} calls={_calls}";
+            }
+        }
+        """;
+
+    private const string DebugOnlyMemberSource = """
+        using System;
+
+        namespace TestApp;
+
+        public static class Program
+        {
+        #if DEBUG
+            static string Trace(int n) => "trace#" + n;
+        #endif
+
+            public static void Run()
+            {
+                int count = 3;
+        #if DEBUG
+                Console.WriteLine(Trace(count) + "!");
+        #else
+                Console.WriteLine("release");
+        #endif
+                Console.WriteLine("done " + count);
+            }
+        }
+        """;
+
+    private const string InsideIfWithCommentAndPragmaSource = """
+        using System;
+
+        namespace TestApp;
+
+        public static class Program
+        {
+            static int _calls;
+            static int Next() { _calls++; return _calls * 10; }
+
+            public static string Run()
+            {
+                int total = 1;
+        #if DEBUG
+                // add the debug bonus
+        #pragma warning disable CS0168
+                total += Next() + 5;
+        #pragma warning restore CS0168
+        #else
+                total += 2;
+        #endif
+                return $"total={total} calls={_calls}";
+            }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task ExtractVariable_InsideIfWithCommentAndPragma_DoesNotDuplicateTrivia()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(InsideIfWithCommentAndPragmaSource);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(InsideIfWithCommentAndPragmaSource, "Next() + 5");
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "bonus"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(1, CountOccurrences(updated, "// add the debug bonus"));
+        Assert.Equal(1, CountOccurrences(updated, "#pragma warning disable CS0168"));
+        var ifIndex = updated.IndexOf("#if DEBUG", StringComparison.Ordinal);
+        var declIndex = updated.IndexOf("var bonus = Next() + 5;", StringComparison.Ordinal);
+        var elseIndex = updated.IndexOf("#else", StringComparison.Ordinal);
+        Assert.True(ifIndex >= 0 && declIndex > ifIndex && declIndex < elseIndex, updated);
+        // The moved expression must stay inside the #pragma's scope.
+        var pragmaIndex = updated.IndexOf("#pragma warning disable CS0168", StringComparison.Ordinal);
+        Assert.True(pragmaIndex > ifIndex && pragmaIndex < declIndex, updated);
+        Assert.Contains("total += bonus;", updated, StringComparison.Ordinal);
+        Assert.Contains("\n        var bonus = Next() + 5;\n", updated, StringComparison.Ordinal);
+        AssertCompilesInDebugAndRelease(updated);
+    }
+
+    [SkippableFact]
+    public async Task ExtractVariable_AfterEndif_PlacesDeclarationAfterEndif()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(AfterEndifSource);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(AfterEndifSource, "Price(qty)");
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "price"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertDeclarationAfterClosingDirective(updated, "#endif", "var price = Price(qty);");
+        Assert.Contains("int total = price", updated, StringComparison.Ordinal);
+        AssertCompilesInDebugAndRelease(updated);
+    }
+
+    [SkippableFact]
+    public async Task ExtractVariable_InsideIf_KeepsDeclarationInsideIf()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(InsideIfSource);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(InsideIfSource, "Next() + 5");
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "bonus"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertDeclarationInsideOpeningDirective(updated, "#if DEBUG", "var bonus = Next() + 5;", "#else");
+        Assert.Contains("total += bonus;", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("total += Next() + 5;", updated, StringComparison.Ordinal);
+        AssertCompilesInDebugAndRelease(updated);
+    }
+
+    [SkippableFact]
+    public async Task ExtractVariable_DebugOnlyMember_KeepsDeclarationInsideIf()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(DebugOnlyMemberSource);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(DebugOnlyMemberSource, "Trace(count)");
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "line"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertDeclarationInsideOpeningDirective(updated, "#if DEBUG", "var line = Trace(count);", "#else");
+        AssertCompilesInDebugAndRelease(updated);
+    }
+
+    [SkippableFact]
+    public async Task ExtractVariable_ReplaceAll_AfterEndif_PlacesDeclarationAfterEndif()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public static class Program
+            {
+                public static int Run(int qty)
+                {
+                    #if DEBUG
+                    Console.WriteLine("debug build");
+                    #endif
+                    int area = (qty * 7) * (qty * 7);
+                    return area;
+                }
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, "qty * 7");
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "side",
+            ReplaceAll = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertDeclarationAfterClosingDirective(updated, "#endif", "var side = qty * 7;");
+        Assert.Contains("(side) * (side)", updated, StringComparison.Ordinal);
+        AssertCompilesInDebugAndRelease(updated);
+    }
+
+    [SkippableFact]
+    public async Task ExtractVariable_AfterRegion_PlacesDeclarationAfterEndRegion()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public static class Program
+            {
+                static int Price(int qty) => qty * 7;
+
+                public static int Run()
+                {
+                    int qty = 4;
+                    #region Setup
+                    Console.WriteLine("setup");
+                    #endregion
+                    int total = Price(qty) + 1;
+                    return total;
+                }
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ExtractVariableOperation(workspace.Context);
+        var span = FindSpan(source, "Price(qty)");
+
+        var result = await operation.ExecuteAsync(new ExtractVariableParams
+        {
+            SourceFile = workspace.SourcePath,
+            StartLine = span.StartLine,
+            StartColumn = span.StartColumn,
+            EndLine = span.EndLine,
+            EndColumn = span.EndColumn,
+            VariableName = "price"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        AssertDeclarationAfterClosingDirective(updated, "#endregion", "var price = Price(qty);");
+        AssertCompilesInDebugAndRelease(updated);
+    }
+
+    private static void AssertDeclarationAfterClosingDirective(string code, string closing, string declaration)
+    {
+        var closeIndex = code.IndexOf(closing, StringComparison.Ordinal);
+        var declIndex = code.IndexOf(declaration, StringComparison.Ordinal);
+        Assert.True(closeIndex >= 0, $"Missing {closing}");
+        Assert.True(declIndex >= 0, $"Missing {declaration}");
+        Assert.True(declIndex > closeIndex, $"{declaration} should come after {closing}");
+        var between = code[closeIndex..declIndex];
+        Assert.DoesNotContain("#if", between, StringComparison.Ordinal);
+    }
+
+    private static void AssertDeclarationInsideOpeningDirective(
+        string code, string opening, string declaration, string closing)
+    {
+        var openIndex = code.LastIndexOf(opening, StringComparison.Ordinal);
+        // For DebugOnlyMemberSource there is also #if DEBUG on the Trace method.
+        // Use the #if that precedes the extracted WriteLine / total += by taking
+        // the last opening before the declaration is not reliable if we also
+        // require it to be before closing. Prefer the opening immediately
+        // before the declaration.
+        var declIndex = code.IndexOf(declaration, StringComparison.Ordinal);
+        Assert.True(declIndex >= 0, $"Missing {declaration}");
+        openIndex = code.LastIndexOf(opening, declIndex, StringComparison.Ordinal);
+        var closeIndex = code.IndexOf(closing, declIndex, StringComparison.Ordinal);
+        if (closeIndex < 0)
+            closeIndex = code.IndexOf(closing, StringComparison.Ordinal);
+        Assert.True(openIndex >= 0, $"Missing {opening} before {declaration}");
+        Assert.True(closeIndex > declIndex, $"{declaration} should come before {closing}");
+        Assert.True(openIndex < declIndex, $"{declaration} should come after {opening}");
+    }
+
+    private static void AssertCompilesInDebugAndRelease(string code)
+    {
+        foreach (var symbols in new[] { Array.Empty<string>(), new[] { "DEBUG" } })
+        {
+            var options = new Microsoft.CodeAnalysis.CSharp.CSharpParseOptions(
+                preprocessorSymbols: symbols);
+            var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(code, options);
+            var trustedAssemblies = ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? string.Empty)
+                .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                .Select(path => Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(path));
+            var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+                "DirectivePlacementCheck",
+                new[] { tree },
+                trustedAssemblies,
+                new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(
+                    Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+            Assert.DoesNotContain(
+                compilation.GetDiagnostics(),
+                d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+        }
+    }
+
+    #endregion
+
     private static string NormalizeNewlines(string text) =>
         text.Replace("\r\n", "\n");
 
@@ -656,6 +1455,9 @@ public class ExtractVariableOperationTests
         return (line, column);
     }
 
+
+
+
     private sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }
@@ -663,16 +1465,19 @@ public class ExtractVariableOperationTests
         public required string SourcePath { get; init; }
         public required WorkspaceContext Context { get; init; }
 
-        public static async Task<TempWorkspace> CreateAsync(string source, string fileName = "Calculator.cs")
+        public static Task<TempWorkspace> CreateAsync(string source, string fileName = "Calculator.cs") =>
+            CreateAsync((fileName, source));
+
+        public static async Task<TempWorkspace> CreateAsync(params (string FileName, string Source)[] files)
         {
             Skip.IfNot(ModuleInitializer.MsBuildAvailable, ModuleInitializer.MsBuildError ?? "MSBuild not available");
+            if (files.Length == 0)
+                throw new ArgumentException("At least one source file is required.", nameof(files));
 
             var directory = Path.Combine(Path.GetTempPath(), "RoslynMcpExtractVariable_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(directory);
 
             var projectPath = Path.Combine(directory, "TestApp.csproj");
-            var sourcePath = Path.Combine(directory, fileName);
-
             await File.WriteAllTextAsync(projectPath, """
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
@@ -681,23 +1486,35 @@ public class ExtractVariableOperationTests
                   </PropertyGroup>
                 </Project>
                 """);
-            await File.WriteAllTextAsync(sourcePath, source);
+
+            string? firstSourcePath = null;
+            foreach (var (fileName, source) in files)
+            {
+                var sourcePath = Path.Combine(directory, fileName);
+                Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+                await File.WriteAllTextAsync(sourcePath, source);
+                firstSourcePath ??= sourcePath;
+            }
 
             try
             {
                 var provider = new MSBuildWorkspaceProvider();
                 var context = await provider.CreateContextAsync(projectPath);
-                if (context.GetDocumentByPath(sourcePath) == null)
+                foreach (var (fileName, _) in files)
                 {
-                    context.Dispose();
-                    throw new InvalidOperationException($"Workspace loaded but did not include {sourcePath}.");
+                    var sourcePath = Path.Combine(directory, fileName);
+                    if (context.GetDocumentByPath(sourcePath) == null)
+                    {
+                        context.Dispose();
+                        throw new InvalidOperationException($"Workspace loaded but did not include {sourcePath}.");
+                    }
                 }
 
                 return new TempWorkspace
                 {
                     DirectoryPath = directory,
                     ProjectPath = projectPath,
-                    SourcePath = sourcePath,
+                    SourcePath = firstSourcePath!,
                     Context = context
                 };
             }

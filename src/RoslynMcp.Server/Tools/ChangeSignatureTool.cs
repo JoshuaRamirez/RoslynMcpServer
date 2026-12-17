@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Signature;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,35 +33,21 @@ public sealed class ChangeSignatureTool : IToolHandler
     public string Name => "change_signature";
 
     /// <inheritdoc />
-    public string Description => "Add, remove, or reorder method parameters and update all call sites.";
+    public string Description => "Add, remove or reorder a method's parameters and update all call sites. Without allFiles, sourceFile is required; allFiles applies the same parameters to every eligible method and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "methodName", "parameters" },
+        required = new[] { "solutionPath", "parameters" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the method"
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method to modify"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number for disambiguation if multiple methods have the same name (1-based)"
-            },
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method to change"),
+            line = Line,
+            column = Column,
             parameters = new
             {
                 type = "array",
@@ -105,12 +92,7 @@ public sealed class ChangeSignatureTool : IToolHandler
                 },
                 description = "Parameter changes to apply"
             },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -139,8 +121,10 @@ public sealed class ChangeSignatureTool : IToolHandler
             var @params = new ChangeSignatureParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 MethodName = args.MethodName,
                 Line = args.Line,
+                Column = args.Column,
                 Parameters = args.Parameters?.Select(p => new ParameterChange
                 {
                     OriginalName = p.OriginalName,
@@ -178,9 +162,11 @@ public sealed class ChangeSignatureTool : IToolHandler
     private sealed class ChangeSignatureArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string MethodName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? MethodName { get; init; }
         public int? Line { get; init; }
+        public int? Column { get; init; }
         public List<ParameterChangeArg>? Parameters { get; init; }
         public bool? Preview { get; init; }
     }

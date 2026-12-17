@@ -69,8 +69,70 @@ public class ConvertExpressionBodyToolTests
         }
 
         Assert.Contains("solutionPath", requiredFields);
-        Assert.Contains("sourceFile", requiredFields);
+        Assert.DoesNotContain("sourceFile", requiredFields);
+        Assert.DoesNotContain("allFiles", requiredFields);
         Assert.Contains("direction", requiredFields);
+        Assert.DoesNotContain("memberName", requiredFields);
+        Assert.DoesNotContain("line", requiredFields);
+        Assert.DoesNotContain("column", requiredFields);
+    }
+
+    [Fact]
+    public void GetDefinition_HasProperties_ForColumnAndPreview()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var properties = doc.RootElement.GetProperty("properties");
+
+        Assert.True(properties.TryGetProperty("column", out _));
+        Assert.True(properties.TryGetProperty("line", out _));
+        Assert.True(properties.TryGetProperty("memberName", out _));
+        Assert.True(properties.TryGetProperty("direction", out _));
+        Assert.True(properties.TryGetProperty("preview", out _));
+        Assert.True(properties.TryGetProperty("allFiles", out _));
+        Assert.False(RequiredFieldsContains(doc, "column"));
+    }
+
+    [Fact]
+    public void GetDefinition_AllFilesProperty_DefaultsToFalse()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
+
+        Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
+        Assert.False(allFiles.GetProperty("default").GetBoolean());
+    }
+
+    [Fact]
+    public void GetDefinition_SourceFileProperty_MentionsLimitWalkWhenAllFiles()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
+        var description = sourceFile.GetProperty("description").GetString();
+        Assert.Contains("limits the walk", description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void GetDefinition_DescriptionMentionsAllFiles()
+    {
+        Assert.Contains("excludes memberName, line and column", _tool.Description);
+        Assert.Contains("Without allFiles, give sourceFile and memberName or line", _tool.Description);
+    }
+
+    private static bool RequiredFieldsContains(JsonDocument doc, string name)
+    {
+        foreach (var item in doc.RootElement.GetProperty("required").EnumerateArray())
+        {
+            if (item.GetString() == name)
+                return true;
+        }
+
+        return false;
     }
 
     #endregion
@@ -100,6 +162,25 @@ public class ConvertExpressionBodyToolTests
         // Assert
         // The tool will try to deserialize and proceed, but fail when accessing workspace
         Assert.True(result.IsError);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_AllFilesTrueWithoutSourceFile_AcceptsArgs()
+    {
+        var args = JsonDocument.Parse("""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "allFiles": true,
+                "direction": "ToExpressionBody"
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        // ThrowingWorkspaceProvider rejects workspace creation; args including allFiles parsed.
+        Assert.True(result.IsError);
+        Assert.DoesNotContain("Failed to parse arguments", GetResultText(result));
+        Assert.DoesNotContain("Arguments required", GetResultText(result));
     }
 
     #endregion

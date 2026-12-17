@@ -6,8 +6,9 @@ using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
-using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 using SymbolKind = RoslynMcp.Contracts.Enums.SymbolKind;
 
@@ -41,11 +42,7 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
         if (string.IsNullOrWhiteSpace(@params.NewTypeName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "newTypeName is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
-
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile);
 
         if (@params.Line < 1)
             throw new RefactoringException(ErrorCodes.InvalidLineNumber, "line must be >= 1.");
@@ -56,38 +53,11 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
         if (!File.Exists(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
 
-        if (!IsValidTypeName(@params.NewTypeName))
+        if (!SyntaxIdentifierValidation.IsValidIdentifier(@params.NewTypeName))
         {
             throw new RefactoringException(
                 ErrorCodes.InvalidSymbolName,
                 $"'{@params.NewTypeName}' is not a valid C# type name.");
-        }
-    }
-
-    /// <summary>
-    /// Rejects documents that cannot receive source edits.
-    /// </summary>
-    internal static void ValidateDocumentIsEditable(Document document, Microsoft.CodeAnalysis.Workspace workspace)
-    {
-        if (document is SourceGeneratedDocument)
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (source-generated).");
-        }
-
-        if (string.IsNullOrWhiteSpace(document.FilePath) || !File.Exists(document.FilePath))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable.");
-        }
-
-        if (!workspace.CanApplyChange(ApplyChangesKind.ChangeDocument))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (workspace cannot apply changes).");
         }
     }
 
@@ -98,7 +68,7 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
         CancellationToken cancellationToken)
     {
         var document = GetDocumentOrThrow(@params.SourceFile);
-        ValidateDocumentIsEditable(document, Context.Workspace);
+        DocumentEditableHelpers.ValidateDocumentIsEditable(document, Context.Workspace);
 
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
@@ -108,7 +78,7 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
         var creation = FindAnonymousCreation(root, @params);
         var anonymousType = GetAnonymousType(semanticModel, creation);
         var members = GetAnonymousMembers(anonymousType);
-        var targetNamespace = GetContainingNamespaceName(semanticModel, creation);
+        var targetNamespace = NamespaceNameHelpers.GetContainingNamespaceName(semanticModel, creation);
 
         await ValidateNoNameConflictAsync(document, @params.NewTypeName, targetNamespace, cancellationToken);
 
@@ -121,9 +91,9 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
             creations.Add(new CreationTarget(document, creation.Span));
 
         foreach (var target in creations)
-            ValidateDocumentIsEditable(target.Document, Context.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(target.Document, Context.Workspace);
 
-        var insertPosition = GetTypeInsertionPosition(root, creation);
+        var insertPosition = TypeInsertionHelpers.GetTypeInsertionPosition(root, creation);
         ValidateMembersForGeneratedType(members, semanticModel, insertPosition);
         var typeDeclaration = CreateNamedType(
             @params.NewTypeName,
@@ -174,32 +144,13 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
             0);
     }
 
-    internal static bool IsValidTypeName(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-            return false;
-
-        if (name.StartsWith('@') && name.Length > 1)
-        {
-            var bare = name[1..];
-            return SyntaxFacts.IsValidIdentifier(bare) ||
-                   SyntaxFacts.GetKeywordKind(bare) != SyntaxKind.None;
-        }
-
-        if (!SyntaxFacts.IsValidIdentifier(name))
-            return false;
-
-        var keywordKind = SyntaxFacts.GetKeywordKind(name);
-        return keywordKind == SyntaxKind.None || !SyntaxFacts.IsReservedKeyword(keywordKind);
-    }
-
     internal static AnonymousObjectCreationExpressionSyntax FindAnonymousCreation(
         SyntaxNode root,
         ConvertAnonymousToClassParams @params)
     {
         var candidates = root.DescendantNodes()
             .OfType<AnonymousObjectCreationExpressionSyntax>()
-            .Where(n => SpanCoversLine(n.GetLocation().GetLineSpan(), @params.Line, @params.Column))
+            .Where(n => SpanCoverage.SpanCoversLine(n.GetLocation().GetLineSpan(), @params.Line, @params.Column))
             .ToList();
 
         if (candidates.Count == 1)
@@ -215,7 +166,7 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
         if (@params.Column.HasValue)
         {
             var atColumn = candidates
-                .Where(n => SpanCoversColumn(n.GetLocation().GetLineSpan(), @params.Line, @params.Column.Value))
+                .Where(n => SpanCoverage.SpanCoversColumn(n.GetLocation().GetLineSpan(), @params.Line, @params.Column.Value))
                 .ToList();
             if (atColumn.Count == 1)
                 return atColumn[0];
@@ -286,7 +237,7 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
     {
         var properties = members.Select(member =>
         {
-            var typeText = ToContextValidTypeName(member.Type, semanticModel, insertPosition);
+            var typeText = ContextValidTypeHelpers.ToContextValidTypeName(member.Type, semanticModel, insertPosition);
             var accessors = new[]
             {
                 SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
@@ -389,18 +340,6 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
         };
     }
 
-    internal static string ToContextValidTypeName(ITypeSymbol type, SemanticModel model, int position)
-    {
-        var display = type.ToMinimalDisplayString(model, position);
-        if (string.IsNullOrWhiteSpace(display) || TypeNameBindsToDifferentType(display, type, model, position))
-        {
-            display = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat
-                .WithGlobalNamespaceStyle(SymbolDisplayGlobalNamespaceStyle.Omitted));
-        }
-
-        return display;
-    }
-
     internal static void ValidateMembersForGeneratedType(
         IReadOnlyList<AnonymousMember> members,
         SemanticModel semanticModel,
@@ -408,84 +347,20 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
     {
         foreach (var member in members)
         {
-            if (IsLessAccessibleThanPublic(member.Type))
+            if (ContextValidTypeHelpers.IsLessAccessibleThanPublic(member.Type))
             {
                 throw new RefactoringException(
                     ErrorCodes.BreaksAccessibility,
                     $"Anonymous member type '{member.Type.ToDisplayString()}' is less accessible than the generated public type.");
             }
 
-            if (!MemberTypeBindsAtInsertion(member.Type, semanticModel, insertPosition))
+            if (!ContextValidTypeHelpers.MemberTypeBindsAtInsertion(member.Type, semanticModel, insertPosition))
             {
                 throw new RefactoringException(
                     ErrorCodes.CannotConvert,
                     $"Anonymous member type '{member.Type.ToDisplayString()}' is not available at the generated type location.");
             }
         }
-    }
-
-    internal static bool MemberTypeBindsAtInsertion(ITypeSymbol type, SemanticModel model, int position)
-    {
-        if (ContainsTypeParameter(type))
-            return false;
-
-        var display = ToContextValidTypeName(type, model, position);
-        return !TypeNameBindsToDifferentType(display, type, model, position);
-    }
-
-    internal static bool ContainsTypeParameter(ITypeSymbol type)
-    {
-        if (type is ITypeParameterSymbol)
-            return true;
-
-        if (type is IArrayTypeSymbol array)
-            return ContainsTypeParameter(array.ElementType);
-
-        if (type is IPointerTypeSymbol pointer)
-            return ContainsTypeParameter(pointer.PointedAtType);
-
-        if (type is INamedTypeSymbol named)
-        {
-            foreach (var argument in named.TypeArguments)
-            {
-                if (ContainsTypeParameter(argument))
-                    return true;
-            }
-        }
-
-        return false;
-    }
-
-    internal static bool IsLessAccessibleThanPublic(ITypeSymbol type)
-    {
-        if (type is IArrayTypeSymbol array)
-            return IsLessAccessibleThanPublic(array.ElementType);
-
-        if (type is IPointerTypeSymbol pointer)
-            return IsLessAccessibleThanPublic(pointer.PointedAtType);
-
-        if (type is INamedTypeSymbol named)
-        {
-            if (GetEffectiveAccessibility(named) is not (Accessibility.Public or Accessibility.NotApplicable))
-                return true;
-
-            foreach (var argument in named.TypeArguments)
-            {
-                if (IsLessAccessibleThanPublic(argument))
-                    return true;
-            }
-        }
-
-        return false;
-    }
-
-    internal static Accessibility GetEffectiveAccessibility(ISymbol symbol)
-    {
-        var current = symbol.DeclaredAccessibility;
-        for (var container = symbol.ContainingType; container != null; container = container.ContainingType)
-            current = MinAccessibility(current, container.DeclaredAccessibility);
-
-        return current;
     }
 
     internal static SyntaxToken CreateIdentifier(string name)
@@ -496,23 +371,6 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
             return SyntaxFactory.VerbatimIdentifier(default, bare, bare, default);
 
         return SyntaxFactory.Identifier(bare);
-    }
-
-    internal static string? GetContainingNamespaceName(SemanticModel semanticModel, SyntaxNode node)
-    {
-        var enclosing = semanticModel.GetEnclosingSymbol(node.SpanStart);
-        var fromSymbol = ToNamespaceName(enclosing?.ContainingNamespace);
-        if (!string.IsNullOrEmpty(fromSymbol))
-            return fromSymbol;
-
-        return GetContainingNamespaceName(node);
-    }
-
-    internal static string? GetContainingNamespaceName(SyntaxNode node)
-    {
-        var name = GetFullNamespaceName(
-            node.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().FirstOrDefault());
-        return string.IsNullOrEmpty(name) ? null : name;
     }
 
     internal readonly record struct AnonymousMember(string Name, ITypeSymbol Type);
@@ -554,7 +412,7 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
 
         foreach (var symbol in simpleMatches.OfType<INamedTypeSymbol>())
         {
-            if (NamespacesEqual(symbol.ContainingNamespace, targetNamespace))
+            if (NamespaceEqualityHelpers.NamespacesEqual(symbol.ContainingNamespace, targetNamespace))
             {
                 throw new RefactoringException(
                     ErrorCodes.NameConflictScope,
@@ -664,10 +522,10 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
 
             if (documentId == originatingDocument.Id)
             {
-                var insertionHost = FindNamespace(root, targetNamespace) ?? root;
+                var insertionHost = TypeInsertionHelpers.FindNamespace(root, targetNamespace) ?? root;
                 var typeToInsert = typeDeclaration
                     .WithLeadingTrivia(SyntaxFactory.ElasticCarriageReturnLineFeed, SyntaxFactory.ElasticCarriageReturnLineFeed);
-                root = InsertTypeDeclaration(root, insertionHost, typeToInsert);
+                root = TypeInsertionHelpers.InsertTypeDeclaration(root, insertionHost, typeToInsert);
             }
 
             solution = document.WithSyntaxRoot(root).Project.Solution;
@@ -676,50 +534,10 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
         return solution;
     }
 
-    private static SyntaxNode InsertTypeDeclaration(
-        SyntaxNode root,
-        SyntaxNode? insertionHost,
-        TypeDeclarationSyntax typeDeclaration)
-    {
-        switch (insertionHost)
-        {
-            case BaseNamespaceDeclarationSyntax ns:
-                return root.ReplaceNode(ns, ns.AddMembers(typeDeclaration));
-            case CompilationUnitSyntax:
-                return ((CompilationUnitSyntax)root).AddMembers(typeDeclaration);
-            default:
-                if (root is CompilationUnitSyntax compilationUnit)
-                    return compilationUnit.AddMembers(typeDeclaration);
-                throw new RefactoringException(
-                    ErrorCodes.RoslynError,
-                    "Could not find a compilable location for the new type.");
-        }
-    }
-
-    private static BaseNamespaceDeclarationSyntax? FindNamespace(SyntaxNode root, string? targetNamespace)
-    {
-        if (string.IsNullOrEmpty(targetNamespace))
-            return null;
-
-        return root.DescendantNodes()
-            .OfType<BaseNamespaceDeclarationSyntax>()
-            .LastOrDefault(ns => string.Equals(GetFullNamespaceName(ns), targetNamespace, StringComparison.Ordinal));
-    }
-
-    private static int GetTypeInsertionPosition(SyntaxNode root, SyntaxNode creation)
-    {
-        var ns = creation.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().FirstOrDefault();
-        if (ns is NamespaceDeclarationSyntax blockNamespace)
-            return blockNamespace.CloseBraceToken.SpanStart;
-        if (ns != null)
-            return ns.Span.End;
-        return root.Span.End;
-    }
-
     private static string TypeNameForCreation(SyntaxNode creation, string newTypeName, string? targetNamespace)
     {
-        var creationNamespace = GetContainingNamespaceName(creation);
-        if (NamespacesEqual(creationNamespace, targetNamespace))
+        var creationNamespace = NamespaceNameHelpers.GetContainingNamespaceName(creation);
+        if (NamespaceEqualityHelpers.NamespacesEqual(creationNamespace, targetNamespace))
             return newTypeName;
 
         var root = creation.SyntaxTree.GetRoot();
@@ -731,49 +549,11 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
             : $"{targetNamespace}.{newTypeName}";
     }
 
-    private static bool NamespacesEqual(string? left, string? right)
-    {
-        if (string.IsNullOrEmpty(left) && string.IsNullOrEmpty(right))
-            return true;
-        return string.Equals(left, right, StringComparison.Ordinal);
-    }
-
-    internal static string? GetFullNamespaceName(BaseNamespaceDeclarationSyntax? ns)
-    {
-        if (ns == null)
-            return null;
-
-        var parts = ns.AncestorsAndSelf()
-            .OfType<BaseNamespaceDeclarationSyntax>()
-            .Reverse()
-            .Select(n => n.Name.ToString())
-            .Where(part => !string.IsNullOrEmpty(part));
-
-        var joined = string.Join(".", parts);
-        return string.IsNullOrEmpty(joined) ? null : joined;
-    }
-
     private static bool HasUsing(SyntaxNode root, string namespaceName)
     {
         return root.DescendantNodes()
             .OfType<UsingDirectiveSyntax>()
             .Any(u => u.Name != null && u.Name.ToString() == namespaceName);
-    }
-
-    private static string? ToNamespaceName(INamespaceSymbol? symbol)
-    {
-        if (symbol == null || symbol.IsGlobalNamespace)
-            return null;
-
-        var name = symbol.ToDisplayString();
-        return string.IsNullOrEmpty(name) ? null : name;
-    }
-
-    private static bool NamespacesEqual(INamespaceSymbol? symbol, string? name)
-    {
-        if (symbol == null || symbol.IsGlobalNamespace)
-            return string.IsNullOrEmpty(name);
-        return string.Equals(symbol.ToDisplayString(), name, StringComparison.Ordinal);
     }
 
     private static bool MembersMatch(IReadOnlyList<AnonymousMember> left, IReadOnlyList<AnonymousMember> right)
@@ -791,65 +571,6 @@ public sealed class ConvertAnonymousToClassOperation : RefactoringOperationBase<
 
         return true;
     }
-
-    private static bool SpanCoversLine(FileLinePositionSpan span, int line, int? column)
-    {
-        var startLine = span.StartLinePosition.Line + 1;
-        var endLine = span.EndLinePosition.Line + 1;
-        if (line < startLine || line > endLine)
-            return false;
-
-        if (!column.HasValue)
-            return true;
-
-        return SpanCoversColumn(span, line, column.Value);
-    }
-
-    private static bool SpanCoversColumn(FileLinePositionSpan span, int line, int column)
-    {
-        var startLine = span.StartLinePosition.Line + 1;
-        var endLine = span.EndLinePosition.Line + 1;
-        var startCol = span.StartLinePosition.Character + 1;
-        var endCol = span.EndLinePosition.Character + 1;
-
-        if (line < startLine || line > endLine)
-            return false;
-        if (line == startLine && column < startCol)
-            return false;
-        if (line == endLine && column > endCol)
-            return false;
-        return true;
-    }
-
-    private static bool TypeNameBindsToDifferentType(
-        string display,
-        ITypeSymbol expected,
-        SemanticModel model,
-        int position)
-    {
-        var parsed = SyntaxFactory.ParseTypeName(display);
-        var spec = model.GetSpeculativeTypeInfo(position, parsed, SpeculativeBindingOption.BindAsTypeOrNamespace);
-        if (spec.Type == null || spec.Type.TypeKind == TypeKind.Error)
-            return true;
-
-        return !SymbolEqualityComparer.Default.Equals(spec.Type, expected);
-    }
-
-    private static Accessibility MinAccessibility(Accessibility left, Accessibility right)
-    {
-        return AccessibilityRank(left) <= AccessibilityRank(right) ? left : right;
-    }
-
-    private static int AccessibilityRank(Accessibility accessibility) => accessibility switch
-    {
-        Accessibility.Private => 0,
-        Accessibility.ProtectedAndInternal => 1,
-        Accessibility.Protected => 2,
-        Accessibility.Internal => 3,
-        Accessibility.ProtectedOrInternal => 4,
-        Accessibility.Public => 5,
-        _ => 5
-    };
 
     private static async Task<RefactoringResult> CreatePreviewResultAsync(
         Guid operationId,

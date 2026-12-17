@@ -8,14 +8,25 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <RootNamespace>RoslynMcp.Server</RootNamespace>
 
+    <!-- Memory: one server runs per Claude Code session, so dozens can sit idle at once. Workstation,
+         non-concurrent GC with conserve-memory keeps each idle heap small; the idle reclaimer
+         (Memory/IdleMemoryReclaimer.cs) unloads workspaces and compacts after ROSLYN_MCP_IDLE_UNLOAD_MINUTES. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+
     <!-- .NET Global Tool Configuration -->
     <IsPackable>true</IsPackable>
     <PackAsTool>true</PackAsTool>
+    <!-- Roll forward to the newest installed .NET major runtime, so the tool starts on machines that have
+         .NET 10+ but not the .NET 9 runtime it targets (#3708). LatestMajor also moves off .NET 9 when a newer
+         runtime is installed, so MSBuild from the newest SDK can be loaded. -->
+    <RollForward>LatestMajor</RollForward>
+
     <ToolCommandName>roslyn-mcp</ToolCommandName>
 
     <!-- NuGet Package Metadata -->
     <PackageId>RoslynMcp.Server</PackageId>
-    <Version>0.4.0</Version>
+    <Version>0.24.0</Version>
     <Authors>Joshua Ramirez</Authors>
     <Company>RedJay</Company>
     <Description>MCP Server for Roslyn-powered C# refactoring operations. Install as a global tool to use with Claude Code, Claude Desktop, or other MCP clients. Provides 50 tools: 27 refactoring operations, 5 code navigation tools, 6 analysis and metrics tools, 4 code generation tools, and 8 code conversion tools.</Description>
@@ -32,6 +43,10 @@
 
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
   </ItemGroup>
 
   <ItemGroup>

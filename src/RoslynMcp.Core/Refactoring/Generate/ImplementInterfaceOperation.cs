@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
@@ -14,6 +15,19 @@ namespace RoslynMcp.Core.Refactoring.Generate;
 
 /// <summary>
 /// Generates interface member implementations for a type.
+/// Honors optional <c>line</c> / <c>column</c> to disambiguate same-named
+/// types in one file (identifier preferred, then smallest containing type).
+/// Honors <c>replaceExisting</c> to include already-implemented interface
+/// members, remove those declarations (including across partials) by
+/// signature, and insert a standard generated stub. Property/event accessors
+/// are never emitted as ordinary methods. Extra modifiers on the old
+/// implementation are not copied.
+/// Honors optional <c>allFiles</c> to walk every C# document (or the
+/// optional single <c>sourceFile</c>) and implement missing members of
+/// already-declared interfaces on every eligible
+/// <see cref="TypeDeclarationSyntax"/>. Bulk uses
+/// <c>typeSymbol.AllInterfaces</c> only — it does not
+/// <c>TypeResolver</c>-hunt undeclared interfaces.
 /// </summary>
 public sealed class ImplementInterfaceOperation : RefactoringOperationBase<ImplementInterfaceParams>
 {
@@ -25,8 +39,30 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
     }
 
     /// <inheritdoc />
-    protected override void ValidateParams(ImplementInterfaceParams @params)
+    protected override void ValidateParams(ImplementInterfaceParams @params) => Validate(@params);
+
+    /// <summary>
+    /// Validates implement-interface parameters. Internal so tests can
+    /// exercise input rules without loading a workspace.
+    /// </summary>
+    internal static void Validate(ImplementInterfaceParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.TypeName) ||
+                !string.IsNullOrWhiteSpace(@params.InterfaceName) ||
+                @params.Members != null ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with typeName, interfaceName, members, line, or column.");
+            }
+
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
@@ -36,14 +72,18 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
         if (string.IsNullOrWhiteSpace(@params.InterfaceName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "interfaceName is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        var sourceFile = @params.SourceFile!;
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        SourceFilePathHelpers.ValidateSourceFilePath(sourceFile);
 
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
+
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
+
+        if (!File.Exists(sourceFile))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
     }
 
     /// <inheritdoc />
@@ -52,7 +92,10 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
         ImplementInterfaceParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var document = GetDocumentOrThrow(@params.SourceFile!);
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
 
@@ -61,10 +104,8 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
         }
 
-        // Find the type declaration
-        var typeDeclaration = root.DescendantNodes()
-            .OfType<TypeDeclarationSyntax>()
-            .FirstOrDefault(t => t.Identifier.Text == @params.TypeName);
+        // Find the type declaration (optional line/column disambiguates same-named types)
+        var typeDeclaration = TypeDeclarationHelpers.FindTypeDeclaration(root, @params.TypeName!, @params.Line, @params.Column);
 
         if (typeDeclaration == null)
         {
@@ -83,7 +124,7 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
         // Find the interface
         var interfaceSymbol = await FindInterfaceAsync(
             typeSymbol,
-            @params.InterfaceName,
+            @params.InterfaceName!,
             cancellationToken);
 
         if (interfaceSymbol == null)
@@ -93,12 +134,14 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
                 $"Interface '{@params.InterfaceName}' not found.");
         }
 
-        // Get unimplemented members. Skip property/event accessors — those
+        // Missing implementable members, plus already-implemented ones when
+        // replaceExisting is true. Skip property/event accessors — those
         // are implemented as part of the property / indexer / event stub
         // (emitting get_Item / set_Item as ordinary methods is CS0111).
-        var unimplementedMembers = MemberAnalyzer.GetUnimplementedMembers(typeSymbol, interfaceSymbol)
-            .Where(IsImplementableInterfaceMember)
-            .ToList();
+        var eligibleMembers = CollectMembersToImplement(
+            typeSymbol,
+            interfaceSymbol,
+            @params.ReplaceExisting);
 
         // Filter to requested members if specified. Indexers match metadata
         // name ("Item"), Roslyn name ("this[]"), and conventional display
@@ -106,34 +149,53 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
         if (@params.Members != null && @params.Members.Count > 0)
         {
             var requestedSet = new HashSet<string>(@params.Members);
-            unimplementedMembers = unimplementedMembers.Where(m => MatchesRequestedMember(m, requestedSet)).ToList();
+            eligibleMembers = eligibleMembers.Where(m => MemberDisplayHelpers.MatchesRequestedMember(m, requestedSet)).ToList();
         }
 
-        if (unimplementedMembers.Count == 0)
+        if (eligibleMembers.Count == 0)
         {
             throw new RefactoringException(
                 ErrorCodes.MemberAlreadyImplemented,
                 "All interface members are already implemented.");
         }
 
+        var replacements = ResolveReplacements(
+            typeSymbol,
+            eligibleMembers,
+            @params.ReplaceExisting,
+            @params.ExplicitImplementation);
+        var membersToReplace = eligibleMembers.Where(m => replacements.ContainsKey(m)).ToList();
+        var membersToGenerate = eligibleMembers.Where(m => !replacements.ContainsKey(m)).ToList();
+
         // Generate implementations
         var implementations = GenerateImplementations(
-            unimplementedMembers,
+            eligibleMembers,
             @params.ExplicitImplementation,
             @params.ThrowNotImplemented);
 
         // If preview mode, return without applying
         if (@params.Preview)
         {
-            return CreatePreviewResult(operationId, @params, unimplementedMembers, implementations);
+            return await CreatePreviewResultAsync(
+                operationId,
+                @params,
+                membersToGenerate,
+                membersToReplace,
+                implementations,
+                replacements,
+                document.Project.Solution,
+                cancellationToken);
         }
 
-        // Add implementations to type
-        var newTypeDeclaration = AddMembers(typeDeclaration, implementations);
-        var newRoot = root.ReplaceNode(typeDeclaration, newTypeDeclaration);
-
-        var newDocument = document.WithSyntaxRoot(newRoot);
-        var newSolution = newDocument.Project.Solution;
+        var newSolution = await ApplyImplementationsToSolutionAsync(
+            document.Project.Solution,
+            document,
+            typeDeclaration,
+            typeSymbol,
+            implementations,
+            replacements,
+            @params.TypeName!,
+            cancellationToken);
 
         // Commit changes
         var commitResult = await CommitChangesAsync(newSolution, cancellationToken);
@@ -148,12 +210,344 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.TypeName,
+                Name = @params.TypeName!,
                 FullyQualifiedName = typeSymbol.ToDisplayString(),
                 Kind = Contracts.Enums.SymbolKind.Class
             },
             0,
             0);
+    }
+
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>FormatDocumentOperation.ExecuteAllFilesAsync</c>
+    /// / <c>ImplementAbstractOperation.ExecuteAllFilesAsync</c> /
+    /// <c>GenerateToStringOperation.ExecuteAllFilesAsync</c> /
+    /// <c>GenerateEqualsHashCodeOperation.ExecuteAllFilesAsync</c> /
+    /// <c>GenerateConstructorOperation.ExecuteAllFilesAsync</c> /
+    /// <c>InlineConstantOperation.ExecuteAllFilesAsync</c> /
+    /// <c>MakeStaticOperation.ExecuteAllFilesAsync</c> /
+    /// <c>MakeNonStaticOperation.ExecuteAllFilesAsync</c> /
+    /// <c>EncapsulateFieldOperation.ExecuteAllFilesAsync</c>) and implements
+    /// missing members of already-declared interfaces on every eligible
+    /// <see cref="TypeDeclarationSyntax"/> (class / struct / record /
+    /// record struct / interface, including nested — same node kind as
+    /// today's <c>FindTypeDeclaration</c>). Optional
+    /// <see cref="ImplementInterfaceParams.SourceFile"/> limits via
+    /// <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Types with no declared interfaces,
+    /// empty eligible members, <c>NameCollision</c>, uneditable documents,
+    /// parse/symbol failures, and otherwise ineligible types are skipped
+    /// rather than failing the walk. Bulk never
+    /// <c>TypeResolver</c>-hunts an undeclared interface. When a later
+    /// rewrite conflicts with an earlier one, the later claim is skipped.
+    /// When every type is a no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        ImplementInterfaceParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var implementedCountByDoc = new Dictionary<DocumentId, int>();
+        var processedTypes = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in allDocuments)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+                continue;
+
+            while (true)
+            {
+                var currentDocument = currentSolution.GetDocument(document.Id);
+                if (currentDocument == null || !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    break;
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    break;
+
+                Solution? updated = null;
+                foreach (var typeDeclaration in TypeDeclarationHelpers.CollectTypeDeclarations(root))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var typeSymbol = semanticModel.GetDeclaredSymbol(typeDeclaration, cancellationToken) as INamedTypeSymbol;
+                    if (typeSymbol == null)
+                        continue;
+
+                    var typeKey = TypeWalkKeyHelpers.TypeWalkKey(currentDocument.Project.Id, typeSymbol);
+                    if (!processedTypes.Add(typeKey))
+                        continue;
+
+                    try
+                    {
+                        updated = await TryImplementOneAsync(
+                            currentDocument,
+                            typeDeclaration,
+                            typeSymbol,
+                            @params,
+                            cancellationToken);
+                    }
+                    catch (RefactoringException)
+                    {
+                        // Skip no-interfaces / already-implemented /
+                        // NameCollision / uneditable / InterfaceNotFound /
+                        // parse-symbol failures rather than failing the walk.
+                        updated = null;
+                    }
+
+                    if (updated != null)
+                        break;
+                }
+
+                if (updated == null)
+                    break;
+
+                currentSolution = updated;
+                implementedCountByDoc[document.Id] =
+                    implementedCountByDoc.GetValueOrDefault(document.Id) + 1;
+            }
+        }
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var implementedCount = implementedCountByDoc.GetValueOrDefault(document.Id);
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = implementedCount > 0
+                        ? BuildAllFilesDescription(implementedCount)
+                        : "Update interface implementations generated in other files",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that implemented interface members
+    /// on <paramref name="implementedCount"/> types.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int implementedCount) =>
+        implementedCount == 1
+            ? "Implement interface members"
+            : $"Implement interface members on {implementedCount} types";
+
+    private async Task<Solution?> TryImplementOneAsync(
+        Document document,
+        TypeDeclarationSyntax typeDeclaration,
+        INamedTypeSymbol typeSymbol,
+        ImplementInterfaceParams @params,
+        CancellationToken cancellationToken)
+    {
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        if (typeSymbol.AllInterfaces.Length == 0)
+            return null;
+
+        List<ISymbol> eligibleMembers;
+        try
+        {
+            eligibleMembers = CollectMembersToImplementAllDeclared(
+                typeSymbol,
+                @params.ReplaceExisting,
+                @params.ExplicitImplementation);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        if (eligibleMembers.Count == 0)
+            return null;
+
+        Dictionary<ISymbol, ISymbol> replacements;
+        try
+        {
+            replacements = ResolveReplacements(
+                typeSymbol,
+                eligibleMembers,
+                @params.ReplaceExisting,
+                @params.ExplicitImplementation);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        var implementations = GenerateImplementations(
+            eligibleMembers,
+            @params.ExplicitImplementation,
+            @params.ThrowNotImplemented);
+        if (implementations.Count == 0)
+            return null;
+
+        try
+        {
+            return await ApplyImplementationsToSolutionAsync(
+                document.Project.Solution,
+                document,
+                typeDeclaration,
+                typeSymbol,
+                implementations,
+                replacements,
+                typeSymbol.Name,
+                cancellationToken);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Eligible members across every already-declared interface
+    /// (<c>typeSymbol.AllInterfaces</c>). Does not
+    /// <c>TypeResolver</c>-hunt undeclared interfaces.
+    /// Implicit mode de-dupes by signature so one public stub can
+    /// satisfy two same-signature interface members. Explicit mode
+    /// de-dupes by symbol identity so <c>I1.M</c> and <c>I2.M</c>
+    /// both get stubs.
+    /// </summary>
+    internal static List<ISymbol> CollectMembersToImplementAllDeclared(
+        INamedTypeSymbol typeSymbol,
+        bool replaceExisting,
+        bool explicitImplementation)
+    {
+        var result = new List<ISymbol>();
+
+        foreach (var interfaceSymbol in typeSymbol.AllInterfaces)
+        {
+            foreach (var member in CollectMembersToImplement(typeSymbol, interfaceSymbol, replaceExisting))
+            {
+                if (explicitImplementation)
+                    MemberSignatureMatchHelpers.AddUnique(
+                        result,
+                        member,
+                        static (existing, candidate) => SymbolEqualityComparer.Default.Equals(existing, candidate));
+                else
+                    MemberSignatureMatchHelpers.AddUnique(result, member, SignaturesMatch);
+            }
+        }
+
+        return result;
+    }
+
+    private static async Task<Solution> ApplyImplementationsToSolutionAsync(
+        Solution solution,
+        Document document,
+        TypeDeclarationSyntax typeDeclaration,
+        INamedTypeSymbol typeSymbol,
+        List<MemberDeclarationSyntax> implementations,
+        Dictionary<ISymbol, ISymbol> replacements,
+        string typeName,
+        CancellationToken cancellationToken)
+    {
+        var root = await document.GetSyntaxRootAsync(cancellationToken)
+            ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+        // Fresh instance per execution. A static annotation is shared
+        // across operations; after CommitChanges the in-memory solution
+        // can still carry it, so a later replaceExisting on another type
+        // would recover the stale node via FirstOrDefault.
+        SyntaxAnnotation? targetTypeAnnotation = null;
+        if (replacements.Count > 0)
+        {
+            // Annotate before the rewrite. Removing a member from an
+            // earlier same-file partial shifts both SpanStart and the
+            // physical line of a later selected partial — do not re-find
+            // with those stale values.
+            targetTypeAnnotation = new SyntaxAnnotation("implement-interface-target-type");
+            root = root.ReplaceNode(
+                typeDeclaration,
+                typeDeclaration.WithAdditionalAnnotations(targetTypeAnnotation));
+            document = document.WithSyntaxRoot(root);
+            solution = document.Project.Solution;
+
+            solution = await RemoveExistingImplementationsHelpers.RemoveExistingImplementationsAcrossPartialsAsync(
+                solution, typeSymbol, replacements.Values, cancellationToken);
+            document = solution.GetDocument(document.Id)
+                ?? throw new RefactoringException(
+                    ErrorCodes.DocumentNotEditable,
+                    $"Could not locate the document for type '{typeName}'.");
+            root = await document.GetSyntaxRootAsync(cancellationToken)
+                ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+            typeDeclaration = root.GetAnnotatedNodes(targetTypeAnnotation)
+                .OfType<TypeDeclarationSyntax>()
+                .FirstOrDefault()
+                ?? throw new RefactoringException(
+                    ErrorCodes.TypeNotFound,
+                    $"Type '{typeName}' not found in file.");
+        }
+
+        // Add implementations to type. Strip the per-execution annotation
+        // so it does not linger in the workspace after commit.
+        var newTypeDeclaration = TypeDeclarationHelpers.AddMembers(typeDeclaration, implementations);
+        if (targetTypeAnnotation != null)
+            newTypeDeclaration = (TypeDeclarationSyntax)newTypeDeclaration.WithoutAnnotations(targetTypeAnnotation);
+        var newRoot = root.ReplaceNode(typeDeclaration, newTypeDeclaration);
+        return document.WithSyntaxRoot(newRoot).Project.Solution;
     }
 
     private async Task<INamedTypeSymbol?> FindInterfaceAsync(
@@ -175,6 +569,204 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
         // Try to find interface in workspace
         return await TypeResolver.FindTypeByNameAsync(interfaceName, cancellationToken);
     }
+
+    /// <summary>
+    /// Missing implementable interface members (today's
+    /// <see cref="MemberAnalyzer.GetUnimplementedMembers"/> plus
+    /// <see cref="IsImplementableInterfaceMember"/>). When
+    /// <paramref name="replaceExisting"/> is true, already-implemented
+    /// members declared on this type that this tool would emit are added.
+    /// </summary>
+    internal static List<ISymbol> CollectMembersToImplement(
+        INamedTypeSymbol typeSymbol,
+        INamedTypeSymbol interfaceSymbol,
+        bool replaceExisting)
+    {
+        var result = new List<ISymbol>();
+
+        foreach (var member in MemberAnalyzer.GetUnimplementedMembers(typeSymbol, interfaceSymbol))
+        {
+            if (IsImplementableInterfaceMember(member))
+                MemberSignatureMatchHelpers.AddUnique(result, member, SignaturesMatch);
+        }
+
+        if (!replaceExisting)
+            return result;
+
+        foreach (var member in interfaceSymbol.GetMembers())
+        {
+            if (!IsImplementableInterfaceMember(member))
+                continue;
+
+            var implementation = typeSymbol.FindImplementationForInterfaceMember(member);
+            if (implementation == null)
+                continue;
+            if (!IsDeclaredOnType(typeSymbol, implementation))
+                continue;
+
+            MemberSignatureMatchHelpers.AddUnique(result, member, SignaturesMatch);
+        }
+
+        return result;
+    }
+
+    private static bool IsDeclaredOnType(INamedTypeSymbol typeSymbol, ISymbol implementation) =>
+        SymbolEqualityComparer.Default.Equals(implementation.ContainingType, typeSymbol);
+
+    /// <summary>
+    /// Maps each selected interface member to the existing implementation
+    /// on this type that will be removed. Exact signature match wins. Two
+    /// same-name existing implementations with no exact match is
+    /// <see cref="ErrorCodes.NameCollision"/>.
+    /// </summary>
+    internal static Dictionary<ISymbol, ISymbol> ResolveReplacements(
+        INamedTypeSymbol typeSymbol,
+        IReadOnlyList<ISymbol> selectedMembers,
+        bool replaceExisting,
+        bool explicitImplementation)
+    {
+        var replacements = new Dictionary<ISymbol, ISymbol>(SymbolEqualityComparer.Default);
+        if (!replaceExisting)
+            return replacements;
+
+        foreach (var selected in selectedMembers)
+        {
+            var existing = FindExistingImplementation(
+                typeSymbol, selected, explicitImplementation, out var ambiguous);
+            if (ambiguous)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.NameCollision,
+                    $"Multiple existing implementations named '{selected.Name}' and none matches the selected signature.");
+            }
+
+            if (existing != null)
+                replacements[selected] = existing;
+        }
+
+        return replacements;
+    }
+
+    private static ISymbol? FindExistingImplementation(
+        INamedTypeSymbol typeSymbol,
+        ISymbol selected,
+        bool explicitImplementation,
+        out bool ambiguous)
+    {
+        ambiguous = false;
+        var sameName = new List<ISymbol>();
+        ISymbol? exact = null;
+
+        foreach (var member in typeSymbol.GetMembers())
+        {
+            if (!IsEligibleExistingImplementation(member, explicitImplementation))
+                continue;
+            if (!NamesMatch(member, selected))
+                continue;
+            // Explicit IA.M and IB.M share an unqualified name + signature.
+            // Only the implementation that actually implements the selected
+            // interface member is an exact match — otherwise replacing IA.M
+            // can delete IB.M and emit a second IA.M.
+            if (ExplicitImplementationHelpers.IsExplicitImplementation(member) && !ExplicitlyImplementsSelected(member, selected))
+                continue;
+
+            sameName.Add(member);
+            if (SignaturesMatch(member, selected))
+                exact = member;
+        }
+
+        if (exact != null)
+            return exact;
+
+        if (sameName.Count >= 2)
+        {
+            ambiguous = true;
+            return null;
+        }
+
+        return null;
+    }
+
+    private static bool IsEligibleExistingImplementation(ISymbol member, bool explicitImplementation)
+    {
+        if (member.IsImplicitlyDeclared)
+            return false;
+        if (!MatchesRequestedForm(member, explicitImplementation))
+            return false;
+
+        return member switch
+        {
+            IMethodSymbol method => method.MethodKind is MethodKind.Ordinary
+                or MethodKind.ExplicitInterfaceImplementation,
+            IPropertySymbol => true,
+            IEventSymbol => true,
+            _ => false
+        };
+    }
+
+    private static bool MatchesRequestedForm(ISymbol member, bool explicitImplementation)
+    {
+        var isExplicit = ExplicitImplementationHelpers.IsExplicitImplementation(member);
+        return explicitImplementation ? isExplicit : !isExplicit;
+    }
+
+    /// <summary>
+    /// True when <paramref name="existing"/> is an explicit implementation of
+    /// <paramref name="selected"/> (the interface member), not merely another
+    /// interface's same-signature member.
+    /// </summary>
+    private static bool ExplicitlyImplementsSelected(ISymbol existing, ISymbol selected)
+    {
+        foreach (var implemented in GetExplicitImplementations(existing))
+        {
+            if (SymbolEqualityComparer.Default.Equals(implemented, selected))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<ISymbol> GetExplicitImplementations(ISymbol member) =>
+        member switch
+        {
+            IMethodSymbol method => method.ExplicitInterfaceImplementations,
+            IPropertySymbol property => property.ExplicitInterfaceImplementations,
+            IEventSymbol evt => evt.ExplicitInterfaceImplementations,
+            _ => []
+        };
+
+    private static bool NamesMatch(ISymbol left, ISymbol right) =>
+        MemberSignatureMatchHelpers.NamesMatch(left, right, UnqualifiedName)
+        || ExplicitlyImplementsName(left, UnqualifiedName(right))
+        || ExplicitlyImplementsName(right, UnqualifiedName(left));
+
+    /// <summary>
+    /// Explicit interface implementations may report <c>IFoo.M</c> as
+    /// <see cref="ISymbol.Name"/>; strip the interface qualifier so they
+    /// still match the interface member name.
+    /// </summary>
+    private static string UnqualifiedName(ISymbol symbol)
+    {
+        var name = symbol.Name;
+        var dot = name.LastIndexOf('.');
+        return dot >= 0 ? name[(dot + 1)..] : name;
+    }
+
+    private static bool ExplicitlyImplementsName(ISymbol member, string name)
+    {
+        IEnumerable<ISymbol> implemented = member switch
+        {
+            IMethodSymbol method => method.ExplicitInterfaceImplementations,
+            IPropertySymbol property => property.ExplicitInterfaceImplementations,
+            IEventSymbol evt => evt.ExplicitInterfaceImplementations,
+            _ => []
+        };
+
+        return implemented.Any(i => string.Equals(i.Name, name, StringComparison.Ordinal));
+    }
+
+    internal static bool SignaturesMatch(ISymbol left, ISymbol right) =>
+        MemberSignatureMatchHelpers.SignaturesMatch(left, right, UnqualifiedName);
 
     private static List<MemberDeclarationSyntax> GenerateImplementations(
         List<ISymbol> members,
@@ -215,66 +807,34 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
         return implementations;
     }
 
-    private static TypeDeclarationSyntax AddMembers(
-        TypeDeclarationSyntax typeDeclaration,
-        List<MemberDeclarationSyntax> newMembers)
-    {
-        var members = typeDeclaration.Members.ToList();
-
-        foreach (var member in newMembers)
-        {
-            members.Add(member
-                .WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed, SyntaxFactory.CarriageReturnLineFeed)
-                .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed));
-        }
-
-        return typeDeclaration.WithMembers(SyntaxFactory.List(members));
-    }
-
-    private static bool IsImplementableInterfaceMember(ISymbol member) => member switch
+    internal static bool IsImplementableInterfaceMember(ISymbol member) => member switch
     {
         IMethodSymbol method => method.MethodKind == MethodKind.Ordinary,
         IPropertySymbol or IEventSymbol => true,
         _ => false
     };
 
-    private static bool MatchesRequestedMember(ISymbol member, HashSet<string> requested)
-    {
-        if (requested.Contains(member.Name))
-            return true;
-
-        if (member is not IPropertySymbol { IsIndexer: true } indexer)
-            return false;
-
-        var withNames = $"this[{string.Join(", ", indexer.Parameters.Select(FormatIndexerParameterDisplay))}]";
-        var typesOnly = $"this[{string.Join(",", indexer.Parameters.Select(p => p.Type.ToDisplayString()))}]";
-        var typesOnlySpaced = $"this[{string.Join(", ", indexer.Parameters.Select(p => p.Type.ToDisplayString()))}]";
-        return requested.Contains(indexer.MetadataName)
-            || requested.Contains(withNames)
-            || requested.Contains(typesOnly)
-            || requested.Contains(typesOnlySpaced);
-    }
-
-    private static string FormatIndexerParameterDisplay(IParameterSymbol parameter)
-    {
-        var type = parameter.Type.ToDisplayString();
-        return parameter.RefKind switch
-        {
-            RefKind.Ref => $"ref {type} {parameter.Name}",
-            RefKind.Out => $"out {type} {parameter.Name}",
-            RefKind.In => $"in {type} {parameter.Name}",
-            RefKind.RefReadOnlyParameter => $"ref readonly {type} {parameter.Name}",
-            _ => $"{type} {parameter.Name}"
-        };
-    }
-
-    private static RefactoringResult CreatePreviewResult(
+    /// <summary>
+    /// Creates a preview result describing generate vs replace.
+    /// When an existing member lives in another partial, also includes a
+    /// Modify pending change per distinct declaring file with that member
+    /// as <c>BeforeSnippet</c> — same as generate_property / constructor
+    /// replaceExisting preview.
+    /// </summary>
+    private static async Task<RefactoringResult> CreatePreviewResultAsync(
         Guid operationId,
         ImplementInterfaceParams @params,
-        List<ISymbol> members,
-        List<MemberDeclarationSyntax> implementations)
+        List<ISymbol> membersToGenerate,
+        List<ISymbol> membersToReplace,
+        List<MemberDeclarationSyntax> implementations,
+        Dictionary<ISymbol, ISymbol> replacements,
+        Solution solution,
+        CancellationToken cancellationToken)
     {
-        var memberNames = string.Join(", ", members.Select(m => m.Name));
+        var selectedMembers = membersToGenerate.Concat(membersToReplace).ToList();
+        var description = membersToReplace.Count > 0 || @params.ReplaceExisting
+            ? BuildPreviewDescription(@params.InterfaceName!, membersToGenerate, membersToReplace)
+            : $"Implement {@params.InterfaceName} members: {string.Join(", ", selectedMembers.Select(m => m.Name))}";
         var implCode = string.Join("\n\n",
             implementations.Select(i => i.NormalizeWhitespace().ToFullString()));
 
@@ -282,14 +842,68 @@ public sealed class ImplementInterfaceOperation : RefactoringOperationBase<Imple
         {
             new()
             {
-                File = @params.SourceFile,
+                File = @params.SourceFile!,
                 ChangeType = ChangeKind.Modify,
-                Description = $"Implement {@params.InterfaceName} members: {memberNames}",
-                BeforeSnippet = $"// End of type '{@params.TypeName}'",
+                Description = description,
+                BeforeSnippet = membersToReplace.Count > 0
+                    ? $"// Type '{@params.TypeName}' (replacing existing interface members)"
+                    : $"// End of type '{@params.TypeName}'",
                 AfterSnippet = implCode
             }
         };
 
+        if (replacements.Count > 0)
+        {
+            var sourcePath = PathResolver.NormalizePath(@params.SourceFile!);
+            var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var existing in replacements.Values)
+            {
+                foreach (var reference in existing.DeclaringSyntaxReferences)
+                {
+                    var syntax = await reference.GetSyntaxAsync(cancellationToken);
+                    var memberSyntax = RemovableMemberHelpers.AsRemovableMember(syntax);
+                    if (memberSyntax == null)
+                        continue;
+
+                    var declaringDocument = solution.GetDocument(syntax.SyntaxTree);
+                    var filePath = declaringDocument?.FilePath ?? syntax.SyntaxTree.FilePath;
+                    if (string.IsNullOrWhiteSpace(filePath))
+                        continue;
+
+                    var normalized = PathResolver.NormalizePath(filePath);
+                    if (!seenFiles.Add(normalized))
+                        continue;
+                    if (string.Equals(normalized, sourcePath, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    pendingChanges.Add(new PendingChange
+                    {
+                        File = filePath,
+                        ChangeType = ChangeKind.Modify,
+                        Description = $"Remove existing {MemberDisplayHelpers.DescribeMemberKind(existing)} '{existing.Name}' from {@params.TypeName}",
+                        BeforeSnippet = memberSyntax.NormalizeWhitespace().ToFullString(),
+                        AfterSnippet = $"// {MemberDisplayHelpers.DescribeMemberKind(existing)} removed"
+                    });
+                }
+            }
+        }
+
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
     }
+
+    internal static string BuildPreviewDescription(
+        string interfaceName,
+        IReadOnlyList<ISymbol> membersToGenerate,
+        IReadOnlyList<ISymbol> membersToReplace)
+    {
+        var generated = string.Join(", ", membersToGenerate.Select(m => m.Name));
+        var replaced = string.Join(", ", membersToReplace.Select(m => m.Name));
+
+        if (membersToReplace.Count == 0)
+            return $"Generate {interfaceName} members: {generated}";
+        if (membersToGenerate.Count == 0)
+            return $"Replace existing {interfaceName} members: {replaced}";
+        return $"Generate {interfaceName} members: {generated}; replace existing {interfaceName} members: {replaced}";
+    }
+
 }

@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace RoslynMcp.Core.FileSystem;
 
 /// <summary>
@@ -22,8 +20,10 @@ public sealed class AtomicFileWriter : IFileWriter
 
         try
         {
-            // Write to temp file
-            await File.WriteAllTextAsync(tempFilePath, content, Encoding.UTF8, cancellationToken);
+            // Write to temp file in the encoding (and BOM state) of the file being replaced;
+            // a new file, or one without a BOM, is written as UTF-8 without a BOM.
+            var encoding = TextFileEncoding.ForOverwrite(filePath);
+            await File.WriteAllTextAsync(tempFilePath, content, encoding, cancellationToken);
 
             // Atomic rename (same filesystem)
             if (File.Exists(filePath))

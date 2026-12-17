@@ -1,10 +1,13 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 using Xunit;
 
@@ -12,9 +15,11 @@ namespace RoslynMcp.Core.Tests.Refactoring.Generate;
 
 /// <summary>
 /// Unit tests for GenerateConstructorOperation semantic validation,
-/// plus operation-level tests for <c>includeProperties</c>,
+/// plus operation-level tests for optional <c>line</c> / <c>column</c>,
+/// <c>includeProperties</c>,
 /// <c>includeInheritedMembers</c>, <c>replaceExisting</c>,
-/// <c>visibility</c>, <c>copyConstructor</c>, <c>classBaseCopy</c>, and <c>callBase</c>.
+/// <c>visibility</c>, <c>copyConstructor</c>, <c>classBaseCopy</c>,
+/// <c>callBase</c>, and <c>allFiles</c>.
 /// Tests validate type-level constraints for constructor generation.
 /// </summary>
 public class GenerateConstructorOperationTests
@@ -40,6 +45,758 @@ public class GenerateConstructorOperationTests
             public int Age { get; set; }
         }
         """;
+
+    #region P0 optional line disambiguation
+
+    [Fact]
+    public void Line_DefaultsToNull()
+    {
+        var @params = new GenerateConstructorParams
+        {
+            SourceFile = AbsoluteTestPath(),
+            TypeName = "Widget"
+        };
+
+        Assert.Null(@params.Line);
+    }
+
+    [Fact]
+    public void Validate_InvalidLine_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                SourceFile = AbsoluteTestPath(),
+                TypeName = "Widget",
+                Line = 0
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidLineNumber, ex.ErrorCode);
+        Assert.Equal("1006", ex.ErrorCode);
+    }
+
+    [Fact]
+    public void Validate_NegativeLine_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                SourceFile = AbsoluteTestPath(),
+                TypeName = "Widget",
+                Line = -1
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidLineNumber, ex.ErrorCode);
+        Assert.Equal("1006", ex.ErrorCode);
+    }
+
+    private const string NestedSameNameWidgetSource = """
+        namespace TestApp;
+
+        public /* outer-widget */ class Widget
+        {
+            public string Name { get; set; }
+
+            public /* nested-widget */ class Widget
+            {
+                public int Age { get; set; }
+            }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task GenerateConstructor_OmittedLine_KeepsTypeNameFirstOrDefaultPick()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNameWidgetSource, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget"
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasConstructor(types[0]));
+        Assert.False(TypeHasConstructor(types[1]));
+        var outerCtor = ExtractConstructorFromType(types[0]);
+        Assert.Contains("Name", outerCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Age", outerCtor, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_LineOnNestedIdentifier_PicksNestedType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNameWidgetSource, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = FindLine(NestedSameNameWidgetSource, "nested-widget")
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Equal(2, types.Count);
+        Assert.False(TypeHasConstructor(types[0]));
+        Assert.True(TypeHasConstructor(types[1]));
+        var nestedCtor = ExtractConstructorFromType(types[1]);
+        Assert.Contains("Age", nestedCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Name", nestedCtor, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_LineOnOuterIdentifier_PicksOuterType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNameWidgetSource, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = FindLine(NestedSameNameWidgetSource, "outer-widget")
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasConstructor(types[0]));
+        Assert.False(TypeHasConstructor(types[1]));
+        var outerCtor = ExtractConstructorFromType(types[0]);
+        Assert.Contains("Name", outerCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Age", outerCtor, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_Line_Preview_WritesNothing_AndDescribesGeneration()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNameWidgetSource, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = FindLine(NestedSameNameWidgetSource, "nested-widget"),
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.NotNull(result.PendingChanges);
+        Assert.NotEmpty(result.PendingChanges);
+        Assert.Contains("Generate constructor", result.PendingChanges[0].Description);
+        Assert.Contains("Widget", result.PendingChanges[0].Description);
+        Assert.Contains("Age", result.PendingChanges[0].Description);
+        Assert.Contains("public Widget(", result.PendingChanges[0].AfterSnippet);
+        Assert.Contains("this.Age = age", result.PendingChanges[0].AfterSnippet);
+        Assert.DoesNotContain("Name", result.PendingChanges[0].AfterSnippet);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_OmittedLine_FirstOrDefaultPicksOuter()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNameWidgetSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Widget", line: null);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_LineOnNestedIdentifier_PicksNested()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNameWidgetSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Widget", FindLine(NestedSameNameWidgetSource, "nested-widget"));
+
+        Assert.NotNull(found);
+        Assert.True(found.Parent is TypeDeclarationSyntax outer && outer.Identifier.Text == "Widget");
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_LineOnOuterIdentifier_PicksOuter()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNameWidgetSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Widget", FindLine(NestedSameNameWidgetSource, "outer-widget"));
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_LineOnContinuationIdentifier_PicksType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class
+                Widget // split-widget
+            {
+                public string Name { get; set; }
+
+                public class Widget // nested-widget
+                {
+                    public int Age { get; set; }
+                }
+            }
+            """;
+
+        var root = CSharpSyntaxTree.ParseText(source).GetRoot();
+        var startLine = FindLine(source, "public class");
+        var identifierLine = FindLine(source, "split-widget");
+        Assert.NotEqual(startLine, identifierLine);
+
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Widget", identifierLine);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_LineMiss_KeepsFirstMatch()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNameWidgetSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Widget", line: 1);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void SpanCoversLine_TreatsEndAsExclusive()
+    {
+        var span = new FileLinePositionSpan(
+            "t.cs",
+            new LinePosition(0, 0),
+            new LinePosition(2, 0));
+
+        Assert.True(SpanCoverage.SpanCoversLine(span, 1));
+        Assert.True(SpanCoverage.SpanCoversLine(span, 2));
+        Assert.False(SpanCoverage.SpanCoversLine(span, 3));
+        Assert.False(SpanCoverage.SpanCoversLine(span, 0));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_LineOnLaterSameFilePartial_ReplaceExisting_InsertsOnSelectedPartial()
+    {
+        const string source = """
+            namespace Other
+            {
+                public class Widget
+                {
+                    public string Title { get; set; }
+                }
+            }
+
+            namespace TestApp
+            {
+                public partial class Widget
+                {
+                    public string Name { get; set; }
+
+                    public Widget(string name)
+                    {
+                        Name = "old"; /* old-ctor */
+                    }
+                }
+
+                public /* later-partial */ partial class Widget
+                {
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = FindLine(source, "later-partial"),
+            ReplaceExisting = true
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Equal(3, types.Count);
+        Assert.False(TypeHasConstructor(types[0]));
+        Assert.False(TypeHasConstructor(types[1]));
+        Assert.True(TypeHasConstructor(types[2]));
+        var selectedCtor = ExtractConstructorFromType(types[2]);
+        Assert.Contains("this.Name = name", selectedCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("old-ctor", selectedCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"old\"", selectedCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Title", selectedCtor, StringComparison.Ordinal);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(1, CountOccurrences(updated, "public Widget("));
+        Assert.DoesNotContain("old-ctor", updated, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_SequentialReplaceExisting_ReusedWorkspace_InsertsOnSecondSelectedType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Alpha
+            {
+                public string Name { get; set; }
+
+                public Alpha(string name)
+                {
+                    Name = "old-alpha";
+                }
+            }
+
+            public class Beta
+            {
+                public string Title { get; set; }
+
+                public Beta(string title)
+                {
+                    Title = "old-beta";
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Types.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var first = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Alpha",
+            ReplaceExisting = true
+        });
+        Assert.True(first.Success);
+
+        var second = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Beta",
+            ReplaceExisting = true
+        });
+        Assert.True(second.Success);
+
+        var updated = await File.ReadAllTextAsync(workspace.SourcePath);
+        var types = GetTypes(updated, "Alpha").Concat(GetTypes(updated, "Beta")).ToList();
+        var alpha = types.Single(t => t.Identifier.Text == "Alpha");
+        var beta = types.Single(t => t.Identifier.Text == "Beta");
+        Assert.True(TypeHasConstructor(alpha));
+        Assert.True(TypeHasConstructor(beta));
+        var alphaCtor = ExtractConstructorFromType(alpha);
+        var betaCtor = ExtractConstructorFromType(beta);
+        Assert.Contains("this.Name = name", alphaCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Title", alphaCtor, StringComparison.Ordinal);
+        Assert.Contains("this.Title = title", betaCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Name", betaCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("old-alpha", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("old-beta", updated, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(NormalizeNewlines(alpha.ToFullString()), "public Alpha("));
+        Assert.Equal(1, CountOccurrences(NormalizeNewlines(beta.ToFullString()), "public Beta("));
+    }
+
+    #endregion
+
+    #region P0 optional column disambiguation
+
+    private const string SameLineNestedWidgetSource = """
+        namespace TestApp;
+
+        public class Widget { public string Name { get; set; } public class Widget { public int Age { get; set; } } }
+        """;
+
+    [Fact]
+    public void Column_DefaultsToNull()
+    {
+        var @params = new GenerateConstructorParams
+        {
+            SourceFile = AbsoluteTestPath(),
+            TypeName = "Widget"
+        };
+
+        Assert.Null(@params.Column);
+    }
+
+    [Fact]
+    public void Validate_InvalidColumn_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                SourceFile = AbsoluteTestPath(),
+                TypeName = "Widget",
+                Column = 0
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidColumnNumber, ex.ErrorCode);
+        Assert.Equal("1007", ex.ErrorCode);
+    }
+
+    [Fact]
+    public void Validate_NegativeColumn_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                SourceFile = AbsoluteTestPath(),
+                TypeName = "Widget",
+                Column = -1
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidColumnNumber, ex.ErrorCode);
+        Assert.Equal("1007", ex.ErrorCode);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_OmittedColumn_KeepsTypeNameFirstOrDefaultPick()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNameWidgetSource, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget"
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasConstructor(types[0]));
+        Assert.False(TypeHasConstructor(types[1]));
+        var outerCtor = ExtractConstructorFromType(types[0]);
+        Assert.Contains("Name", outerCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Age", outerCtor, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_OmittedColumn_LineOnNestedIdentifier_PicksNestedType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNameWidgetSource, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = FindLine(NestedSameNameWidgetSource, "nested-widget")
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Equal(2, types.Count);
+        Assert.False(TypeHasConstructor(types[0]));
+        Assert.True(TypeHasConstructor(types[1]));
+        var nestedCtor = ExtractConstructorFromType(types[1]);
+        Assert.Contains("Age", nestedCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Name", nestedCtor, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_ColumnOnNestedIdentifier_PicksNestedType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SameLineNestedWidgetSource, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var line = FindLine(SameLineNestedWidgetSource, "public class Widget { public string Name");
+        var column = ColumnOf(SameLineNestedWidgetSource, "Widget { public int Age");
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = line,
+            Column = column
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Equal(2, types.Count);
+        Assert.False(TypeHasConstructor(types[0]));
+        Assert.True(TypeHasConstructor(types[1]));
+        var nestedCtor = ExtractConstructorFromType(types[1]);
+        Assert.Contains("Age", nestedCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Name", nestedCtor, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_ColumnOnOuterIdentifier_PicksOuterType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SameLineNestedWidgetSource, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var line = FindLine(SameLineNestedWidgetSource, "public class Widget { public string Name");
+        var column = ColumnOf(SameLineNestedWidgetSource, "Widget { public string Name");
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = line,
+            Column = column
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasConstructor(types[0]));
+        Assert.False(TypeHasConstructor(types[1]));
+        var outerCtor = ExtractConstructorFromType(types[0]);
+        Assert.Contains("Name", outerCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Age", outerCtor, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_OmittedColumn_FirstOrDefaultPicksOuter()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNameWidgetSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Widget", line: null, column: null);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnOnNestedIdentifier_PicksNested()
+    {
+        var root = CSharpSyntaxTree.ParseText(SameLineNestedWidgetSource).GetRoot();
+        var line = FindLine(SameLineNestedWidgetSource, "public class Widget { public string Name");
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Widget", line, ColumnOf(SameLineNestedWidgetSource, "Widget { public int Age"));
+
+        Assert.NotNull(found);
+        Assert.True(found.Parent is TypeDeclarationSyntax outer && outer.Identifier.Text == "Widget");
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnOnOuterIdentifier_PicksOuter()
+    {
+        var root = CSharpSyntaxTree.ParseText(SameLineNestedWidgetSource).GetRoot();
+        var line = FindLine(SameLineNestedWidgetSource, "public class Widget { public string Name");
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Widget", line, ColumnOf(SameLineNestedWidgetSource, "Widget { public string Name"));
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnWithoutLine_KeepsFirstMatch()
+    {
+        var root = CSharpSyntaxTree.ParseText(SameLineNestedWidgetSource).GetRoot();
+        var nestedColumn = ColumnOf(SameLineNestedWidgetSource, "Widget { public int Age");
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Widget", line: null, nestedColumn);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnOnContinuationIdentifier_PicksType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class
+                Widget // split-widget
+            {
+                public string Name { get; set; }
+
+                public class Widget // nested-widget
+                {
+                    public int Age { get; set; }
+                }
+            }
+            """;
+
+        var root = CSharpSyntaxTree.ParseText(source).GetRoot();
+        var startLine = FindLine(source, "public class");
+        var identifierLine = FindLine(source, "split-widget");
+        Assert.NotEqual(startLine, identifierLine);
+
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Widget", identifierLine, ColumnOf(source, "Widget // split-widget"));
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_ColumnOnContinuationLine_PicksType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class
+                Widget // split-widget
+            {
+                public string Name { get; set; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var startLine = FindLine(source, "public class\n    Widget");
+        var identifierLine = FindLine(source, "split-widget");
+        Assert.NotEqual(startLine, identifierLine);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = identifierLine,
+            Column = ColumnOf(source, "Widget // split-widget")
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Single(types);
+        Assert.True(TypeHasConstructor(types[0]));
+        var ctor = ExtractConstructorFromType(types[0]);
+        Assert.Contains("Name", ctor, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnAndLineMiss_DoesNotFallBackToFirst()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNameWidgetSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Widget", line: 1, column: 1);
+
+        Assert.Null(found);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_ColumnAndLineMiss_ThrowsTypeNotFound()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNameWidgetSource, "Widget.cs");
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateConstructorParams
+            {
+                SourceFile = workspace.SourcePath,
+                TypeName = "Widget",
+                Line = 1,
+                Column = 1
+            }));
+
+        Assert.Equal(ErrorCodes.TypeNotFound, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_Column_Preview_WritesNothing_AndDescribesGeneration()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SameLineNestedWidgetSource, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var line = FindLine(SameLineNestedWidgetSource, "public class Widget { public string Name");
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = line,
+            Column = ColumnOf(SameLineNestedWidgetSource, "Widget { public int Age"),
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.NotNull(result.PendingChanges);
+        Assert.NotEmpty(result.PendingChanges);
+        Assert.Contains("Generate constructor", result.PendingChanges[0].Description);
+        Assert.Contains("Widget", result.PendingChanges[0].Description);
+        Assert.Contains("Age", result.PendingChanges[0].Description);
+        Assert.Contains("public Widget(", result.PendingChanges[0].AfterSnippet);
+        Assert.Contains("this.Age = age", result.PendingChanges[0].AfterSnippet);
+        Assert.DoesNotContain("Name", result.PendingChanges[0].AfterSnippet);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [Fact]
+    public void SpanCoversColumn_TreatsEndAsExclusive()
+    {
+        const string source = "class Outer { class Nested { } }";
+        var tree = CSharpSyntaxTree.ParseText(source);
+        var nested = tree.GetRoot().DescendantNodes().OfType<TypeDeclarationSyntax>()
+            .First(t => t.Identifier.Text == "Nested");
+        var span = nested.GetLocation().GetLineSpan();
+        var line = span.StartLinePosition.Line + 1;
+        var startCol = span.StartLinePosition.Character + 1;
+        var endCol = span.EndLinePosition.Character + 1;
+
+        Assert.True(SpanCoverage.SpanCoversColumn(span, line, startCol));
+        Assert.True(SpanCoverage.SpanCoversColumn(span, line, endCol - 1));
+        Assert.False(SpanCoverage.SpanCoversColumn(span, line, endCol));
+        Assert.False(SpanCoverage.SpanCoversColumn(span, line, startCol - 1));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_SequentialColumn_ReusedWorkspace_InsertsOnSecondSelectedType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Widget { public string Name { get; set; } public Widget(string name) { Name = "old"; /* old-outer */ } public class Widget { public int Age { get; set; } public Widget(int age) { Age = 0; /* old-nested */ } } }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Widget.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var line = FindLine(source, "public class Widget { public string Name");
+
+        var first = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = line,
+            Column = ColumnOf(source, "Widget { public string Name"),
+            ReplaceExisting = true
+        });
+        Assert.True(first.Success);
+
+        // Recompute from the rewritten file. A per-execution annotation
+        // must not leave the first selected type as the only recover-able
+        // node in a reused workspace.
+        var afterFirst = await File.ReadAllTextAsync(workspace.SourcePath);
+        var second = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Widget",
+            Line = FindLine(afterFirst, "old-nested"),
+            Column = ColumnOf(afterFirst, "Widget { public int Age"),
+            ReplaceExisting = true
+        });
+        Assert.True(second.Success);
+
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Widget");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasConstructor(types[0]));
+        Assert.True(TypeHasConstructor(types[1]));
+        var outerCtor = ExtractConstructorFromType(types[0]);
+        var nestedCtor = ExtractConstructorFromType(types[1]);
+        Assert.Contains("this.Name = name", outerCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Age", outerCtor, StringComparison.Ordinal);
+        Assert.Contains("this.Age = age", nestedCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Name", nestedCtor, StringComparison.Ordinal);
+        Assert.DoesNotContain("old-outer", types[0].ToFullString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("old-nested", types[1].ToFullString(), StringComparison.Ordinal);
+        Assert.Single(types[0].Members.OfType<ConstructorDeclarationSyntax>());
+        Assert.Single(types[1].Members.OfType<ConstructorDeclarationSyntax>());
+    }
+
+    #endregion
 
     #region Static Class Tests
 
@@ -4496,6 +5253,1541 @@ public class GenerateConstructorOperationTests
 
     #endregion
 
+    #region AllFiles
+
+    private const string EligibleFileA = """
+        namespace TestApp;
+
+        public class FileA
+        {
+            public string Name { get; set; }
+        }
+
+        public static class StaticSkip
+        {
+            public static int Count;
+        }
+
+        public interface ISkip
+        {
+            string Title { get; set; }
+        }
+        """;
+
+    private const string EligibleFileB = """
+        namespace TestApp;
+
+        public class FileB
+        {
+            public int Age { get; set; }
+        }
+        """;
+
+    private const string IneligibleFileC = """
+        namespace TestApp;
+
+        public static class Limits
+        {
+            public static string Reason;
+        }
+
+        public interface IWidget
+        {
+            string Name { get; set; }
+        }
+
+        public class AlreadyHasCtor
+        {
+            public string Name { get; set; }
+
+            public AlreadyHasCtor(string name)
+            {
+                Name = name;
+            }
+        }
+
+        public class Empty
+        {
+        }
+        """;
+
+    private const string MixedEligibleAndSkipped = """
+        namespace TestApp;
+
+        public class Eligible
+        {
+            public string Name { get; set; }
+        }
+
+        public static class StaticSkip
+        {
+            public static int Count;
+        }
+
+        public interface ISkip
+        {
+            string Title { get; set; }
+        }
+
+        public class AlreadyHasCtor
+        {
+            public int Age { get; set; }
+
+            public AlreadyHasCtor(int age)
+            {
+                Age = age;
+            }
+        }
+
+        public class Empty
+        {
+        }
+
+        public class Outer
+        {
+            public string Label { get; set; }
+
+            public class Nested
+            {
+                public int Value { get; set; }
+            }
+        }
+        """;
+
+    [Fact]
+    public void Validate_AllFilesFalse_WithoutSourceFile_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                AllFiles = false,
+                TypeName = "Widget"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("sourceFile", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesFalse_WithoutTypeName_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                AllFiles = false,
+                SourceFile = AbsoluteTestPath()
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("typeName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithoutSourceFileOrTypeName_DoesNotThrow()
+    {
+        GenerateConstructorOperation.Validate(new GenerateConstructorParams
+        {
+            AllFiles = true
+        });
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithTypeName_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                TypeName = "Widget"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("typeName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithMembers_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                Members = new[] { "Name" }
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("members", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithEmptyMembers_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                Members = Array.Empty<string>()
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("members", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithLine_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                Line = 8
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("line", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithColumn_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateConstructorOperation.Validate(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                Column = 1
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("column", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BuildAllFilesDescription_SingularAndPlural()
+    {
+        Assert.Equal("Generate constructor", GenerateConstructorOperation.BuildAllFilesDescription(1));
+        Assert.Equal("Generate 2 constructors", GenerateConstructorOperation.BuildAllFilesDescription(2));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesFalse_GeneratesOnlySpecifiedType()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB),
+            ("FileC.cs", IneligibleFileC));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]);
+        var beforeC = await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePaths["FileA.cs"],
+            AllFiles = false,
+            TypeName = "FileA"
+        });
+
+        Assert.True(result.Success);
+        Assert.False(result.Preview);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains("public FileA(string name)", updatedA, StringComparison.Ordinal);
+        Assert.DoesNotContain("public StaticSkip(", updatedA, StringComparison.Ordinal);
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Equal(beforeC, await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]));
+        Assert.Single(result.Changes!.FilesModified);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_OmittedAllFiles_KeepsSingleSiteGenerate()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "FileA"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public FileA(string name)", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("public StaticSkip(", updated, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_GeneratesEligibleTypesAcrossFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB),
+            ("FileC.cs", IneligibleFileC));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var beforeC = await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        Assert.False(result.Preview);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        var updatedB = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Contains("public FileA(string name)", updatedA, StringComparison.Ordinal);
+        Assert.DoesNotContain("public StaticSkip(", updatedA, StringComparison.Ordinal);
+        Assert.DoesNotContain("ISkip(", updatedA, StringComparison.Ordinal);
+        Assert.Contains("public FileB(int age)", updatedB, StringComparison.Ordinal);
+        Assert.Equal(beforeC, await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]));
+        Assert.Equal(2, result.Changes!.FilesModified.Count);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileB.cs"]));
+        Assert.DoesNotContain(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileC.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_SameNamedFileLocalTypes_BothGetCtors()
+    {
+        const string fileA = """
+            namespace TestApp;
+
+            file class Worker
+            {
+                public string Name { get; set; }
+            }
+            """;
+
+        const string fileB = """
+            namespace TestApp;
+
+            file class Worker
+            {
+                public int Age { get; set; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", fileA),
+            ("FileB.cs", fileB));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        var updatedB = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Contains("public Worker(string name)", updatedA, StringComparison.Ordinal);
+        Assert.Contains("public Worker(int age)", updatedB, StringComparison.Ordinal);
+        Assert.Equal(2, result.Changes!.FilesModified.Count);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileB.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_WithoutSourceFileOrTypeName_Succeeds()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        Assert.Equal(2, result.Changes!.FilesModified.Count);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesFalse_WithoutSourceFile_MissingRequiredParam()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateConstructorParams
+            {
+                AllFiles = false,
+                TypeName = "FileA"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("sourceFile", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesFalse_WithoutTypeName_MissingRequiredParam()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateConstructorParams
+            {
+                AllFiles = false,
+                SourceFile = workspace.SourcePath
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("typeName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_WithTypeName_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                TypeName = "FileA"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("typeName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_WithMembers_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                Members = new[] { "Name" }
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("members", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_WithEmptyMembers_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                Members = Array.Empty<string>()
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("members", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_WithLine_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                Line = 8
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("line", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_WithColumn_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                Column = 1
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("column", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_PreviewAllFiles_AggregatesChangedFilesAndWritesNothing()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB),
+            ("FileC.cs", IneligibleFileC));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var beforeA = await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]);
+        var beforeC = await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true,
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.NotNull(result.PendingChanges);
+        Assert.Equal(2, result.PendingChanges.Count);
+        Assert.Contains(result.PendingChanges, c => PathEquals(c.File, workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains(result.PendingChanges, c => PathEquals(c.File, workspace.SourcePaths["FileB.cs"]));
+        Assert.DoesNotContain(result.PendingChanges, c => PathEquals(c.File, workspace.SourcePaths["FileC.cs"]));
+        Assert.Contains(result.PendingChanges, c =>
+            c.Description.Contains("Generate", StringComparison.OrdinalIgnoreCase) &&
+            c.AfterSnippet != null &&
+            (c.AfterSnippet.Contains("FileA(", StringComparison.Ordinal) ||
+             c.AfterSnippet.Contains("FileB(", StringComparison.Ordinal)));
+        Assert.Equal(beforeA, await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Equal(beforeC, await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_EveryFileIneligible_SucceedsWithEmptyChanges()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileC.cs", IneligibleFileC),
+            ("FileC2.cs", IneligibleFileC
+                .Replace("Limits", "Limits2", StringComparison.Ordinal)
+                .Replace("IWidget", "IWidget2", StringComparison.Ordinal)
+                .Replace("AlreadyHasCtor", "AlreadyHasCtor2", StringComparison.Ordinal)
+                .Replace("Empty", "Empty2", StringComparison.Ordinal)));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var beforeA = await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileC2.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        Assert.False(result.Preview);
+        Assert.NotNull(result.Changes);
+        Assert.Empty(result.Changes.FilesModified);
+        Assert.Equal(beforeA, await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]));
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileC2.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_SkipsStaticInterfaceNoMembersAndConstructorExists()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("Mixed.cs", MixedEligibleAndSkipped));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["Mixed.cs"]));
+        Assert.Contains("public Eligible(string name)", updated, StringComparison.Ordinal);
+        Assert.Contains("public Outer(string label)", updated, StringComparison.Ordinal);
+        Assert.Contains("public Nested(int value)", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("public StaticSkip(", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("ISkip(", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("public Empty(", updated, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(updated, "public AlreadyHasCtor("));
+        Assert.Single(result.Changes!.FilesModified);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_OptionalSourceFile_LimitsWalk()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true,
+            SourceFile = workspace.SourcePaths["FileA.cs"]
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains("public FileA(string name)", updatedA, StringComparison.Ordinal);
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Single(result.Changes!.FilesModified);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_OptionalSourceFile_MatchesIgnoreCase()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]);
+        var flipped = FlipPathCasing(workspace.SourcePaths["FileA.cs"]);
+
+        // Shared AllFilesDocumentHelpers default path returns ignore-case workspace
+        // matches even when File.Exists(flipped) is false (case-sensitive volumes).
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true,
+            SourceFile = flipped
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains("public FileA(string name)", updatedA, StringComparison.Ordinal);
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Single(result.Changes!.FilesModified);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_OptionalSourceFile_OutsideWorkspace_Throws()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var outsideDir = Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateConstructor_Outside_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outsideDir);
+        var outsidePath = Path.Combine(outsideDir, "Outside.cs");
+
+        try
+        {
+            await File.WriteAllTextAsync(outsidePath, "namespace TestApp; public class Outside { }");
+
+            var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+                operation.ExecuteAsync(new GenerateConstructorParams
+                {
+                    AllFiles = true,
+                    SourceFile = outsidePath
+                }));
+
+            Assert.Equal(ErrorCodes.SourceNotInWorkspace, ex.ErrorCode);
+        }
+        finally
+        {
+            Directory.Delete(outsideDir, recursive: true);
+        }
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_OptionalSourceFile_MissingPath_ThrowsSourceFileNotFound()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var missing = Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateConstructor_Missing_" + Guid.NewGuid().ToString("N"), "Missing.cs");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateConstructorParams
+            {
+                AllFiles = true,
+                SourceFile = missing
+            }));
+
+        Assert.Equal(ErrorCodes.SourceFileNotFound, ex.ErrorCode);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_ReplaceExisting_ReplacesExactSignature()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Widget
+            {
+                public string Name { get; set; }
+
+                public Widget(string name)
+                {
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("Widget.cs", source));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true,
+            ReplaceExisting = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["Widget.cs"]));
+        Assert.Equal(1, CountOccurrences(updated, "public Widget(string name)"));
+        Assert.Contains("this.Name = name", updated, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_PrimaryConstructor_Skips()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Widget(string name)
+            {
+                public string Name { get; set; } = name;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("Widget.cs", source));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePaths["Widget.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true,
+            ReplaceExisting = true
+        });
+
+        Assert.True(result.Success);
+        Assert.Empty(result.Changes!.FilesModified);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePaths["Widget.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_SkipsStructProtectedVisibility()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public struct Point
+            {
+                public int X;
+            }
+
+            public class Widget
+            {
+                public string Name { get; set; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("Mixed.cs", source));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true,
+            Visibility = "protected"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["Mixed.cs"]));
+        Assert.Contains("protected Widget(string name)", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("protected Point(", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("public Point(", updated, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_SkipsUnsealedRecordPrivateCopy()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public record Person
+            {
+                public string Name { get; set; }
+            }
+
+            public class Widget
+            {
+                public string Name { get; set; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("Mixed.cs", source));
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true,
+            CopyConstructor = true,
+            Visibility = "private"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["Mixed.cs"]));
+        Assert.Contains("private Widget(Widget", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("private Person(Person", updated, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CollectTypeDeclarations_IncludesNestedAndInterface()
+    {
+        var root = CSharpSyntaxTree.ParseText(NormalizeNewlines(MixedEligibleAndSkipped)).GetRoot();
+        var types = TypeDeclarationHelpers.CollectTypeDeclarations(root);
+        var names = types.Select(t => t.Identifier.Text).ToList();
+        Assert.Contains("Eligible", names);
+        Assert.Contains("StaticSkip", names);
+        Assert.Contains("ISkip", names);
+        Assert.Contains("Outer", names);
+        Assert.Contains("Nested", names);
+        Assert.True(names.IndexOf("Outer") < names.IndexOf("Nested"));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_GetOnlyAutoProperty_ChainsThisAndCompiles()
+    {
+        const string source = """
+            namespace Lib
+            {
+                public struct Money
+                {
+                    private decimal _amount;
+                    private string _currency;
+                    public int Precision { get; }
+
+                    public override string ToString() => _amount + " " + _currency + " p" + Precision;
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Money"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Money");
+        Assert.Contains(": this()", ctor, StringComparison.Ordinal);
+        Assert.Contains("_amount = amount", ctor, StringComparison.Ordinal);
+        Assert.Contains("_currency = currency", ctor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Precision =", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_MembersSubset_ChainsThisAndCompiles()
+    {
+        const string source = """
+            public struct Range
+            {
+                private int _start;
+                private int _end;
+                public override string ToString() => _start + ".." + _end;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Range",
+            Members = ["_start"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Range");
+        Assert.Contains("Range(int start)", ctor, StringComparison.Ordinal);
+        Assert.Contains(": this()", ctor, StringComparison.Ordinal);
+        Assert.Contains("_start = start", ctor, StringComparison.Ordinal);
+        Assert.DoesNotContain("_end =", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_FieldInitializer_UsesDefaultAssignmentsNotThis()
+    {
+        const string source = """
+            public struct Counter
+            {
+                private int _value = 42;
+                private string _name;
+                private int _step;
+
+                public Counter(string name)
+                {
+                    _name = name;
+                    _step = 1;
+                }
+
+                public override string ToString() => _name + _value + _step;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Counter",
+            Members = ["_step"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var start = updated.IndexOf("Counter(int step)", StringComparison.Ordinal);
+        Assert.True(start >= 0, updated);
+        var ctor = updated[start..(updated.IndexOf('}', start) + 1)];
+        Assert.DoesNotContain(": this()", ctor, StringComparison.Ordinal);
+        Assert.Contains("_step = step", ctor, StringComparison.Ordinal);
+        Assert.Contains("_name = default", ctor, StringComparison.Ordinal);
+        Assert.DoesNotContain("_value =", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_IncludePropertiesFalse_ChainsThisAndCompiles()
+    {
+        const string source = """
+            public struct Point
+            {
+                private int _x;
+                private int _y;
+                public string Label { get; set; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Point",
+            IncludeProperties = false
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Point");
+        Assert.Contains("Point(int x, int y)", ctor, StringComparison.Ordinal);
+        Assert.Contains(": this()", ctor, StringComparison.Ordinal);
+        Assert.DoesNotContain("Label =", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_CopyConstructor_CopiesGetOnlyAutoPropertyAndCompiles()
+    {
+        const string source = """
+            public struct Point
+            {
+                private int _x;
+                private int _y;
+                public int Id { get; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Point",
+            CopyConstructor = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Point");
+        Assert.Contains("Point(Point other)", ctor, StringComparison.Ordinal);
+        Assert.Contains("this._x = other._x", ctor, StringComparison.Ordinal);
+        // The get-only auto-property is copied too (#3170), so every field is assigned.
+        Assert.Contains("Id = other.Id", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_Preview_StructLangVersion10_MembersSubset_DescribesThisInitializer()
+    {
+        const string source = """
+            public struct Range
+            {
+                private int _start;
+                private int _end;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Range",
+            Members = ["_start"],
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.Contains(": this()", result.PendingChanges![0].AfterSnippet, StringComparison.Ordinal);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_AllFilesTrue_StructLangVersion10_GetOnlyAutoProperty_ChainsThis()
+    {
+        const string source = """
+            public struct Point
+            {
+                private int _x;
+                private int _y;
+                public int Id { get; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Point");
+        Assert.Contains(": this()", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion11_GetOnlyAutoProperty_DoesNotChainThis()
+    {
+        const string source = """
+            namespace Lib
+            {
+                public struct Money
+                {
+                    private decimal _amount;
+                    private string _currency;
+                    public int Precision { get; }
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("11", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Money"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Money");
+        Assert.DoesNotContain(": this()", ctor, StringComparison.Ordinal);
+        Assert.Contains("_amount = amount", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp11);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_AllMembersSelected_DoesNotChainThis()
+    {
+        const string source = """
+            public struct Range
+            {
+                private int _start;
+                private int _end;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Range"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Range");
+        Assert.Contains("Range(int start, int end)", ctor, StringComparison.Ordinal);
+        Assert.DoesNotContain(": this()", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_UserParameterlessCtor_AssignsLeftoversToDefault()
+    {
+        const string source = """
+            public struct Box
+            {
+                public Box() { Value = 1; _extra = 0; }
+                public int Value { get; }
+                private int _extra;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public Box(int extra)", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("public Box(int extra) : this()", updated, StringComparison.Ordinal);
+        Assert.Contains("_extra = extra", updated, StringComparison.Ordinal);
+        Assert.Contains("this.Value = default", updated, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_KeywordNamedLeftover_EscapesThisMemberAccess()
+    {
+        const string source = """
+            public struct Box
+            {
+                public Box() { Value = 1; @event = 0; }
+                public int Value;
+                private int @event;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box",
+            Members = ["Value"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public Box(int value)", updated, StringComparison.Ordinal);
+        Assert.Contains("this.@event = default;", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("this.event", updated, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_KeywordNamedMembers_EscapesParametersAndAssignments()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Person
+            {
+                private int @class;
+                private string @event;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Person.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Person");
+        Assert.Contains("public Person(int @class, string @event)", ctor, StringComparison.Ordinal);
+        Assert.Contains("this.@class = @class;", ctor, StringComparison.Ordinal);
+        Assert.Contains("this.@event = @event;", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_GenericType_KeywordNamedMembers_EscapesParametersAndNullChecks()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Box<T>
+            {
+                private T @class;
+                private string @event;
+                public string Default { get; set; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Box.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box",
+            AddNullChecks = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Box");
+        Assert.Contains("public Box(T @class, string @event, string @default)", ctor, StringComparison.Ordinal);
+        Assert.Contains("if (@event == null)", ctor, StringComparison.Ordinal);
+        Assert.Contains("nameof(@event)", ctor, StringComparison.Ordinal);
+        Assert.Contains("this.@class = @class;", ctor, StringComparison.Ordinal);
+        Assert.Contains("this.@event = @event;", ctor, StringComparison.Ordinal);
+        Assert.Contains("this.Default = @default;", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_CopyConstructor_KeywordNamedMembers_EscapesOtherMemberAccess()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Person
+            {
+                private int @class;
+                private string @event;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Person.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            CopyConstructor = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Person");
+        Assert.Contains("this.@class = other.@class;", ctor, StringComparison.Ordinal);
+        Assert.Contains("this.@event = other.@event;", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_CallBase_KeywordNamedMembers_EscapesBaseArguments()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Animal
+            {
+                public Animal(int @class, string @event)
+                {
+                }
+            }
+
+            public class Dog : Animal
+            {
+                public int @class;
+                public string @event;
+                public bool Active;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Dog.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Dog",
+            CallBase = true,
+            AddNullChecks = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Dog");
+        Assert.Contains("public Dog(int @class, string @event, bool active) : base(@class, @event)", ctor, StringComparison.Ordinal);
+        Assert.Contains("if (@event == null)", ctor, StringComparison.Ordinal);
+        Assert.Contains("this.Active = active", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_UserParameterlessCtor_PreservesInitializedLeftovers()
+    {
+        const string source = """
+            public struct Box
+            {
+                public Box() { _start = 0; _extra = 0; }
+                private int _start;
+                private int _value = 42;
+                private int _extra;
+                public int Label { get; } = 7;
+                public override string ToString() => _start + " " + _value + " " + _extra + " " + Label;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box",
+            Members = ["_start"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public Box(int start)", updated, StringComparison.Ordinal);
+        Assert.Contains("_start = start", updated, StringComparison.Ordinal);
+        Assert.Contains("this._extra = default", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("_value = default", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("Label = default", updated, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_OnlyInitializedLeftovers_LeavesThemAlone()
+    {
+        const string source = """
+            public struct Box
+            {
+                public Box() { _start = 0; }
+                private int _start;
+                private int _value = 42;
+                public override string ToString() => _start + " " + _value;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box",
+            Members = ["_start"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public Box(int start)", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("public Box(int start) : this()", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("_value = default", updated, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_ClassLangVersion10_DoesNotChainThis()
+    {
+        const string source = """
+            public class Money
+            {
+                private decimal _amount;
+                public int Precision { get; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Money"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var ctor = ExtractConstructor(updated, "Money");
+        Assert.DoesNotContain(": this()", ctor, StringComparison.Ordinal);
+        Assert.Contains("_amount = amount", ctor, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_UserParameterlessCtor_AssignsFieldLikeEventToDefault()
+    {
+        const string source = """
+            public struct Box
+            {
+                public Box() { _b = 0; E = null; }
+                private int _b;
+                public event System.Action E;
+                public void Raise() => E?.Invoke();
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box",
+            Members = ["_b"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public Box(int b)", updated, StringComparison.Ordinal);
+        Assert.Contains("_b = b", updated, StringComparison.Ordinal);
+        Assert.Contains("this.E = default", updated, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_InitializedFieldLikeEvent_UsesDefaultsNotThisChain()
+    {
+        const string source = """
+            public struct Box
+            {
+                public Box(string s) { _a = 0; _b = 0; }
+                private int _a;
+                private int _b;
+                public event System.Action E = () => { };
+                public void Raise() => E?.Invoke();
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box",
+            Members = ["_a"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public Box(int a)", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("public Box(int a) : this()", updated, StringComparison.Ordinal);
+        Assert.Contains("this._b = default", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("E = default", updated, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_UserParameterlessCtor_LeavesInitializedFieldLikeEventAlone()
+    {
+        const string source = """
+            public struct Box
+            {
+                public Box() { _b = 0; }
+                private int _b;
+                public event System.Action E = null;
+                public void Raise() => E?.Invoke();
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box",
+            Members = ["_b"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public Box(int b)", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("E = default", updated, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_UserParameterlessCtor_IgnoresAccessorEvent()
+    {
+        const string source = """
+            public struct Box
+            {
+                public Box() { _b = 0; }
+                private int _b;
+                public event System.Action E { add { } remove { } }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box",
+            Members = ["_b"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public Box(int b)", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("E = default", updated, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+    [SkippableFact]
+    public async Task GenerateConstructor_StructLangVersion10_FieldLikeEventOnly_ChainsThis()
+    {
+        const string source = """
+            public struct Box
+            {
+                private int _b;
+                public event System.Action E;
+                public void Raise() => E?.Invoke();
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithLanguageVersionAsync("10", source, "Foo.cs");
+        var operation = new GenerateConstructorOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateConstructorParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Box",
+            Members = ["_b"]
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public Box(int b) : this()", updated, StringComparison.Ordinal);
+        AssertGeneratedSourceCompiles(updated, LanguageVersion.CSharp10);
+    }
+
+
+    #endregion
+
     #region Helper Methods
 
     private static void ValidateTypeForConstructor(INamedTypeSymbol typeSymbol)
@@ -4615,8 +6907,80 @@ public class GenerateConstructorOperationTests
             ?? throw new InvalidOperationException("Could not create non-static class symbol");
     }
 
+    private static string AbsoluteTestPath() =>
+        Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateConstructorMissing.cs");
+
+    private static IReadOnlyList<TypeDeclarationSyntax> GetTypes(string source, string name) =>
+        CSharpSyntaxTree.ParseText(source).GetRoot()
+            .DescendantNodes()
+            .OfType<TypeDeclarationSyntax>()
+            .Where(t => t.Identifier.Text == name)
+            .ToList();
+
+    private static bool TypeHasConstructor(TypeDeclarationSyntax type) =>
+        type.Members.OfType<ConstructorDeclarationSyntax>().Any();
+
+    private static string ExtractConstructorFromType(TypeDeclarationSyntax type)
+    {
+        var ctor = type.Members.OfType<ConstructorDeclarationSyntax>().Single();
+        return NormalizeNewlines(ctor.ToFullString());
+    }
+
+    // Single-line snippets only — IndexOf of an LF-only snippet missed
+    // CRLF checkouts (FindMethod_ColumnOnContinuationLine on #200 / #214).
+    private static int FindLine(string source, string snippet)
+    {
+        source = NormalizeNewlines(source);
+        snippet = NormalizeNewlines(snippet);
+        var index = source.IndexOf(snippet, StringComparison.Ordinal);
+        if (index < 0)
+            throw new InvalidOperationException($"Snippet not found: {snippet}");
+
+        var line = 1;
+        for (var i = 0; i < index; i++)
+        {
+            if (source[i] == '\n')
+                line++;
+        }
+
+        return line;
+    }
+
+    private static int ColumnOf(string source, string snippet)
+    {
+        source = NormalizeNewlines(source);
+        snippet = NormalizeNewlines(snippet);
+        var index = source.IndexOf(snippet, StringComparison.Ordinal);
+        if (index < 0)
+            throw new InvalidOperationException($"Snippet not found: {snippet}");
+
+        var lineStart = source.LastIndexOf('\n', index);
+        return index - lineStart;
+    }
+
     private static string NormalizeNewlines(string text) =>
-        text.Replace("\r\n", "\n", StringComparison.Ordinal);
+        text.Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace("\r", "\n", StringComparison.Ordinal);
+
+    private static bool PathEquals(string left, string right) =>
+        string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+
+    private static string FlipPathCasing(string path)
+    {
+        var chars = path.ToCharArray();
+        for (var i = chars.Length - 1; i >= 0; i--)
+        {
+            if (char.IsLetter(chars[i]))
+            {
+                chars[i] = char.IsUpper(chars[i])
+                    ? char.ToLowerInvariant(chars[i])
+                    : char.ToUpperInvariant(chars[i]);
+                break;
+            }
+        }
+
+        return new string(chars);
+    }
 
     private static void AssertNoIndexerAssignment(string ctor)
     {
@@ -4639,7 +7003,7 @@ public class GenerateConstructorOperationTests
         return count;
     }
 
-    private static void AssertGeneratedSourceCompiles(string source)
+    private static void AssertGeneratedSourceCompiles(string source, LanguageVersion languageVersion = LanguageVersion.Default)
     {
         var references = new List<MetadataReference>
         {
@@ -4651,7 +7015,7 @@ public class GenerateConstructorOperationTests
 
         var compilation = CSharpCompilation.Create(
             "ClassBaseCopyCompileTest",
-            new[] { CSharpSyntaxTree.ParseText(source) },
+            new[] { CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(languageVersion)) },
             references,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         var errors = compilation.GetDiagnostics()
@@ -4691,14 +7055,29 @@ public class GenerateConstructorOperationTests
         public required string DirectoryPath { get; init; }
         public required string ProjectPath { get; init; }
         public required string SourcePath { get; init; }
+        public required IReadOnlyDictionary<string, string> SourcePaths { get; init; }
         public required WorkspaceContext Context { get; init; }
 
         public string PathFor(string fileName) => Path.Combine(DirectoryPath, fileName);
 
-        public static Task<TempWorkspace> CreateAsync(string source, string fileName = "Person.cs") =>
-            CreateAsync((fileName, source));
+        public static Task<TempWorkspace> CreateWithFilesAsync(params (string FileName, string Source)[] files) =>
+            CreateAsync(files);
 
-        public static async Task<TempWorkspace> CreateAsync(params (string FileName, string Source)[] files)
+        public static Task<TempWorkspace> CreateAsync(string source, string fileName = "Person.cs") =>
+            CreateCoreAsync(languageVersion: null, (fileName, source));
+
+        public static Task<TempWorkspace> CreateWithLanguageVersionAsync(
+            string languageVersion,
+            string source,
+            string fileName = "Person.cs") =>
+            CreateCoreAsync(languageVersion, (fileName, source));
+
+        public static Task<TempWorkspace> CreateAsync(params (string FileName, string Source)[] files) =>
+            CreateCoreAsync(languageVersion: null, files);
+
+        private static async Task<TempWorkspace> CreateCoreAsync(
+            string? languageVersion,
+            params (string FileName, string Source)[] files)
         {
             Skip.IfNot(ModuleInitializer.MsBuildAvailable, ModuleInitializer.MsBuildError ?? "MSBuild not available");
 
@@ -4706,20 +7085,27 @@ public class GenerateConstructorOperationTests
             Directory.CreateDirectory(directory);
 
             var projectPath = Path.Combine(directory, "TestApp.csproj");
-            await File.WriteAllTextAsync(projectPath, """
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <PropertyGroup>
-                    <TargetFramework>net9.0</TargetFramework>
-                    <Nullable>enable</Nullable>
-                  </PropertyGroup>
-                </Project>
-                """);
+            var langVersionLine = languageVersion is null
+                ? ""
+                : "                    <LangVersion>" + languageVersion + "</LangVersion>" + Environment.NewLine;
+            await File.WriteAllTextAsync(
+                projectPath,
+                "<Project Sdk=\"Microsoft.NET.Sdk\">" + Environment.NewLine +
+                "  <PropertyGroup>" + Environment.NewLine +
+                "    <TargetFramework>net9.0</TargetFramework>" + Environment.NewLine +
+                "    <Nullable>enable</Nullable>" + Environment.NewLine +
+                langVersionLine +
+                "  </PropertyGroup>" + Environment.NewLine +
+                "</Project>" + Environment.NewLine);
+
 
             string? sourcePath = null;
+            var sourcePaths = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var (fileName, source) in files)
             {
                 var path = Path.Combine(directory, fileName);
                 await File.WriteAllTextAsync(path, source);
+                sourcePaths[fileName] = path;
                 sourcePath ??= path;
             }
 
@@ -4740,6 +7126,7 @@ public class GenerateConstructorOperationTests
                     DirectoryPath = directory,
                     ProjectPath = projectPath,
                     SourcePath = sourcePath,
+                    SourcePaths = sourcePaths,
                     Context = context
                 };
             }

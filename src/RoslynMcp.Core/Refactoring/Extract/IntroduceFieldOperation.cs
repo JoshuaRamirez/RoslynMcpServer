@@ -7,6 +7,8 @@ using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Refactoring.Extract;
@@ -14,6 +16,9 @@ namespace RoslynMcp.Core.Refactoring.Extract;
 /// <summary>
 /// Promotes a local variable or expression to a class field, optionally
 /// initializing the field in a constructor.
+/// Optional <c>allFiles</c> walks every C# document (or the optional single
+/// <c>sourceFile</c>) and promotes every eligible local, naming each field
+/// from that local and skipping ineligible sites rather than throwing.
 /// </summary>
 public sealed class IntroduceFieldOperation : RefactoringOperationBase<IntroduceFieldParams>
 {
@@ -33,66 +38,82 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
     /// </summary>
     internal static void Validate(IntroduceFieldParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (@params.StartLine.HasValue ||
+                @params.StartColumn.HasValue ||
+                @params.EndLine.HasValue ||
+                @params.EndColumn.HasValue ||
+                !string.IsNullOrWhiteSpace(@params.FieldName))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with startLine, startColumn, endLine, endColumn, or fieldName.");
+            }
+
+            // Optional sourceFile still must be an absolute .cs path when set
+            // (ChangeSignature allFiles / Copilot).
+            if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            {
+                SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+                if (!File.Exists(@params.SourceFile!))
+                    throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+            }
+
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
         if (string.IsNullOrWhiteSpace(@params.FieldName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "fieldName is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        if (!@params.StartLine.HasValue)
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "startLine is required.");
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        if (!@params.StartColumn.HasValue)
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "startColumn is required.");
 
-        if (@params.StartLine < 1)
+        if (!@params.EndLine.HasValue)
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "endLine is required.");
+
+        if (!@params.EndColumn.HasValue)
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "endColumn is required.");
+
+        SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+        if (@params.StartLine.Value < 1)
             throw new RefactoringException(ErrorCodes.InvalidLineNumber, "startLine must be >= 1.");
 
-        if (@params.StartColumn < 1)
+        if (@params.StartColumn.Value < 1)
             throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "startColumn must be >= 1.");
 
-        if (@params.EndLine < 1)
+        if (@params.EndLine.Value < 1)
             throw new RefactoringException(ErrorCodes.InvalidLineNumber, "endLine must be >= 1.");
 
-        if (@params.EndColumn < 1)
+        if (@params.EndColumn.Value < 1)
             throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "endColumn must be >= 1.");
 
-        if (@params.EndLine < @params.StartLine ||
-            (@params.EndLine == @params.StartLine && @params.EndColumn < @params.StartColumn))
+        if (@params.EndLine.Value < @params.StartLine.Value ||
+            (@params.EndLine.Value == @params.StartLine.Value && @params.EndColumn.Value <= @params.StartColumn.Value))
             throw new RefactoringException(ErrorCodes.InvalidSelectionRange, "End must be after start.");
 
-        if (!IsValidIdentifier(@params.FieldName))
+        if (!IsValidIdentifier(@params.FieldName!))
             throw new RefactoringException(ErrorCodes.InvalidSymbolName, $"Invalid field name: {@params.FieldName}");
 
-        if (!File.Exists(@params.SourceFile))
+        // "_" is a legal identifier, but a field named "_" captures every discard in the
+        // type (_ = Log(v) / out _ silently write to the new field) (#3297).
+        // "@_" is already rejected above as an invalid identifier.
+        if (@params.FieldName is "_")
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSymbolName,
+                "'_' is not a valid field name: existing discards (_ = ... / out _) would bind to the new field.");
+        }
+
+        if (!File.Exists(@params.SourceFile!))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
-    }
-
-    /// <summary>
-    /// Rejects documents that cannot receive source edits.
-    /// </summary>
-    internal static void ValidateDocumentIsEditable(Document document, Microsoft.CodeAnalysis.Workspace workspace)
-    {
-        if (document is SourceGeneratedDocument)
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (source-generated).");
-        }
-
-        if (string.IsNullOrWhiteSpace(document.FilePath) || !File.Exists(document.FilePath))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable.");
-        }
-
-        if (!workspace.CanApplyChange(ApplyChangesKind.ChangeDocument))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (workspace cannot apply changes).");
-        }
     }
 
     /// <inheritdoc />
@@ -101,8 +122,14 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         IntroduceFieldParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
-        ValidateDocumentIsEditable(document, Context.Workspace);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var sourceFile = @params.SourceFile!;
+        var fieldName = @params.FieldName!;
+
+        var document = GetDocumentOrThrow(sourceFile);
+        DocumentEditableHelpers.ValidateDocumentIsEditable(document, Context.Workspace);
 
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
@@ -116,7 +143,7 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         var plan = BuildPlan(node, span, semanticModel, @params, cancellationToken);
 
         if (@params.Preview)
-            return CreatePreviewResult(operationId, @params, plan);
+            return CreatePreviewResult(operationId, sourceFile, fieldName, @params, plan);
 
         var newRoot = ApplyPlan((CompilationUnitSyntax)root, plan, @params);
         var newDocument = document.WithSyntaxRoot(newRoot);
@@ -132,31 +159,349 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.FieldName,
-                FullyQualifiedName = $"{plan.ContainingTypeName}.{@params.FieldName}",
+                Name = fieldName,
+                FullyQualifiedName = $"{plan.ContainingTypeName}.{fieldName}",
                 Kind = Contracts.Enums.SymbolKind.Field
             },
             plan.ReplacementCount,
             0);
     }
 
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>IntroduceParameterOperation.ExecuteAllFilesAsync</c>
+    /// / <c>InlineVariableOperation.ExecuteAllFilesAsync</c>) and promotes
+    /// every eligible local <see cref="VariableDeclaratorSyntax"/> in a
+    /// <see cref="LocalDeclarationStatementSyntax"/> to a field named from
+    /// that local. Optional <c>sourceFile</c> limits via
+    /// <see cref="DocumentSourceFileFilter"/>. Linked documents that share a
+    /// physical path are rewritten once and the same text is applied to every
+    /// sibling <see cref="DocumentId"/> via <see cref="PathResolver.GetPathComparisonKey"/>.
+    /// Expression-only (non-local) sites, uneditable / source-generated docs,
+    /// name collisions, unsupported captures, using declarations, const locals,
+    /// ref / ref-readonly locals, locals whose types use method type parameters,
+    /// inline initializers that capture instance members (when not initializing
+    /// in a constructor), readonly sites written after initialization
+    /// (including ref/out), and otherwise ineligible locals are skipped rather
+    /// than failing the walk. Deterministic
+    /// <c>SpanStart</c> order within a file. When every file is a no-op,
+    /// succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        IntroduceFieldParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!, rejectMissingPathCasingMismatch: true);
+
+        var documentGroups = AllFilesDocumentHelpers.GroupByLinkedPath(allDocuments);
+
+        var promotedCountByDoc = new Dictionary<DocumentId, int>();
+
+        foreach (var linkedDocuments in documentGroups)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var primary = linkedDocuments.FirstOrDefault(d =>
+                d is not SourceGeneratedDocument &&
+                DocumentEditableHelpers.IsDocumentEditable(d, Context.Workspace));
+            if (primary == null)
+                continue;
+
+            while (true)
+            {
+                var currentDocument = currentSolution.GetDocument(primary.Id);
+                if (currentDocument == null ||
+                    currentDocument is SourceGeneratedDocument ||
+                    !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                {
+                    break;
+                }
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    break;
+
+                Solution? updated = null;
+                foreach (var declarator in CollectLocalDeclarators(root))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    try
+                    {
+                        updated = await TryIntroduceOneAsync(
+                            currentDocument,
+                            root,
+                            semanticModel,
+                            declarator,
+                            @params,
+                            cancellationToken);
+                    }
+                    catch (RefactoringException)
+                    {
+                        // Skip ineligible locals rather than failing the walk.
+                        updated = null;
+                    }
+
+                    if (updated != null)
+                        break;
+                }
+
+                if (updated == null)
+                    break;
+
+                var beforeSolution = currentSolution;
+                currentSolution = await AllFilesDocumentHelpers.CoalesceLinkedDocumentTextAsync(
+                    beforeSolution,
+                    updated,
+                    Context.Workspace,
+                    cancellationToken);
+
+                promotedCountByDoc[primary.Id] =
+                    promotedCountByDoc.GetValueOrDefault(primary.Id) + 1;
+            }
+        }
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+        var previewedPaths = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var pathKey = PathResolver.GetPathComparisonKey(originalDocument.FilePath!);
+                if (!previewedPaths.Add(pathKey))
+                    continue;
+
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var promotedCount = promotedCountByDoc.GetValueOrDefault(document.Id);
+                if (promotedCount == 0)
+                {
+                    foreach (var linkedId in documentsToCompare
+                        .Where(d => d.FilePath != null &&
+                                    PathResolver.GetPathComparisonKey(d.FilePath!) == pathKey)
+                        .Select(d => d.Id))
+                    {
+                        promotedCount = Math.Max(promotedCount, promotedCountByDoc.GetValueOrDefault(linkedId));
+                    }
+                }
+
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = promotedCount > 0
+                        ? BuildAllFilesDescription(promotedCount)
+                        : "Update introduce_field rewrites",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that introduced
+    /// <paramref name="promotedCount"/> fields.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int promotedCount) =>
+        promotedCount == 1
+            ? "Introduce field"
+            : $"Introduce {promotedCount} fields";
+
+    /// <summary>
+    /// Collects every local <see cref="VariableDeclaratorSyntax"/> in
+    /// <paramref name="root"/> whose parent is a
+    /// <see cref="LocalDeclarationStatementSyntax"/> (fields and for-loop
+    /// declarators stay excluded). Deterministic <c>SpanStart</c> then
+    /// span-length order.
+    /// </summary>
+    internal static IReadOnlyList<VariableDeclaratorSyntax> CollectLocalDeclarators(SyntaxNode root) =>
+        root.DescendantNodes()
+            .OfType<VariableDeclaratorSyntax>()
+            .Where(declarator =>
+                declarator.Parent is VariableDeclarationSyntax
+                {
+                    Parent: LocalDeclarationStatementSyntax local
+                } &&
+                // Const locals lose constant-expression semantics when promoted
+                // to ordinary fields (e.g. case labels) — exclude from allFiles.
+                !local.Modifiers.Any(SyntaxKind.ConstKeyword))
+            .OrderBy(declarator => declarator.SpanStart)
+            .ThenBy(declarator => declarator.Span.Length)
+            .ToList();
+
+    private async Task<Solution?> TryIntroduceOneAsync(
+        Document document,
+        SyntaxNode root,
+        SemanticModel semanticModel,
+        VariableDeclaratorSyntax declarator,
+        IntroduceFieldParams bulkParams,
+        CancellationToken cancellationToken)
+    {
+        if (UsingDeclarationHelpers.IsUsingDeclaration(declarator))
+            return null;
+
+        if (declarator.Parent?.Parent is not LocalDeclarationStatementSyntax)
+            return null;
+
+        if (semanticModel.GetDeclaredSymbol(declarator, cancellationToken) is not ILocalSymbol local)
+            return null;
+
+        // Const locals cannot keep constant-expression uses after promotion
+        // (Codex P1 on PR #1308) — skip rather than emit uncompilable code.
+        if (local.IsConst)
+            return null;
+
+        // Ref / ref-readonly locals cannot become ordinary fields for any
+        // allFiles invocation, not only when isReadonly is set (Codex P1).
+        if (local.RefKind != RefKind.None ||
+            declarator.Initializer?.Value is RefExpressionSyntax)
+        {
+            return null;
+        }
+
+        // Method-scoped type parameters (including nested in constructed types)
+        // are unavailable at field scope — skip rather than emit uncompilable
+        // code under allFiles (Codex P1 on PR #1308).
+        if (ContainsMethodTypeParameter(local.Type))
+            return null;
+
+        // Same for method type parameters referenced only in the initializer
+        // (e.g. typeof(T) when the local is System.Type) — Codex P1 on #1316.
+        if (declarator.Initializer?.Value is { } initExpr &&
+            ReferencesMethodTypeParameter(initExpr, semanticModel, cancellationToken))
+            return null;
+
+        // File-local types cannot appear in member signatures of a non-file-local
+        // containing type (CS9051). Skip rather than emit an uncompilable field
+        // under allFiles (#2974). A file-local containing type is legal.
+        var allFilesContainingType = declarator.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault();
+        if (allFilesContainingType != null &&
+            FieldTypeUsesFileLocalTypeInNonFileLocalContainer(local.Type, allFilesContainingType, semanticModel, cancellationToken))
+            return null;
+
+        // Readonly fields cannot be mutated outside a constructor; skip locals
+        // written after initialization (assignment, ++/--, ref/out) when the
+        // bulk walk propagates isReadonly (Codex P1 on PR #1308).
+        if (bulkParams.IsReadonly)
+        {
+            var writeCandidates = FindLocalReferences(root, semanticModel, local, cancellationToken)
+                .Where(id => id.Span != declarator.Identifier.Span)
+                .Cast<SyntaxNode>()
+                .ToList();
+            if (LocalIsWrittenAfterInitialization(writeCandidates))
+                return null;
+        }
+
+        var fieldName = declarator.Identifier.Text;
+        if (string.IsNullOrWhiteSpace(fieldName) || !IsValidIdentifier(fieldName))
+            return null;
+
+        // "_" is a legal identifier, so IsValidIdentifier lets it through. Validate's
+        // discard guard never runs on the allFiles path (it returns early because
+        // fieldName is forbidden there), and the name is taken from the local itself
+        // (#3297 review). Skip rather than emit `private int _`. ValueText also
+        // covers a verbatim `@_` declarator.
+        if (declarator.Identifier.ValueText is "_")
+            return null;
+
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        var siteParams = new IntroduceFieldParams
+        {
+            SourceFile = document.FilePath,
+            FieldName = fieldName,
+            IsReadonly = bulkParams.IsReadonly,
+            IsStatic = bulkParams.IsStatic,
+            InitializeInConstructor = bulkParams.InitializeInConstructor,
+            ReplaceAll = bulkParams.ReplaceAll,
+            Preview = false
+        };
+
+        var span = declarator.Identifier.Span;
+        var node = root.FindNode(span);
+        // Ensure we stay on the local path — expression-only sites are out of
+        // scope for allFiles (skip-not-throw).
+        if (FindPromotableLocal(node, span, semanticModel, cancellationToken) == null)
+            return null;
+
+        var beforeText = await document.GetTextAsync(cancellationToken);
+        var plan = BuildPlan(node, span, semanticModel, siteParams, cancellationToken);
+        var newRoot = ApplyPlan((CompilationUnitSyntax)root, plan, siteParams);
+        var newDocument = document.WithSyntaxRoot(newRoot);
+        var afterText = await newDocument.GetTextAsync(cancellationToken);
+        if (beforeText.ContentEquals(afterText))
+            return null;
+
+        return newDocument.Project.Solution;
+    }
+
     private static TextSpan GetSelectionSpan(SourceText sourceText, IntroduceFieldParams @params)
     {
-        if (@params.StartLine > sourceText.Lines.Count || @params.EndLine > sourceText.Lines.Count)
-            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Selection is outside the file.");
-
-        var startLine = sourceText.Lines[@params.StartLine - 1];
-        var endLine = sourceText.Lines[@params.EndLine - 1];
-        if (@params.StartColumn - 1 > startLine.Span.Length || @params.EndColumn - 1 > endLine.SpanIncludingLineBreak.Length)
-            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "Selection column is outside the line.");
-
-        var startPosition = startLine.Start + @params.StartColumn - 1;
-        var endPosition = endLine.Start + @params.EndColumn - 1;
-        if (endPosition < startPosition)
+        var span = SyntaxLineHelpers.GetSelectionSpan(
+            sourceText,
+            @params.StartLine!.Value,
+            @params.StartColumn!.Value,
+            @params.EndLine!.Value,
+            @params.EndColumn!.Value);
+        if (span.IsEmpty)
             throw new RefactoringException(ErrorCodes.InvalidSelectionRange, "End must be after start.");
-
-        return TextSpan.FromBounds(startPosition, endPosition);
+        return span;
     }
+
 
     private static FieldPlan BuildPlan(
         SyntaxNode node,
@@ -189,10 +534,35 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
 
             RejectUsingLocal(local, declarator);
 
+            if (local.IsConst)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.ExpressionNotFieldInitializable,
+                    $"Local variable '{local.Name}' is const and cannot be promoted to a field.");
+            }
+
+            if (local.RefKind != RefKind.None ||
+                declarator.Initializer?.Value is RefExpressionSyntax)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.ExpressionNotFieldInitializable,
+                    $"Local variable '{local.Name}' is a ref local and cannot be promoted to a field.");
+            }
+
             var declaration = (LocalDeclarationStatementSyntax)declarator.Parent!.Parent!;
             initializer = declarator.Initializer?.Value;
             fieldType = local.Type;
             ValidateFieldType(fieldType);
+
+            // Initializer may reference method type parameters even when the
+            // declared type does not (e.g. System.Type type = typeof(T) in M<T>).
+            if (initializer != null &&
+                ReferencesMethodTypeParameter(initializer, semanticModel, cancellationToken))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.InvalidTargetType,
+                    "Cannot introduce a field whose initializer references a method type parameter.");
+            }
 
             if (initializer != null)
                 ValidateExpressionCaptures(initializer, semanticModel, local, @params.IsStatic, cancellationToken);
@@ -202,6 +572,14 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                 .Cast<SyntaxNode>()
                 .ToList();
 
+            if (@params.IsReadonly &&
+                LocalIsWrittenAfterInitialization(references))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.ExpressionNotFieldInitializable,
+                    $"Local variable '{local.Name}' is written after initialization and cannot become a readonly field.");
+            }
+
             replacements = references;
             if (declaration.Declaration.Variables.Count == 1)
                 declarationToRemove = declaration;
@@ -210,7 +588,7 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         }
         else
         {
-            expression = FindEnclosingExpression(node, span);
+            expression = ExpressionSelectionHelpers.FindEnclosingExpression(node, span);
             if (expression == null || IsTypeContext(expression))
             {
                 throw new RefactoringException(
@@ -223,6 +601,13 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not determine expression type.");
 
             ValidateFieldType(fieldType);
+            if (ReferencesMethodTypeParameter(expression, semanticModel, cancellationToken))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.InvalidTargetType,
+                    "Cannot introduce a field whose initializer references a method type parameter.");
+            }
+
             ValidateExpressionCaptures(expression, semanticModel, excludedLocal: null, @params.IsStatic, cancellationToken);
 
             if (ContainsAwait(expression))
@@ -243,16 +628,33 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             replacements = @params.ReplaceAll
                 ? FindMatchingExpressions(GetContainingTypeOrThrow(expression), expression, semanticModel, cancellationToken)
                 : new List<SyntaxNode> { expression };
+
+            // #3319: see ExtractVariableOperation; a conditionally evaluated
+            // handler hole must not become an unconditional field initializer.
+            if (replacements.Any(replacement =>
+                    InterpolatedStringHandlerHelpers.IsInConditionallyEvaluatedInterpolationHole(replacement, semanticModel)))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.ExpressionNotFieldInitializable,
+                    "Cannot introduce a field from an interpolation hole of an [InterpolatedStringHandler] argument whose handler can skip holes (out bool shouldAppend, or a bool-returning AppendLiteral/AppendFormatted); the field initializer would evaluate it unconditionally.");
+            }
         }
 
         var planAnchor = local?.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() ?? expression!;
         var containingType = GetContainingTypeOrThrow(planAnchor);
         ValidateContainingType(containingType, @params.IsStatic, semanticModel, cancellationToken);
-        ValidateNameAvailable(containingType, semanticModel, @params.FieldName, cancellationToken);
+        ValidateFileLocalFieldType(fieldType, containingType, semanticModel, cancellationToken);
+        ValidateNameAvailable(containingType, semanticModel, @params.FieldName!, cancellationToken);
         ValidateStaticUsage(planAnchor, @params.IsStatic);
 
         if (!@params.InitializeInConstructor && initializer != null)
+        {
             ValidateInlineInitializer(initializer, semanticModel, @params.IsStatic, cancellationToken);
+            // Local promotions: instance captures are illegal in field initializers
+            // (expression promotions keep prior allow-for-instance-fields behavior).
+            if (local != null)
+                RejectInstanceCapturesInInlineFieldInitializer(initializer, semanticModel, cancellationToken);
+        }
 
         if (@params.InitializeInConstructor && initializer == null)
         {
@@ -318,7 +720,7 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             typeToAnnotate,
             typeToAnnotate.WithAdditionalAnnotations(typeAnn));
 
-        var fieldRef = CreateFieldReference(@params.IsStatic, plan.ContainingTypeName, @params.FieldName);
+        var fieldRef = CreateFieldReference(@params.IsStatic, plan.ContainingTypeName, @params.FieldName!);
         var replacements = annotated.GetAnnotatedNodes(replaceAnn).ToList();
         SyntaxNode newRoot = replacements.Count == 0
             ? annotated
@@ -418,25 +820,6 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             .ToList();
     }
 
-    private static ExpressionSyntax? FindEnclosingExpression(SyntaxNode node, TextSpan span)
-    {
-        ExpressionSyntax? bestMatch = null;
-        var current = node;
-
-        while (current != null)
-        {
-            if (current is ExpressionSyntax expr && current.Span.Contains(span))
-            {
-                if (bestMatch == null || current.Span.Length <= bestMatch.Span.Length)
-                    bestMatch = expr;
-            }
-
-            current = current.Parent;
-        }
-
-        return bestMatch;
-    }
-
     private static List<SyntaxNode> FindMatchingExpressions(
         TypeDeclarationSyntax containingType,
         ExpressionSyntax original,
@@ -450,7 +833,7 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             .Where(expr =>
                 expr == original ||
                 (NormalizeExpression(expr) == normalized &&
-                 BindingsEqual(originalBindings, CollectBindings(expr, semanticModel, cancellationToken))))
+                 SymbolBindingHelpers.BindingsEqual(originalBindings, CollectBindings(expr, semanticModel, cancellationToken))))
             .Cast<SyntaxNode>()
             .ToList();
     }
@@ -465,21 +848,6 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
             .Select(id => semanticModel.GetSymbolInfo(id, cancellationToken).Symbol)
             .ToList();
     }
-
-    private static bool BindingsEqual(IReadOnlyList<ISymbol?> left, IReadOnlyList<ISymbol?> right)
-    {
-        if (left.Count != right.Count)
-            return false;
-
-        for (var i = 0; i < left.Count; i++)
-        {
-            if (!SymbolEqualityComparer.Default.Equals(left[i], right[i]))
-                return false;
-        }
-
-        return true;
-    }
-
     private static string NormalizeExpression(ExpressionSyntax expression) =>
         expression.NormalizeWhitespace().ToFullString().Trim();
 
@@ -531,6 +899,14 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                 ErrorCodes.InvalidTargetType,
                 "Cannot introduce an instance field into a static type.");
         }
+
+        // Inline array structs must have exactly one instance field (CS9169). #3204
+        if (!isStaticField && NamedTypeHelpers.IsInlineArray(symbol))
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidTargetType,
+                $"Cannot add an instance field to [InlineArray] struct '{symbol.Name}'.");
+        }
     }
 
     private static void ValidateNameAvailable(
@@ -575,6 +951,184 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                 ErrorCodes.InvalidTargetType,
                 "Expression type is not a valid field type.");
         }
+
+        if (ContainsMethodTypeParameter(fieldType))
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidTargetType,
+                "Cannot introduce a field whose type uses a method type parameter.");
+        }
+
+        // Static class types cannot be field types (CS0723). #2973
+        if (fieldType.IsStatic)
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidTargetType,
+                $"Cannot introduce a field of static type '{fieldType.ToDisplayString()}'.");
+        }
+    }
+
+    /// <summary>
+    /// Refuse a field type that is or nests a file-local type when the
+    /// containing type is not file-local (CS9051). #2974
+    /// </summary>
+    private static void ValidateFileLocalFieldType(
+        ITypeSymbol fieldType,
+        TypeDeclarationSyntax containingType,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        if (!FieldTypeUsesFileLocalTypeInNonFileLocalContainer(fieldType, containingType, semanticModel, cancellationToken))
+            return;
+
+        var fileLocalName = FileLocalTypeHelpers.FindFileLocalTypeName(fieldType) ?? fieldType.ToDisplayString();
+        throw new RefactoringException(
+            ErrorCodes.InvalidTargetType,
+            $"Cannot introduce a field of file-local type '{fileLocalName}' into non-file-local type '{containingType.Identifier.Text}'.");
+    }
+
+    private static bool FieldTypeUsesFileLocalTypeInNonFileLocalContainer(
+        ITypeSymbol fieldType,
+        TypeDeclarationSyntax containingType,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        if (!FileLocalTypeHelpers.ContainsFileLocalType(fieldType))
+            return false;
+
+        var containingSymbol = semanticModel.GetDeclaredSymbol(containingType, cancellationToken) as INamedTypeSymbol;
+        // Roslyn reports IsFileLocal false on a nested type that does not
+        // itself carry `file`, even when an enclosing type is file-local.
+        // Those nested types are still file-local and may legally use a
+        // file-local field type (CS9051). Walk ContainingType. #2974 review
+        return !FileLocalTypeHelpers.IsInFileLocalContainer(containingSymbol);
+    }
+
+    /// <summary>
+    /// True when <paramref name="type"/> is or nests a method type parameter
+    /// (arrays, pointers, and constructed type arguments). Class/type
+    /// parameters remain eligible for field promotion.
+    /// </summary>
+    private static bool ContainsMethodTypeParameter(ITypeSymbol type)
+    {
+        if (type is ITypeParameterSymbol typeParameter)
+            return typeParameter.TypeParameterKind == TypeParameterKind.Method;
+
+        if (type is IArrayTypeSymbol array)
+            return ContainsMethodTypeParameter(array.ElementType);
+
+        if (type is IPointerTypeSymbol pointer)
+            return ContainsMethodTypeParameter(pointer.PointedAtType);
+
+        if (type is INamedTypeSymbol named)
+        {
+            foreach (var argument in named.TypeArguments)
+            {
+                if (ContainsMethodTypeParameter(argument))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="node"/> references a method type parameter
+    /// declared outside <paramref name="node"/> (e.g. <c>typeof(T)</c> inside
+    /// <c>void M&lt;T&gt;()</c>), including nested in constructed type names.
+    /// Class type parameters return false. Method type parameters declared by
+    /// local functions / nested methods inside the initializer remain in scope
+    /// after promotion and are ignored (Codex P2 on #1316).
+    /// </summary>
+    private static bool ReferencesMethodTypeParameter(
+        SyntaxNode node,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        foreach (var ident in node.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+        {
+            var symbol = semanticModel.GetSymbolInfo(ident, cancellationToken).Symbol
+                ?? semanticModel.GetTypeInfo(ident, cancellationToken).Type;
+            if (symbol is not ITypeParameterSymbol { TypeParameterKind: TypeParameterKind.Method } typeParam)
+                continue;
+
+            // Nested local-function / lambda method type params stay valid in a
+            // field initializer; only enclosing-method params escape scope.
+            if (!IsDeclaredWithinNode(typeParam, node))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when any declaring syntax for <paramref name="symbol"/> lies inside
+    /// <paramref name="node"/> (inclusive).
+    /// </summary>
+    private static bool IsDeclaredWithinNode(ISymbol symbol, SyntaxNode node)
+    {
+        foreach (var reference in symbol.DeclaringSyntaxReferences)
+        {
+            var declared = reference.GetSyntax();
+            if (declared == node || node.Contains(declared))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when any post-declaration use writes the local (assignment,
+    /// increment/decrement, or ref/out argument / ref expression).
+    /// </summary>
+    private static bool LocalIsWrittenAfterInitialization(IReadOnlyList<SyntaxNode> references)
+    {
+        foreach (var reference in references)
+        {
+            if (reference is not IdentifierNameSyntax identifier)
+                continue;
+
+            if (IsWriteUsage(identifier))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsWriteUsage(IdentifierNameSyntax identifier)
+    {
+        // Cover simple and deconstruction lefts: (x, y) = ... still writes x.
+        foreach (var assignment in identifier.Ancestors().OfType<AssignmentExpressionSyntax>())
+        {
+            if (assignment.Left.DescendantNodesAndSelf().Contains(identifier))
+                return true;
+        }
+
+        if (identifier.Parent is PrefixUnaryExpressionSyntax prefix &&
+            (prefix.IsKind(SyntaxKind.PreIncrementExpression) ||
+             prefix.IsKind(SyntaxKind.PreDecrementExpression)))
+        {
+            return true;
+        }
+
+        if (identifier.Parent is PostfixUnaryExpressionSyntax postfix &&
+            (postfix.IsKind(SyntaxKind.PostIncrementExpression) ||
+             postfix.IsKind(SyntaxKind.PostDecrementExpression)))
+        {
+            return true;
+        }
+
+        if (identifier.Parent is ArgumentSyntax arg &&
+            (arg.RefOrOutKeyword.IsKind(SyntaxKind.RefKeyword) ||
+             arg.RefOrOutKeyword.IsKind(SyntaxKind.OutKeyword)))
+        {
+            return true;
+        }
+
+        if (identifier.Parent is RefExpressionSyntax)
+            return true;
+
+        return false;
     }
 
     private static void ValidateExpressionCaptures(
@@ -584,7 +1138,7 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         bool isStaticField,
         CancellationToken cancellationToken)
     {
-        foreach (var ident in expression.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+        foreach (var ident in expression.DescendantNodesAndSelf().OfType<SimpleNameSyntax>())
         {
             var symbol = semanticModel.GetSymbolInfo(ident, cancellationToken).Symbol;
             if (symbol == null)
@@ -605,7 +1159,24 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                     $"Expression captures parameter '{parameter.Name}'.");
             }
 
-            if (isStaticField && symbol is ISymbol { IsStatic: false, Kind: not Microsoft.CodeAnalysis.SymbolKind.Namespace and not Microsoft.CodeAnalysis.SymbolKind.NamedType })
+            // Local functions declared outside the initializer disappear when
+            // the expression moves to type scope, even when static. Local
+            // functions nested inside the initializer move with it and remain
+            // valid (Codex P1 on #1316).
+            if (symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction } localFunction &&
+                !IsDeclaredWithinNode(localFunction, expression))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.ExpressionCapturesLocal,
+                    $"Expression captures local function '{localFunction.Name}'.");
+            }
+
+            // Static field initializers may call instance members on an explicit
+            // other-object receiver (e.g. new Helper().Get<int>()). Only reject
+            // containing-instance access (Codex P2 on #1316).
+            if (isStaticField &&
+                symbol is ISymbol { IsStatic: false, Kind: not Microsoft.CodeAnalysis.SymbolKind.Namespace and not Microsoft.CodeAnalysis.SymbolKind.NamedType } &&
+                IsAccessedViaContainingInstance(ident, expression, semanticModel, cancellationToken))
             {
                 throw new RefactoringException(
                     ErrorCodes.ExpressionNotFieldInitializable,
@@ -635,6 +1206,236 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         }
 
         ValidateExpressionCaptures(initializer, semanticModel, excludedLocal: null, isStaticField, cancellationToken);
+    }
+
+    /// <summary>
+    /// Field initializers cannot reference <c>this</c>/<c>base</c> or instance
+    /// members of the containing instance. Used for local promotions when not
+    /// initializing in a constructor (Codex P1 on PR #1308; tightened on #1316).
+    /// </summary>
+    private static void RejectInstanceCapturesInInlineFieldInitializer(
+        ExpressionSyntax initializer,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        // Include GenericNameSyntax (e.g. Get<int>()) — IdentifierNameSyntax alone misses those.
+        foreach (var name in initializer.DescendantNodesAndSelf().OfType<SimpleNameSyntax>())
+        {
+            var symbol = semanticModel.GetSymbolInfo(name, cancellationToken).Symbol;
+            if (symbol == null)
+                continue;
+
+            if (symbol is ILocalSymbol or IParameterSymbol)
+                continue;
+
+            // A local function declared inside the initializer moves with it;
+            // it is not a containing-instance member even when non-static.
+            // Enclosing local functions are rejected by ValidateExpressionCaptures.
+            if (symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction } localFunction &&
+                IsDeclaredWithinNode(localFunction, initializer))
+            {
+                continue;
+            }
+
+            // Limit to symbols that can actually represent instance members.
+            // Type parameters (typeof(T)), query range variables, etc. are
+            // IsStatic==false but are not containing-instance captures (Codex P2).
+            if (!CouldBeContainingInstanceMember(symbol))
+                continue;
+
+            // Only reject members accessed via implicit this, this, or base —
+            // not instance members of other objects (e.g. DateTime.Now.Day).
+            if (IsAccessedViaContainingInstance(name, initializer, semanticModel, cancellationToken))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.ExpressionNotFieldInitializable,
+                    "A field initializer cannot reference instance members.");
+            }
+        }
+
+        // Explicit this/base are illegal in field initializers even when nested
+        // in nameof(...) (nameof(this.Value) / nameof(base.Value)). Bare
+        // nameof(Value) remains allowed via the name-scan nameof exemption
+        // (Codex P1 on #1316).
+        if (initializer.DescendantNodesAndSelf().OfType<ThisExpressionSyntax>().Any() ||
+            initializer.DescendantNodesAndSelf().OfType<BaseExpressionSyntax>().Any())
+        {
+            throw new RefactoringException(
+                ErrorCodes.ExpressionNotFieldInitializable,
+                "A field initializer cannot reference instance members.");
+        }
+    }
+
+    /// <summary>
+    /// True for non-static method / property / field / event symbols (including
+    /// local functions). Excludes type parameters, range variables, namespaces,
+    /// and named types that are not containing-instance members.
+    /// </summary>
+    private static bool CouldBeContainingInstanceMember(ISymbol symbol)
+    {
+        if (symbol.IsStatic)
+            return false;
+
+        return symbol.Kind is Microsoft.CodeAnalysis.SymbolKind.Method
+            or Microsoft.CodeAnalysis.SymbolKind.Property
+            or Microsoft.CodeAnalysis.SymbolKind.Field
+            or Microsoft.CodeAnalysis.SymbolKind.Event;
+    }
+
+    /// <summary>
+    /// True when <paramref name="name"/> refers to a member of the containing
+    /// instance (implicit receiver, <c>this</c>, or <c>base</c>), rather than
+    /// an explicit other-object receiver, object/with-initializer or property-pattern
+    /// member designator, or nameof argument.
+    /// </summary>
+    private static bool IsAccessedViaContainingInstance(
+        SimpleNameSyntax name,
+        SyntaxNode movedSubtree,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        // nameof(...) is unevaluated / compile-time — never captures the instance.
+        // Uses Identifier.Text (not ValueText) so escaped @nameof(...) method
+        // calls are not treated as the nameof operator (Codex P2).
+        if (IsInsideNameofArgument(name))
+            return false;
+
+        // Object/with-initializer and property-pattern designators first —
+        // extended patterns like is { Child.Value: 1 } are MemberAccess shaped
+        // but are not containing-instance reads (Codex P2).
+        if (IsObjectOrWithInitializerMemberDesignator(name))
+            return false;
+
+        if (IsPropertyPatternMemberDesignator(name))
+            return false;
+
+        if (name.Parent is MemberAccessExpressionSyntax memberAccess && memberAccess.Name == name)
+        {
+            return IsContainingInstanceReceiver(memberAccess.Expression, movedSubtree, semanticModel, cancellationToken);
+        }
+
+        if (name.Parent is MemberBindingExpressionSyntax)
+        {
+            var conditional = name.Ancestors().OfType<ConditionalAccessExpressionSyntax>().FirstOrDefault();
+            return conditional != null &&
+                IsContainingInstanceReceiver(conditional.Expression, movedSubtree, semanticModel, cancellationToken);
+        }
+
+        // nameof(...) references are compile-time only and do not capture instance state.
+        if (MethodSymbolHelpers.IsInNameof(name))
+            return false;
+
+        // Bare simple name / invocation target → implicit this (or static, already filtered).
+        // Includes inaccessible local functions referenced by bare name.
+        return true;
+    }
+
+    /// <summary>
+    /// True when <paramref name="node"/> occurs inside a real <c>nameof(...)</c>
+    /// operator argument. Uses <see cref="SyntaxToken.Text"/> so an escaped
+    /// <c>@nameof(...)</c> method call is not treated as unevaluated.
+    /// </summary>
+    private static bool IsInsideNameofArgument(SyntaxNode node)
+    {
+        foreach (var ancestor in node.Ancestors())
+        {
+            // Text == "nameof" excludes verbatim @nameof (ValueText is still "nameof").
+            if (ancestor is InvocationExpressionSyntax
+                {
+                    Expression: IdentifierNameSyntax { Identifier.Text: "nameof" }
+                })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="name"/> is the left-hand designator of an
+    /// assignment inside an object or with initializer expression.
+    /// </summary>
+    private static bool IsObjectOrWithInitializerMemberDesignator(SimpleNameSyntax name)
+    {
+        if (name.Parent is not AssignmentExpressionSyntax assignment || assignment.Left != name)
+            return false;
+
+        return assignment.Parent is InitializerExpressionSyntax initializer &&
+               (initializer.IsKind(SyntaxKind.ObjectInitializerExpression) ||
+                initializer.IsKind(SyntaxKind.WithInitializerExpression));
+    }
+
+    /// <summary>
+    /// True when <paramref name="name"/> is a property (or named) subpattern
+    /// designator, e.g. <c>Value</c> in <c>is { Value: 1 }</c>.
+    /// </summary>
+    private static bool IsPropertyPatternMemberDesignator(SimpleNameSyntax name)
+    {
+        if (name.Parent is NameColonSyntax { Parent: SubpatternSyntax })
+            return true;
+
+        // Extended property patterns (e.g. is { Child.Value: 1 }) use
+        // ExpressionColonSyntax with a member-access designator (Codex P2).
+        // Only the left-hand designator is exempt — not names inside the nested pattern.
+        foreach (var colon in name.Ancestors().OfType<ExpressionColonSyntax>())
+        {
+            if (colon.Parent is not SubpatternSyntax)
+                continue;
+
+            if (colon.Expression.Span.Contains(name.Span))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsContainingInstanceReceiver(
+        ExpressionSyntax expression,
+        SyntaxNode movedSubtree,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        if (expression is ParenthesizedExpressionSyntax parenthesized)
+            expression = parenthesized.Expression;
+
+        if (expression is ThisExpressionSyntax or BaseExpressionSyntax)
+            return true;
+
+        return expression switch
+        {
+            SimpleNameSyntax simpleName => IsImplicitContainingInstanceMember(simpleName, movedSubtree, semanticModel, cancellationToken),
+            MemberAccessExpressionSyntax memberAccess => IsContainingInstanceReceiver(memberAccess.Expression, movedSubtree, semanticModel, cancellationToken),
+            InvocationExpressionSyntax invocation => IsContainingInstanceReceiver(invocation.Expression, movedSubtree, semanticModel, cancellationToken),
+            ElementAccessExpressionSyntax elementAccess => IsContainingInstanceReceiver(elementAccess.Expression, movedSubtree, semanticModel, cancellationToken),
+            ConditionalAccessExpressionSyntax conditionalAccess => IsContainingInstanceReceiver(conditionalAccess.Expression, movedSubtree, semanticModel, cancellationToken),
+            _ => expression.DescendantNodesAndSelf().Any(node =>
+                node is ThisExpressionSyntax or BaseExpressionSyntax)
+        };
+    }
+
+    private static bool IsImplicitContainingInstanceMember(
+        SimpleNameSyntax simpleName,
+        SyntaxNode movedSubtree,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        var symbol = semanticModel.GetSymbolInfo(simpleName, cancellationToken).Symbol;
+        if (symbol == null)
+            return false;
+
+        if (symbol is ILocalSymbol or IParameterSymbol or IRangeVariableSymbol)
+            return false;
+
+        // Local functions declared inside the moved initializer are not
+        // containing-instance receivers (Codex P2 on #1316).
+        if (symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction } localFunction &&
+            IsDeclaredWithinNode(localFunction, movedSubtree))
+        {
+            return false;
+        }
+
+        return CouldBeContainingInstanceMember(symbol);
     }
 
     private static void ValidateStaticUsage(SyntaxNode node, bool isStaticField)
@@ -716,7 +1517,7 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         if (@params.IsReadonly)
             modifiers.Add(SyntaxFactory.Token(SyntaxKind.ReadOnlyKeyword).WithTrailingTrivia(SyntaxFactory.Space));
 
-        var declarator = SyntaxFactory.VariableDeclarator(@params.FieldName);
+        var declarator = SyntaxFactory.VariableDeclarator(@params.FieldName!);
         if (initializer != null)
         {
             declarator = declarator.WithInitializer(
@@ -739,9 +1540,8 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         var members = typeDeclaration.Members.ToList();
         var insertIndex = FindFieldInsertIndex(members, insertBeforeFieldVariable);
 
-        members.Insert(insertIndex, field
-            .WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed)
-            .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed));
+        // Own line, sibling indentation, the file's line ending (was CRLF at column 0, #3123).
+        members.Insert(insertIndex, MemberInsertionTrivia.WithInsertionTrivia(field, typeDeclaration, members, insertIndex));
 
         return typeDeclaration.WithMembers(SyntaxFactory.List(members));
     }
@@ -796,7 +1596,7 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         }
 
         var assignment = CreateAssignment(
-            CreateFieldReference(@params.IsStatic, typeDeclaration.Identifier.Text, @params.FieldName),
+            CreateFieldReference(@params.IsStatic, typeDeclaration.Identifier.Text, @params.FieldName!),
             initializer);
         var constructors = typeDeclaration.Members
             .OfType<ConstructorDeclarationSyntax>()
@@ -804,6 +1604,18 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                 ? c.Modifiers.Any(SyntaxKind.StaticKeyword)
                 : !c.Modifiers.Any(SyntaxKind.StaticKeyword) && !ChainsToThis(c))
             .ToList();
+
+        // A synthesized parameterless struct constructor needs C# 10 and never runs for default(T), array
+        // elements or new T[n], so default instances would see the field unset; refuse instead (#3270).
+        if (constructors.Count == 0 && !@params.IsStatic &&
+            (typeDeclaration is StructDeclarationSyntax ||
+             typeDeclaration is RecordDeclarationSyntax record && record.ClassOrStructKeyword.IsKind(SyntaxKind.StructKeyword)))
+        {
+            throw new RefactoringException(
+                ErrorCodes.ConstructorNotFound,
+                $"Cannot initialize in a constructor: struct '{typeDeclaration.Identifier.Text}' has no instance constructor, " +
+                "and a synthesized parameterless constructor would not run for default instances or array elements.");
+        }
 
         if (constructors.Count == 0)
         {
@@ -816,9 +1628,11 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
                     insertIndex = i + 1;
             }
 
-            members.Insert(insertIndex, created
-                .WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed)
-                .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed));
+            var laidOut = MemberInsertionTrivia.Reindent(
+                created,
+                MemberInsertionTrivia.MemberIndentation(typeDeclaration, members),
+                MemberInsertionTrivia.DetectEndOfLine(typeDeclaration));
+            members.Insert(insertIndex, MemberInsertionTrivia.WithInsertionTrivia(laidOut, typeDeclaration, members, insertIndex));
             return typeDeclaration.WithMembers(SyntaxFactory.List(members));
         }
 
@@ -833,18 +1647,84 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         ExpressionStatementSyntax assignment)
     {
         if (constructor.ExpressionBody != null)
-        {
-            var original = SyntaxFactory.ExpressionStatement(constructor.ExpressionBody.Expression);
-            var body = SyntaxFactory.Block(assignment, original);
-            return constructor
-                .WithExpressionBody(null)
-                .WithSemicolonToken(default)
-                .WithBody(body.NormalizeWhitespace());
-        }
+            return ExpandExpressionBody(constructor, assignment);
 
         var bodyBlock = constructor.Body ?? SyntaxFactory.Block();
         return constructor.WithBody(
-            bodyBlock.WithStatements(bodyBlock.Statements.Insert(0, assignment)));
+            bodyBlock.WithStatements(bodyBlock.Statements.Insert(0, LayOutFirstStatement(constructor, bodyBlock, assignment))));
+    }
+
+    /// <summary>
+    /// <c>P() =&gt; A = 1;</c> becomes a block body laid out with the constructor's own indentation and
+    /// the file's line ending; <c>NormalizeWhitespace</c> wrote CRLF at column 0 and dropped the blank
+    /// line after the constructor (#3123 review).
+    /// </summary>
+    private static ConstructorDeclarationSyntax ExpandExpressionBody(
+        ConstructorDeclarationSyntax constructor,
+        ExpressionStatementSyntax assignment)
+    {
+        var endOfLine = MemberInsertionTrivia.DetectEndOfLine(constructor.SyntaxTree.GetRoot());
+        var indentation = MemberInsertionTrivia.LineIndentation(constructor.GetFirstToken());
+        var statementIndentation = SyntaxFactory.Whitespace(indentation + MemberInsertionTrivia.IndentUnit(indentation));
+        var braceIndentation = SyntaxFactory.TriviaList(SyntaxFactory.Whitespace(indentation));
+
+        var original = SyntaxFactory.ExpressionStatement(constructor.ExpressionBody!.Expression.WithoutTrivia());
+        var body = SyntaxFactory.Block(
+                SyntaxFactory.Token(SyntaxKind.OpenBraceToken)
+                    .WithLeadingTrivia(braceIndentation)
+                    .WithTrailingTrivia(endOfLine),
+                SyntaxFactory.List<StatementSyntax>(new[]
+                {
+                    assignment.WithLeadingTrivia(statementIndentation).WithTrailingTrivia(endOfLine),
+                    original.WithLeadingTrivia(statementIndentation).WithTrailingTrivia(endOfLine)
+                }),
+                SyntaxFactory.Token(SyntaxKind.CloseBraceToken)
+                    .WithLeadingTrivia(braceIndentation)
+                    .WithTrailingTrivia(constructor.SemicolonToken.TrailingTrivia));
+
+        var parameterList = constructor.ParameterList.WithCloseParenToken(
+            constructor.ParameterList.CloseParenToken.WithTrailingTrivia(endOfLine));
+        var withParameters = constructor.Initializer == null
+            ? constructor.WithParameterList(parameterList)
+            : constructor.WithInitializer(constructor.Initializer.WithTrailingTrivia(endOfLine));
+
+        return withParameters
+            .WithExpressionBody(null)
+            .WithSemicolonToken(default)
+            .WithBody(body);
+    }
+
+    /// <summary>
+    /// Puts the assignment on its own line with the body's statement indentation and the file's line
+    /// ending (it was written at column 0 with CRLF, #3123).
+    /// </summary>
+    private static StatementSyntax LayOutFirstStatement(
+        ConstructorDeclarationSyntax constructor,
+        BlockSyntax body,
+        ExpressionStatementSyntax assignment)
+    {
+        var endOfLine = MemberInsertionTrivia.DetectEndOfLine(constructor);
+        string indentation;
+        if (body.Statements.Count > 0 &&
+            body.Statements[0].GetLeadingTrivia() is { Count: > 0 } leading &&
+            leading[^1].IsKind(SyntaxKind.WhitespaceTrivia))
+        {
+            indentation = leading[^1].ToString();
+        }
+        else
+        {
+            var braceTrivia = body.CloseBraceToken.LeadingTrivia;
+            var braceIndentation = braceTrivia.Count > 0 && braceTrivia[^1].IsKind(SyntaxKind.WhitespaceTrivia)
+                ? braceTrivia[^1].ToString()
+                : string.Empty;
+            indentation = braceIndentation + (braceIndentation.Contains('\t') ? "\t" : "    ");
+        }
+
+        var leadingTrivia = body.OpenBraceToken.TrailingTrivia is { Count: > 0 } openTrailing &&
+            openTrailing[^1].IsKind(SyntaxKind.EndOfLineTrivia)
+                ? SyntaxFactory.TriviaList(SyntaxFactory.Whitespace(indentation))
+                : SyntaxFactory.TriviaList(endOfLine, SyntaxFactory.Whitespace(indentation));
+        return assignment.WithLeadingTrivia(leadingTrivia).WithTrailingTrivia(endOfLine);
     }
 
     private static ConstructorDeclarationSyntax CreateConstructor(
@@ -891,21 +1771,13 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
 
     private static void RejectUsingLocal(ILocalSymbol local, VariableDeclaratorSyntax declarator)
     {
-        if (!IsUsingDeclaration(declarator))
+        if (!UsingDeclarationHelpers.IsUsingDeclaration(declarator))
             return;
 
         throw new RefactoringException(
             ErrorCodes.ExpressionNotFieldInitializable,
             $"Local variable '{local.Name}' is a using declaration and cannot be promoted to a field.");
     }
-
-    private static bool IsUsingDeclaration(VariableDeclaratorSyntax declarator) =>
-        declarator.Parent?.Parent switch
-        {
-            LocalDeclarationStatementSyntax statement => statement.UsingKeyword != default,
-            UsingStatementSyntax => true,
-            _ => false
-        };
 
     private static string? FindInsertBeforeFieldVariable(
         bool isStaticField,
@@ -932,6 +1804,8 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
 
     private static RefactoringResult CreatePreviewResult(
         Guid operationId,
+        string sourceFile,
+        string fieldName,
         IntroduceFieldParams @params,
         FieldPlan plan)
     {
@@ -943,9 +1817,9 @@ public sealed class IntroduceFieldOperation : RefactoringOperationBase<Introduce
         {
             new()
             {
-                File = @params.SourceFile,
+                File = sourceFile,
                 ChangeType = ChangeKind.Modify,
-                Description = $"Introduce field '{@params.FieldName}' of type {plan.FieldType}{initNote}",
+                Description = $"Introduce field '{fieldName}' of type {plan.FieldType}{initNote}",
                 BeforeSnippet = "// (selected expression or local)",
                 AfterSnippet = plan.Field.NormalizeWhitespace().ToFullString()
             }

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -12,6 +13,13 @@ namespace RoslynMcp.Server.Tools;
 /// </summary>
 public sealed class GetDiagnosticsTool : IToolHandler
 {
+    /// <summary>
+    /// Cap applied when the caller omits maxResults. A whole-solution call on a solution whose
+    /// references failed to load can match tens of thousands of errors; uncapped, that one response
+    /// passed 16 MB and the client dropped the server (2026-12-07).
+    /// </summary>
+    public const int DefaultMaxResults = 500;
+
     private readonly IWorkspaceProvider _workspaceProvider;
     private readonly JsonSerializerOptions _jsonOptions;
 
@@ -32,7 +40,7 @@ public sealed class GetDiagnosticsTool : IToolHandler
     public string Name => "get_diagnostics";
 
     /// <inheritdoc />
-    public string Description => "Get compiler diagnostics (errors, warnings) for the solution or a specific file. Useful for checking compilation status before or after refactoring.";
+    public string Description => "Compiler diagnostics for the solution, one project or one file. The site filters (namespace, accessibility, kind, name, static) judge each diagnostic's site: the member it is attached to, else the enclosing member or type, looking through lambdas and local functions; namespace-level diagnostics and those with no source location never match them. All filters combine with AND and apply before maxResults; when truncated, note gives the next offset. summary returns per-ID counts instead of rows.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,22 +49,26 @@ public sealed class GetDiagnosticsTool : IToolHandler
         required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to a .cs file to restrict diagnostics to (optional)"
-            },
+            solutionPath = SolutionPath,
+            sourceFile = Str("Absolute .cs path; only diagnostics in it"),
             severityFilter = new
             {
                 type = "string",
-                description = "Minimum severity: Error, Warning (default), Info, Hidden, or All",
+                description = "Minimum severity: Error, Warning, Info, Hidden or All",
                 @default = "Warning"
-            }
+            },
+            maxResults = new { type = "integer", minimum = 1, description = "Cap on returned diagnostics (omit = 500)" },
+            offset = new { type = "integer", minimum = 0, description = "Zero-based index of the first diagnostic, for paging" },
+            diagnosticIds = Strings("Only these IDs, e.g. CS0168 (case-insensitive)"),
+            excludeDiagnosticIds = Strings("Drop these IDs; wins over diagnosticIds"),
+            projectPath = ProjectPath,
+            namespaceFilter = NamespaceFilter,
+            accessibilityFilter = AccessibilityFilter,
+            messageFilter = Str("Only diagnostics whose message contains this (case-insensitive)"),
+            kindFilter = KindFilter,
+            nameFilter = NameFilter,
+            staticFilter = StaticFilter,
+            summary = Bool(false, "Return counts per ID and severity over all matches, no rows; offset and maxResults do not apply")
         },
         additionalProperties = false
     };
@@ -79,7 +91,19 @@ public sealed class GetDiagnosticsTool : IToolHandler
             var @params = new GetDiagnosticsParams
             {
                 SourceFile = args.SourceFile,
-                SeverityFilter = args.SeverityFilter
+                SeverityFilter = args.SeverityFilter,
+                MaxResults = args.MaxResults ?? DefaultMaxResults,
+                Offset = args.Offset,
+                DiagnosticIds = args.DiagnosticIds,
+                ExcludeDiagnosticIds = args.ExcludeDiagnosticIds,
+                ProjectPath = args.ProjectPath,
+                NamespaceFilter = args.NamespaceFilter,
+                AccessibilityFilter = args.AccessibilityFilter,
+                MessageFilter = args.MessageFilter,
+                KindFilter = args.KindFilter,
+                NameFilter = args.NameFilter,
+                StaticFilter = args.StaticFilter,
+                Summary = args.Summary
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -108,5 +132,17 @@ public sealed class GetDiagnosticsTool : IToolHandler
         public string SolutionPath { get; init; } = "";
         public string? SourceFile { get; init; }
         public string? SeverityFilter { get; init; }
+        public int? MaxResults { get; init; }
+        public int? Offset { get; init; }
+        public List<string>? DiagnosticIds { get; init; }
+        public List<string>? ExcludeDiagnosticIds { get; init; }
+        public string? ProjectPath { get; init; }
+        public string? NamespaceFilter { get; init; }
+        public string? AccessibilityFilter { get; init; }
+        public string? MessageFilter { get; init; }
+        public string? KindFilter { get; init; }
+        public string? NameFilter { get; init; }
+        public bool? StaticFilter { get; init; }
+        public bool? Summary { get; init; }
     }
 }

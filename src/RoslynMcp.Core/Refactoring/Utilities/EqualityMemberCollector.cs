@@ -60,7 +60,7 @@ public static class EqualityMemberCollector
         {
             for (var baseType = typeSymbol.BaseType; baseType != null; baseType = baseType.BaseType)
             {
-                if (IsObjectOrValueType(baseType))
+                if (NamedTypeHelpers.IsObjectOrValueType(baseType))
                     break;
 
                 CollectDeclaredMembers(baseType, typeSymbol, members, includeProperties, hasRequestedFields, requireAccessible: true);
@@ -100,7 +100,7 @@ public static class EqualityMemberCollector
                 continue;
             if (requireAccessible && !IsAccessibleFrom(field, fromType))
                 continue;
-            if (requireAccessible && IsHiddenFrom(field, fromType))
+            if (requireAccessible && MemberHidingHelpers.IsHiddenFrom(field, fromType))
                 continue;
             members.Add(field);
         }
@@ -113,39 +113,11 @@ public static class EqualityMemberCollector
                     continue;
                 if (requireAccessible && !IsAccessibleFrom(prop, fromType))
                     continue;
-                if (requireAccessible && IsHiddenFrom(prop, fromType))
+                if (requireAccessible && MemberHidingHelpers.IsHiddenFrom(prop, fromType))
                     continue;
                 members.Add(prop);
             }
         }
-    }
-
-    private static bool IsObjectOrValueType(INamedTypeSymbol type) =>
-        type.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType;
-
-    /// <summary>
-    /// True when a closer type hides or overrides <paramref name="member"/> so
-    /// <c>this.Name</c> would bind to that closer member (or fail to compile)
-    /// instead of the inherited one. Any non-implicit closer member with the
-    /// same name counts as a hider, including methods and nested types.
-    /// Implicit members (for example auto-property backing fields) are ignored.
-    /// </summary>
-    private static bool IsHiddenFrom(ISymbol member, INamedTypeSymbol fromType)
-    {
-        var declaring = member.ContainingType;
-        for (var current = fromType;
-             current != null && !SymbolEqualityComparer.Default.Equals(current, declaring);
-             current = current.BaseType)
-        {
-            foreach (var candidate in current.GetMembers(member.Name))
-            {
-                if (candidate.IsImplicitlyDeclared)
-                    continue;
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /// <summary>
@@ -157,35 +129,9 @@ public static class EqualityMemberCollector
     {
         var accessibility = member.DeclaredAccessibility;
         if (member is IPropertySymbol { GetMethod: { } getter })
-            accessibility = MoreRestrictive(accessibility, getter.DeclaredAccessibility);
+            accessibility = MoreRestrictiveAccessibilityHelpers.MoreRestrictive(accessibility, getter.DeclaredAccessibility);
 
-        return accessibility switch
-        {
-            Accessibility.Public => true,
-            Accessibility.Protected => true,
-            Accessibility.ProtectedOrInternal => true,
-            Accessibility.Internal => SameAssembly(member, fromType),
-            Accessibility.ProtectedAndInternal => SameAssembly(member, fromType),
-            _ => false
-        };
+        return MoreRestrictiveAccessibilityHelpers.IsAccessibilityVisibleFrom(accessibility, member, fromType);
     }
 
-    private static Accessibility MoreRestrictive(Accessibility left, Accessibility right)
-    {
-        return AccessibilityRank(left) <= AccessibilityRank(right) ? left : right;
-    }
-
-    private static int AccessibilityRank(Accessibility accessibility) => accessibility switch
-    {
-        Accessibility.Private => 0,
-        Accessibility.ProtectedAndInternal => 1,
-        Accessibility.Internal => 2,
-        Accessibility.Protected => 3,
-        Accessibility.ProtectedOrInternal => 4,
-        Accessibility.Public => 5,
-        _ => 0
-    };
-
-    private static bool SameAssembly(ISymbol member, INamedTypeSymbol fromType) =>
-        SymbolEqualityComparer.Default.Equals(member.ContainingAssembly, fromType.ContainingAssembly);
 }

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Rename;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,58 +34,59 @@ public sealed class RenameNamespaceTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Rename a C# namespace across the solution, updating declarations, using directives, and qualified name references. When updateFolders is true, also move folders whose path matches the old namespace.";
+        "Rename a C# namespace: declarations, usings and qualified references. Single-site needs sourceFile and namespaceName; line with column picks the smallest namespace covering that column. allFiles applies to every eligible top-level namespace declaration and excludes namespaceName, line and column. renameInComments and renameInStrings apply only to last-segment renames.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "namespaceName", "newName" },
+        required = new[] { "solutionPath", "newName" },
         properties = new
         {
-            solutionPath = new
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            namespaceName = Str("Current namespace, simple or fully qualified"),
+            newName = Str("New namespace, simple or fully qualified"),
+            line = Line,
+            column = Column,
+            updateFolders = Bool(false, "Also move folders whose path matches the old namespace"),
+            renameInComments = Bool(false, "Also rename matching text in comments"),
+            renameInStrings = Bool(false, "Also rename matching text in string literals"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "namespaceName", "newName" }
             },
-            sourceFile = new
+            new
             {
-                type = "string",
-                description = "Absolute path to a source file that declares the namespace"
-            },
-            namespaceName = new
-            {
-                type = "string",
-                description = "Current namespace name (simple or fully qualified)"
-            },
-            newName = new
-            {
-                type = "string",
-                description = "New namespace name (simple or fully qualified)"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number used to select a namespace declaration when the file has more than one",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number used with line when multiple declarations share a line",
-                minimum = 1
-            },
-            updateFolders = new
-            {
-                type = "boolean",
-                description = "Also move folders whose path matches the old namespace (for example src/Old/Ns to src/New/Ns). Default false leaves folders in place.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles", "newName" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "namespaceName" } },
+                        new { required = new[] { "line" } },
+                        new { required = new[] { "column" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -114,11 +116,14 @@ public sealed class RenameNamespaceTool : IToolHandler
             var @params = new RenameNamespaceParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 NamespaceName = args.NamespaceName,
                 NewName = args.NewName,
                 Line = args.Line,
                 Column = args.Column,
                 UpdateFolders = args.UpdateFolders ?? false,
+                RenameInComments = args.RenameInComments ?? false,
+                RenameInStrings = args.RenameInStrings ?? false,
                 Preview = args.Preview ?? false
             };
 
@@ -147,12 +152,15 @@ public sealed class RenameNamespaceTool : IToolHandler
     private sealed class RenameNamespaceArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string NamespaceName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? NamespaceName { get; init; }
         public string NewName { get; init; } = "";
         public int? Line { get; init; }
         public int? Column { get; init; }
         public bool? UpdateFolders { get; init; }
+        public bool? RenameInComments { get; init; }
+        public bool? RenameInStrings { get; init; }
         public bool? Preview { get; init; }
     }
 }

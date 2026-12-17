@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,63 +33,64 @@ public sealed class ExtractInterfaceTool : IToolHandler
     public string Name => "extract_interface";
 
     /// <inheritdoc />
-    public string Description => "Extract an interface from a class's public members. When separateFile is true and targetFile is omitted, the interface is written to {InterfaceName}.cs next to the source file.";
+    public string Description =>
+        "Extract an interface from a type's public members, indexers included. Single-site needs sourceFile, typeName and interfaceName; line and column pick among same-named types. allFiles writes I{TypeName} to a sibling I{TypeName}.cs for every eligible non-static type and excludes typeName, line, column, interfaceName, members and targetFile.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "typeName", "interfaceName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to extract from"),
+            line = Line,
+            column = Column,
+            interfaceName = Str("New interface name"),
+            members = Strings("Members to include, default all public instance; indexer: Item, this[] or this[int i]"),
+            targetFile = Str("Absolute interface file path; wins over separateFile; omitted, same file"),
+            separateFile = Bool(false, "Write {InterfaceName}.cs beside the source when targetFile is omitted"),
+            addInterfaceToType = Bool(true, "Add the interface to the type's base list"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "typeName", "interfaceName" }
             },
-            sourceFile = new
+            new
             {
-                type = "string",
-                description = "Absolute path to the source file containing the type"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the type to extract interface from"
-            },
-            interfaceName = new
-            {
-                type = "string",
-                description = "Name for the new interface"
-            },
-            members = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Names of members to include. If not specified, includes all public instance members."
-            },
-            targetFile = new
-            {
-                type = "string",
-                description = "Absolute path for the interface file. If set, wins over separateFile. If neither is set, creates in the same file."
-            },
-            separateFile = new
-            {
-                type = "boolean",
-                description = "When true and targetFile is omitted, write the interface to {InterfaceName}.cs next to the source file.",
-                @default = false
-            },
-            addInterfaceToType = new
-            {
-                type = "boolean",
-                description = "Add the interface to the type's base list",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "typeName" } },
+                        new { required = new[] { "line" } },
+                        new { required = new[] { "column" } },
+                        new { required = new[] { "interfaceName" } },
+                        new { required = new[] { "members" } },
+                        new { required = new[] { "targetFile" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -118,7 +120,10 @@ public sealed class ExtractInterfaceTool : IToolHandler
             var @params = new ExtractInterfaceParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
+                Line = args.Line,
+                Column = args.Column,
                 InterfaceName = args.InterfaceName,
                 Members = args.Members,
                 TargetFile = args.TargetFile,
@@ -152,9 +157,12 @@ public sealed class ExtractInterfaceTool : IToolHandler
     private sealed class ExtractInterfaceArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string TypeName { get; init; } = "";
-        public string InterfaceName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? TypeName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
+        public string? InterfaceName { get; init; }
         public List<string>? Members { get; init; }
         public string? TargetFile { get; init; }
         public bool? SeparateFile { get; init; }

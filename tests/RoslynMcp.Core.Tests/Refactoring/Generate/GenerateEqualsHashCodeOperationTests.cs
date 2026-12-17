@@ -1,14 +1,20 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 using Xunit;
 
 namespace RoslynMcp.Core.Tests.Refactoring.Generate;
 
 /// <summary>
-/// Operation-level tests for <see cref="GenerateEqualsHashCodeOperation"/>, including <c>implementIEquatable</c>, <c>generateOperators</c>, <c>replaceExisting</c>, <c>useHashCodeCombine</c>, <c>includeProperties</c>, <c>callSuper</c>, and <c>includeInheritedMembers</c>.
+/// Operation-level tests for <see cref="GenerateEqualsHashCodeOperation"/>, including optional <c>line</c> / <c>column</c>, <c>implementIEquatable</c>, <c>generateOperators</c>, <c>replaceExisting</c>, <c>useHashCodeCombine</c>, <c>includeProperties</c>, <c>callSuper</c>, <c>includeInheritedMembers</c>, and <c>allFiles</c>.
 /// </summary>
 public class GenerateEqualsHashCodeOperationTests
 {
@@ -33,6 +39,761 @@ public class GenerateEqualsHashCodeOperationTests
             public int Y { get; set; }
         }
         """;
+
+    #region P0 optional line disambiguation
+
+    [Fact]
+    public void Line_DefaultsToNull()
+    {
+        var @params = new GenerateEqualsHashCodeParams
+        {
+            SourceFile = AbsoluteTestPath(),
+            TypeName = "Person"
+        };
+
+        Assert.Null(@params.Line);
+        Assert.False(@params.AllFiles);
+    }
+
+    [Fact]
+    public void Validate_InvalidLine_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                SourceFile = AbsoluteTestPath(),
+                TypeName = "Person",
+                Line = 0
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidLineNumber, ex.ErrorCode);
+        Assert.Equal("1006", ex.ErrorCode);
+    }
+
+    [Fact]
+    public void Validate_NegativeLine_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                SourceFile = AbsoluteTestPath(),
+                TypeName = "Person",
+                Line = -1
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidLineNumber, ex.ErrorCode);
+        Assert.Equal("1006", ex.ErrorCode);
+    }
+
+    private const string NestedSameNamePersonSource = """
+        namespace TestApp;
+
+        public class Person // outer-person
+        {
+            public string Name { get; set; }
+
+            public class Person // nested-person
+            {
+                public int Age { get; set; }
+            }
+        }
+        """;
+
+    [SkippableFact]
+    public async Task GenerateEquals_OmittedLine_KeepsTypeNameFirstOrDefaultPick()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNamePersonSource, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person"
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasMethod(types[0], "Equals"));
+        Assert.True(TypeHasMethod(types[0], "GetHashCode"));
+        Assert.False(TypeHasMethod(types[1], "Equals"));
+        Assert.False(TypeHasMethod(types[1], "GetHashCode"));
+        Assert.Contains("Name", types[0].ToFullString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("Age", ExtractMethod(NormalizeNewlines(types[0].ToFullString()), "public override bool Equals(object?"));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_LineOnNestedIdentifier_PicksNestedType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNamePersonSource, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = FindLine(NestedSameNamePersonSource, "nested-person")
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Equal(2, types.Count);
+        Assert.False(TypeHasMethod(types[0], "Equals"));
+        Assert.True(TypeHasMethod(types[1], "Equals"));
+        Assert.True(TypeHasMethod(types[1], "GetHashCode"));
+        var nestedEquals = ExtractMethod(NormalizeNewlines(types[1].ToFullString()), "public override bool Equals(object?");
+        Assert.Contains("Age", nestedEquals);
+        Assert.DoesNotContain("Name", nestedEquals);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_LineOnOuterIdentifier_PicksOuterType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNamePersonSource, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = FindLine(NestedSameNamePersonSource, "outer-person")
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasMethod(types[0], "Equals"));
+        Assert.False(TypeHasMethod(types[1], "Equals"));
+        var outerEquals = ExtractMethod(NormalizeNewlines(types[0].ToFullString()), "public override bool Equals(object?");
+        Assert.Contains("Name", outerEquals);
+        Assert.DoesNotContain("Age", outerEquals);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_Line_Preview_WritesNothing_AndDescribesGeneration()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNamePersonSource, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = FindLine(NestedSameNamePersonSource, "nested-person"),
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.NotNull(result.PendingChanges);
+        Assert.NotEmpty(result.PendingChanges);
+        Assert.Contains("Generate Equals and GetHashCode", result.PendingChanges[0].Description);
+        Assert.Contains("Person", result.PendingChanges[0].Description);
+        Assert.Contains("public override bool Equals(object?", result.PendingChanges[0].AfterSnippet);
+        Assert.Contains("public override int GetHashCode()", result.PendingChanges[0].AfterSnippet);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_OmittedLine_FirstOrDefaultPicksOuter()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNamePersonSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Person", line: null);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_LineOnNestedIdentifier_PicksNested()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNamePersonSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Person", FindLine(NestedSameNamePersonSource, "nested-person"));
+
+        Assert.NotNull(found);
+        Assert.True(found.Parent is TypeDeclarationSyntax outer && outer.Identifier.Text == "Person");
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_LineOnOuterIdentifier_PicksOuter()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNamePersonSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Person", FindLine(NestedSameNamePersonSource, "outer-person"));
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_LineOnContinuationIdentifier_PicksType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class
+                Person // split-person
+            {
+                public string Name { get; set; }
+
+                public class Person // nested-person
+                {
+                    public int Age { get; set; }
+                }
+            }
+            """;
+
+        var root = CSharpSyntaxTree.ParseText(source).GetRoot();
+        var startLine = FindLine(source, "public class");
+        var identifierLine = FindLine(source, "split-person");
+        Assert.NotEqual(startLine, identifierLine);
+
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Person", identifierLine);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_LineMiss_KeepsFirstMatch()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNamePersonSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Person", line: 1);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void SpanCoversLine_TreatsEndAsExclusive()
+    {
+        var span = new FileLinePositionSpan(
+            "t.cs",
+            new LinePosition(0, 0),
+            new LinePosition(2, 0));
+
+        Assert.True(SpanCoverage.SpanCoversLine(span, 1));
+        Assert.True(SpanCoverage.SpanCoversLine(span, 2));
+        Assert.False(SpanCoverage.SpanCoversLine(span, 3));
+        Assert.False(SpanCoverage.SpanCoversLine(span, 0));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_LineOnLaterSameFilePartial_ReplaceExisting_InsertsOnSelectedPartial()
+    {
+        const string source = """
+            namespace Other
+            {
+                public class Person
+                {
+                    public string Title { get; set; }
+                }
+            }
+
+            namespace TestApp
+            {
+                public partial class Person
+                {
+                    public string Name { get; set; }
+
+                    public override bool Equals(object? obj) => false; /* old-body */
+
+                    public override int GetHashCode() => 42;
+                }
+
+                public partial class Person // later-partial
+                {
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = FindLine(source, "later-partial"),
+            ReplaceExisting = true
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Equal(3, types.Count);
+        Assert.False(TypeHasMethod(types[0], "Equals"));
+        Assert.False(TypeHasMethod(types[1], "Equals"));
+        Assert.True(TypeHasMethod(types[2], "Equals"));
+        Assert.True(TypeHasMethod(types[2], "GetHashCode"));
+        Assert.DoesNotContain("old-body", types[2].ToFullString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("=> false", types[2].ToFullString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("=> 42", types[2].ToFullString(), StringComparison.Ordinal);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(1, CountOccurrences(updated, "public override bool Equals(object?"));
+        Assert.Equal(1, CountOccurrences(updated, "public override int GetHashCode()"));
+        Assert.DoesNotContain("old-body", updated, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_SequentialReplaceExisting_ReusedWorkspace_InsertsOnSecondSelectedType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Alpha
+            {
+                public string Name { get; set; }
+
+                public override bool Equals(object? obj) => false; /* old-alpha */
+
+                public override int GetHashCode() => 1;
+            }
+
+            public class Beta
+            {
+                public string Title { get; set; }
+
+                public override bool Equals(object? obj) => false; /* old-beta */
+
+                public override int GetHashCode() => 2;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Types.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var first = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Alpha",
+            ReplaceExisting = true
+        });
+        Assert.True(first.Success);
+
+        var second = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Beta",
+            ReplaceExisting = true
+        });
+        Assert.True(second.Success);
+
+        var updated = await File.ReadAllTextAsync(workspace.SourcePath);
+        var types = GetTypes(updated, "Alpha").Concat(GetTypes(updated, "Beta")).ToList();
+        var alpha = types.Single(t => t.Identifier.Text == "Alpha");
+        var beta = types.Single(t => t.Identifier.Text == "Beta");
+        Assert.True(TypeHasMethod(alpha, "Equals"));
+        Assert.True(TypeHasMethod(alpha, "GetHashCode"));
+        Assert.True(TypeHasMethod(beta, "Equals"));
+        Assert.True(TypeHasMethod(beta, "GetHashCode"));
+        var alphaEquals = ExtractMethod(NormalizeNewlines(alpha.ToFullString()), "public override bool Equals(object?");
+        var betaEquals = ExtractMethod(NormalizeNewlines(beta.ToFullString()), "public override bool Equals(object?");
+        Assert.Contains("Name", alphaEquals);
+        Assert.DoesNotContain("Title", alphaEquals);
+        Assert.Contains("Title", betaEquals);
+        Assert.DoesNotContain("Name", betaEquals);
+        Assert.DoesNotContain("old-alpha", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("old-beta", updated, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(NormalizeNewlines(alpha.ToFullString()), "public override bool Equals(object?"));
+        Assert.Equal(1, CountOccurrences(NormalizeNewlines(beta.ToFullString()), "public override bool Equals(object?"));
+    }
+
+    #endregion
+
+    #region P0 optional column disambiguation
+
+    private const string SameLineNestedPersonSource = """
+        namespace TestApp;
+
+        public class Person { public string Name { get; set; } public class Person { public int Age { get; set; } } }
+        """;
+
+    [Fact]
+    public void Column_DefaultsToNull()
+    {
+        var @params = new GenerateEqualsHashCodeParams
+        {
+            SourceFile = AbsoluteTestPath(),
+            TypeName = "Person"
+        };
+
+        Assert.Null(@params.Column);
+    }
+
+    [Fact]
+    public void Validate_InvalidColumn_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                SourceFile = AbsoluteTestPath(),
+                TypeName = "Person",
+                Column = 0
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidColumnNumber, ex.ErrorCode);
+        Assert.Equal("1007", ex.ErrorCode);
+    }
+
+    [Fact]
+    public void Validate_NegativeColumn_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                SourceFile = AbsoluteTestPath(),
+                TypeName = "Person",
+                Column = -1
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidColumnNumber, ex.ErrorCode);
+        Assert.Equal("1007", ex.ErrorCode);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_OmittedColumn_KeepsTypeNameFirstOrDefaultPick()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNamePersonSource, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person"
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasMethod(types[0], "Equals"));
+        Assert.True(TypeHasMethod(types[0], "GetHashCode"));
+        Assert.False(TypeHasMethod(types[1], "Equals"));
+        Assert.False(TypeHasMethod(types[1], "GetHashCode"));
+        Assert.Contains("Name", types[0].ToFullString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("Age", ExtractMethod(NormalizeNewlines(types[0].ToFullString()), "public override bool Equals(object?"));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_OmittedColumn_LineOnNestedIdentifier_PicksNestedType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNamePersonSource, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = FindLine(NestedSameNamePersonSource, "nested-person")
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Equal(2, types.Count);
+        Assert.False(TypeHasMethod(types[0], "Equals"));
+        Assert.True(TypeHasMethod(types[1], "Equals"));
+        Assert.True(TypeHasMethod(types[1], "GetHashCode"));
+        var nestedEquals = ExtractMethod(NormalizeNewlines(types[1].ToFullString()), "public override bool Equals(object?");
+        Assert.Contains("Age", nestedEquals);
+        Assert.DoesNotContain("Name", nestedEquals);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_ColumnOnNestedIdentifier_PicksNestedType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SameLineNestedPersonSource, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var line = FindLine(SameLineNestedPersonSource, "public class Person { public string Name");
+        var column = ColumnOf(SameLineNestedPersonSource, "Person { public int Age");
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = line,
+            Column = column
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Equal(2, types.Count);
+        Assert.False(TypeHasMethod(types[0], "Equals"));
+        Assert.True(TypeHasMethod(types[1], "Equals"));
+        Assert.True(TypeHasMethod(types[1], "GetHashCode"));
+        var nestedEquals = ExtractMethod(NormalizeNewlines(types[1].ToFullString()), "public override bool Equals(object?");
+        Assert.Contains("Age", nestedEquals);
+        Assert.DoesNotContain("Name", nestedEquals);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_ColumnOnOuterIdentifier_PicksOuterType()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SameLineNestedPersonSource, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var line = FindLine(SameLineNestedPersonSource, "public class Person { public string Name");
+        var column = ColumnOf(SameLineNestedPersonSource, "Person { public string Name");
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = line,
+            Column = column
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasMethod(types[0], "Equals"));
+        Assert.False(TypeHasMethod(types[1], "Equals"));
+        var outerEquals = ExtractMethod(NormalizeNewlines(types[0].ToFullString()), "public override bool Equals(object?");
+        Assert.Contains("Name", outerEquals);
+        Assert.DoesNotContain("Age", outerEquals);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_OmittedColumn_FirstOrDefaultPicksOuter()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNamePersonSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Person", line: null, column: null);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnOnNestedIdentifier_PicksNested()
+    {
+        var root = CSharpSyntaxTree.ParseText(SameLineNestedPersonSource).GetRoot();
+        var line = FindLine(SameLineNestedPersonSource, "public class Person { public string Name");
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Person", line, ColumnOf(SameLineNestedPersonSource, "Person { public int Age"));
+
+        Assert.NotNull(found);
+        Assert.True(found.Parent is TypeDeclarationSyntax outer && outer.Identifier.Text == "Person");
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnOnOuterIdentifier_PicksOuter()
+    {
+        var root = CSharpSyntaxTree.ParseText(SameLineNestedPersonSource).GetRoot();
+        var line = FindLine(SameLineNestedPersonSource, "public class Person { public string Name");
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Person", line, ColumnOf(SameLineNestedPersonSource, "Person { public string Name"));
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnWithoutLine_KeepsFirstMatch()
+    {
+        var root = CSharpSyntaxTree.ParseText(SameLineNestedPersonSource).GetRoot();
+        var nestedColumn = ColumnOf(SameLineNestedPersonSource, "Person { public int Age");
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Person", line: null, nestedColumn);
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnOnContinuationIdentifier_PicksType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class
+                Person // split-person
+            {
+                public string Name { get; set; }
+
+                public class Person // nested-person
+                {
+                    public int Age { get; set; }
+                }
+            }
+            """;
+
+        var root = CSharpSyntaxTree.ParseText(source).GetRoot();
+        var startLine = FindLine(source, "public class");
+        var identifierLine = FindLine(source, "split-person");
+        Assert.NotEqual(startLine, identifierLine);
+
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(
+            root, "Person", identifierLine, ColumnOf(source, "Person // split-person"));
+
+        Assert.NotNull(found);
+        Assert.False(found.Parent is TypeDeclarationSyntax);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_ColumnOnContinuationLine_PicksType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class
+                Person // split-person
+            {
+                public string Name { get; set; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var startLine = FindLine(source, "public class\n    Person");
+        var identifierLine = FindLine(source, "split-person");
+        Assert.NotEqual(startLine, identifierLine);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = identifierLine,
+            Column = ColumnOf(source, "Person // split-person")
+        });
+
+        Assert.True(result.Success);
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Single(types);
+        Assert.True(TypeHasMethod(types[0], "Equals"));
+        Assert.True(TypeHasMethod(types[0], "GetHashCode"));
+    }
+
+    [Fact]
+    public void FindTypeDeclaration_ColumnAndLineMiss_DoesNotFallBackToFirst()
+    {
+        var root = CSharpSyntaxTree.ParseText(NestedSameNamePersonSource).GetRoot();
+        var found = TypeDeclarationHelpers.FindTypeDeclaration(root, "Person", line: 1, column: 1);
+
+        Assert.Null(found);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_ColumnAndLineMiss_ThrowsTypeNotFound()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(NestedSameNamePersonSource, "Person.cs");
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+            {
+                SourceFile = workspace.SourcePath,
+                TypeName = "Person",
+                Line = 1,
+                Column = 1
+            }));
+
+        Assert.Equal(ErrorCodes.TypeNotFound, ex.ErrorCode);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_Column_Preview_WritesNothing_AndDescribesGeneration()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SameLineNestedPersonSource, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+        var line = FindLine(SameLineNestedPersonSource, "public class Person { public string Name");
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = line,
+            Column = ColumnOf(SameLineNestedPersonSource, "Person { public int Age"),
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.NotNull(result.PendingChanges);
+        Assert.NotEmpty(result.PendingChanges);
+        Assert.Contains("Generate Equals and GetHashCode", result.PendingChanges[0].Description);
+        Assert.Contains("Person", result.PendingChanges[0].Description);
+        Assert.Contains("public override bool Equals(object?", result.PendingChanges[0].AfterSnippet);
+        Assert.Contains("public override int GetHashCode()", result.PendingChanges[0].AfterSnippet);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [Fact]
+    public void SpanCoversColumn_TreatsEndAsExclusive()
+    {
+        const string source = "class Outer { class Nested { } }";
+        var tree = CSharpSyntaxTree.ParseText(source);
+        var nested = tree.GetRoot().DescendantNodes().OfType<TypeDeclarationSyntax>()
+            .First(t => t.Identifier.Text == "Nested");
+        var span = nested.GetLocation().GetLineSpan();
+        var line = span.StartLinePosition.Line + 1;
+        var startCol = span.StartLinePosition.Character + 1;
+        var endCol = span.EndLinePosition.Character + 1;
+
+        Assert.True(SpanCoverage.SpanCoversColumn(span, line, startCol));
+        Assert.True(SpanCoverage.SpanCoversColumn(span, line, endCol - 1));
+        Assert.False(SpanCoverage.SpanCoversColumn(span, line, endCol));
+        Assert.False(SpanCoverage.SpanCoversColumn(span, line, startCol - 1));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_SequentialColumn_ReusedWorkspace_InsertsOnSecondSelectedType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Person { public string Name { get; set; } public override bool Equals(object? obj) => false; /* old-outer */ public override int GetHashCode() => 1; public class Person { public int Age { get; set; } public override bool Equals(object? obj) => false; /* old-nested */ public override int GetHashCode() => 2; } }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Person.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var line = FindLine(source, "public class Person { public string Name");
+
+        var first = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = line,
+            Column = ColumnOf(source, "Person { public string Name"),
+            ReplaceExisting = true
+        });
+        Assert.True(first.Success);
+
+        // Recompute from the rewritten file. A per-execution annotation
+        // must not leave the first selected type as the only recover-able
+        // node in a reused workspace.
+        var afterFirst = await File.ReadAllTextAsync(workspace.SourcePath);
+        var second = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Person",
+            Line = FindLine(afterFirst, "old-nested"),
+            Column = ColumnOf(afterFirst, "Person { public int Age"),
+            ReplaceExisting = true
+        });
+        Assert.True(second.Success);
+
+        var types = GetTypes(await File.ReadAllTextAsync(workspace.SourcePath), "Person");
+        Assert.Equal(2, types.Count);
+        Assert.True(TypeHasMethod(types[0], "Equals"));
+        Assert.True(TypeHasMethod(types[0], "GetHashCode"));
+        Assert.True(TypeHasMethod(types[1], "Equals"));
+        Assert.True(TypeHasMethod(types[1], "GetHashCode"));
+        // Own members only — types[0].ToFullString() also contains the nested Equals.
+        var outerEquals = OwnEquals(types[0]);
+        var nestedEquals = OwnEquals(types[1]);
+        Assert.Contains("Name", outerEquals);
+        Assert.DoesNotContain("Age", outerEquals);
+        Assert.Contains("Age", nestedEquals);
+        Assert.DoesNotContain("Name", nestedEquals);
+        Assert.DoesNotContain("old-outer", types[0].ToFullString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("old-nested", types[1].ToFullString(), StringComparison.Ordinal);
+        Assert.Equal(1, types[0].Members.OfType<MethodDeclarationSyntax>().Count(m => m.Identifier.Text == "Equals"));
+        Assert.Equal(1, types[1].Members.OfType<MethodDeclarationSyntax>().Count(m => m.Identifier.Text == "Equals"));
+    }
+
+    #endregion
 
     #region Default / false — no IEquatable
 
@@ -2248,7 +3009,910 @@ public class GenerateEqualsHashCodeOperationTests
 
     #endregion
 
+    #region AllFiles
+
+    private const string EligibleFileA = """
+        namespace TestApp;
+
+        public class FileA
+        {
+            public string Name { get; set; }
+        }
+
+        public interface ISkip
+        {
+            string Title { get; }
+        }
+        """;
+
+    private const string EligibleFileB = """
+        namespace TestApp;
+
+        public class FileB
+        {
+            public int Age { get; set; }
+        }
+        """;
+
+    private const string IneligibleFileC = """
+        namespace TestApp;
+
+        public interface IWidget
+        {
+            string Name { get; }
+        }
+
+        public class Empty
+        {
+        }
+
+        public class AlreadyHas
+        {
+            public string Name { get; set; }
+
+            public override bool Equals(object? obj) => false;
+
+            public override int GetHashCode() => 0;
+        }
+        """;
+
+    private const string MixedEligibleAndSkipped = """
+        namespace TestApp;
+
+        public class Eligible
+        {
+            public string Name { get; set; }
+        }
+
+        public interface ISkip
+        {
+            string Title { get; }
+        }
+
+        public class NoMembers
+        {
+        }
+
+        public class AlreadyHas
+        {
+            public int Age { get; set; }
+
+            public override bool Equals(object? obj) => false;
+
+            public override int GetHashCode() => 0;
+        }
+
+        public class Outer
+        {
+            public string Title { get; set; }
+
+            public class Nested
+            {
+                public int Count { get; set; }
+            }
+        }
+        """;
+
+    [Fact]
+    public void Validate_AllFilesFalse_WithoutSourceFile_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = false,
+                TypeName = "Person"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("sourceFile", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesFalse_WithoutTypeName_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = false,
+                SourceFile = AbsoluteTestPath()
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("typeName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithoutSourceFileOrTypeName_DoesNotThrow()
+    {
+        GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true
+        });
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithTypeName_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                TypeName = "Person"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("typeName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithFields_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                Fields = new[] { "Name" }
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("fields", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithEmptyFields_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                Fields = Array.Empty<string>()
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("fields", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithLine_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                Line = 8
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("line", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithColumn_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateEqualsHashCodeOperation.Validate(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                Column = 1
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("column", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BuildAllFilesDescription_SingularAndPlural()
+    {
+        Assert.Equal("Generate Equals/GetHashCode", GenerateEqualsHashCodeOperation.BuildAllFilesDescription(1));
+        Assert.Equal("Generate Equals/GetHashCode on 2 types", GenerateEqualsHashCodeOperation.BuildAllFilesDescription(2));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesFalse_GeneratesOnlySpecifiedType()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB),
+            ("FileC.cs", IneligibleFileC));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]);
+        var beforeC = await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePaths["FileA.cs"],
+            AllFiles = false,
+            TypeName = "FileA"
+        });
+
+        Assert.True(result.Success);
+        Assert.False(result.Preview);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains("public override bool Equals(object?", updatedA, StringComparison.Ordinal);
+        Assert.Contains("public override int GetHashCode()", updatedA, StringComparison.Ordinal);
+        Assert.DoesNotContain("public override bool Equals(object?", await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]), StringComparison.Ordinal);
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Equal(beforeC, await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]));
+        Assert.Single(result.Changes!.FilesModified);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_OmittedAllFiles_KeepsSingleSiteGenerate()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "FileA"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public override bool Equals(object?", updated, StringComparison.Ordinal);
+        Assert.Contains("public override int GetHashCode()", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("ISkip", ExtractMethod(updated, "public override bool Equals(object?"));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_GeneratesEligibleTypesAcrossFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB),
+            ("FileC.cs", IneligibleFileC));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var beforeC = await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        Assert.False(result.Preview);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        var updatedB = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Contains("public override bool Equals(object?", updatedA, StringComparison.Ordinal);
+        Assert.Contains("other.Name", updatedA, StringComparison.Ordinal);
+        Assert.Contains("public override int GetHashCode()", updatedA, StringComparison.Ordinal);
+        Assert.Contains("public override bool Equals(object?", updatedB, StringComparison.Ordinal);
+        Assert.Contains("other.Age", updatedB, StringComparison.Ordinal);
+        Assert.Equal(beforeC, await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]));
+        Assert.Equal(2, result.Changes!.FilesModified.Count);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileB.cs"]));
+        Assert.DoesNotContain(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileC.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_WithoutSourceFileOrTypeName_Succeeds()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        Assert.Equal(2, result.Changes!.FilesModified.Count);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesFalse_WithoutSourceFile_MissingRequiredParam()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = false,
+                TypeName = "FileA"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("sourceFile", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesFalse_WithoutTypeName_MissingRequiredParam()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = false,
+                SourceFile = workspace.SourcePath
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("typeName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_WithTypeName_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                TypeName = "FileA"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("typeName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_WithFields_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                Fields = new[] { "Name" }
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("fields", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_WithLine_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                Line = 8
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("line", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_WithColumn_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(EligibleFileA, "FileA.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                Column = 1
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("column", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_PreviewAllFiles_AggregatesChangedFilesAndWritesNothing()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB),
+            ("FileC.cs", IneligibleFileC));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var beforeA = await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]);
+        var beforeC = await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true,
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.NotNull(result.PendingChanges);
+        Assert.Equal(2, result.PendingChanges.Count);
+        Assert.Contains(result.PendingChanges, c => PathEquals(c.File, workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains(result.PendingChanges, c => PathEquals(c.File, workspace.SourcePaths["FileB.cs"]));
+        Assert.DoesNotContain(result.PendingChanges, c => PathEquals(c.File, workspace.SourcePaths["FileC.cs"]));
+        Assert.Contains(result.PendingChanges, c =>
+            c.Description.Contains("Equals", StringComparison.OrdinalIgnoreCase) &&
+            c.AfterSnippet != null &&
+            (c.AfterSnippet.Contains("Name", StringComparison.Ordinal) ||
+             c.AfterSnippet.Contains("Age", StringComparison.Ordinal)));
+        Assert.Equal(beforeA, await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Equal(beforeC, await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_EveryFileIneligible_SucceedsWithEmptyChanges()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileC.cs", IneligibleFileC),
+            ("FileC2.cs", IneligibleFileC
+                .Replace("IWidget", "IWidget2", StringComparison.Ordinal)
+                .Replace("Empty", "Empty2", StringComparison.Ordinal)
+                .Replace("AlreadyHas", "AlreadyHas2", StringComparison.Ordinal)));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var beforeA = await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileC2.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        Assert.False(result.Preview);
+        Assert.NotNull(result.Changes);
+        Assert.Empty(result.Changes.FilesModified);
+        Assert.Equal(beforeA, await File.ReadAllTextAsync(workspace.SourcePaths["FileC.cs"]));
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileC2.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_SkipsInterfaceNoMembersAndAlreadyHasOverride()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("Mixed.cs", MixedEligibleAndSkipped));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["Mixed.cs"]));
+        var eligible = GetTypes(updated, "Eligible").Single();
+        var alreadyHas = GetTypes(updated, "AlreadyHas").Single();
+        var noMembers = GetTypes(updated, "NoMembers").Single();
+        var outer = GetTypes(updated, "Outer").Single();
+        var nested = GetTypes(updated, "Nested").Single();
+        Assert.True(TypeHasMethod(eligible, "Equals"));
+        Assert.True(TypeHasMethod(eligible, "GetHashCode"));
+        Assert.True(TypeHasMethod(outer, "Equals"));
+        Assert.True(TypeHasMethod(nested, "Equals"));
+        Assert.Equal(1, CountOccurrences(NormalizeNewlines(alreadyHas.ToFullString()), "public override bool Equals(object?"));
+        Assert.False(TypeHasMethod(noMembers, "Equals"));
+        Assert.DoesNotContain("public override bool Equals(object?", updated[updated.IndexOf("public interface ISkip", StringComparison.Ordinal)..updated.IndexOf("public class NoMembers", StringComparison.Ordinal)], StringComparison.Ordinal);
+        Assert.Single(result.Changes!.FilesModified);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_OptionalSourceFile_LimitsWalk()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true,
+            SourceFile = workspace.SourcePaths["FileA.cs"]
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains("public override bool Equals(object?", updatedA, StringComparison.Ordinal);
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Single(result.Changes!.FilesModified);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_OptionalSourceFile_MatchesIgnoreCase()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]);
+        var flipped = FlipPathCasing(workspace.SourcePaths["FileA.cs"]);
+
+        // Shared AllFilesDocumentHelpers default path returns ignore-case workspace
+        // matches even when File.Exists(flipped) is false (case-sensitive volumes).
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true,
+            SourceFile = flipped
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains("public override bool Equals(object?", updatedA, StringComparison.Ordinal);
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Single(result.Changes!.FilesModified);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_OptionalSourceFile_OutsideWorkspace_Throws()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var outsideDir = Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateEquals_Outside_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outsideDir);
+        var outsidePath = Path.Combine(outsideDir, "Outside.cs");
+
+        try
+        {
+            await File.WriteAllTextAsync(outsidePath, "namespace TestApp; public class Outside { }");
+
+            var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+                operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+                {
+                    AllFiles = true,
+                    SourceFile = outsidePath
+                }));
+
+            Assert.Equal(ErrorCodes.SourceNotInWorkspace, ex.ErrorCode);
+        }
+        finally
+        {
+            Directory.Delete(outsideDir, recursive: true);
+        }
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_OptionalSourceFile_MissingPath_ThrowsSourceFileNotFound()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", EligibleFileA),
+            ("FileB.cs", EligibleFileB));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var missing = Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateEquals_Missing_" + Guid.NewGuid().ToString("N"), "Missing.cs");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+            {
+                AllFiles = true,
+                SourceFile = missing
+            }));
+
+        Assert.Equal(ErrorCodes.SourceFileNotFound, ex.ErrorCode);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_ReplaceExisting_ReplacesMatchingEquality()
+    {
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("Widget.cs", IneligibleFileC));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true,
+            ReplaceExisting = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["Widget.cs"]));
+        Assert.Equal(1, CountOccurrences(updated, "public override bool Equals(object?"));
+        Assert.Contains("other.Name", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("=> false", updated, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_SameNamedFileLocalTypes_BothGetStubs()
+    {
+        const string fileA = """
+            namespace TestApp;
+
+            file class Worker
+            {
+                public string Name { get; set; }
+            }
+            """;
+
+        const string fileB = """
+            namespace TestApp;
+
+            file class Worker
+            {
+                public int Age { get; set; }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("FileA.cs", fileA),
+            ("FileB.cs", fileB));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileA.cs"]));
+        var updatedB = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["FileB.cs"]));
+        Assert.Contains("public override bool Equals(object?", updatedA, StringComparison.Ordinal);
+        Assert.Contains("other.Name", updatedA, StringComparison.Ordinal);
+        Assert.Contains("public override bool Equals(object?", updatedB, StringComparison.Ordinal);
+        Assert.Contains("other.Age", updatedB, StringComparison.Ordinal);
+        Assert.Equal(2, result.Changes!.FilesModified.Count);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileA.cs"]));
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["FileB.cs"]));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_AllFilesTrue_GenuinePartial_ImplementedOnce()
+    {
+        const string partA = """
+            namespace TestApp;
+
+            public partial class Widget
+            {
+                public string Name { get; set; }
+            }
+            """;
+
+        const string partB = """
+            namespace TestApp;
+
+            public partial class Widget
+            {
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateWithFilesAsync(
+            ("Widget.PartA.cs", partA),
+            ("Widget.PartB.cs", partB));
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var beforeB = await File.ReadAllTextAsync(workspace.SourcePaths["Widget.PartB.cs"]);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePaths["Widget.PartA.cs"]));
+        Assert.Contains("public override bool Equals(object?", updatedA, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(updatedA, "public override bool Equals(object?"));
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(workspace.SourcePaths["Widget.PartB.cs"]));
+        Assert.Single(result.Changes!.FilesModified);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, workspace.SourcePaths["Widget.PartA.cs"]));
+    }
+
+    [Fact]
+    public void CollectTypeDeclarations_IncludesNestedAndInterface()
+    {
+        var root = CSharpSyntaxTree.ParseText(NormalizeNewlines(MixedEligibleAndSkipped)).GetRoot();
+        var types = TypeDeclarationHelpers.CollectTypeDeclarations(root);
+        var names = types.Select(t => t.Identifier.Text).ToList();
+        Assert.Contains("Eligible", names);
+        Assert.Contains("ISkip", names);
+        Assert.Contains("NoMembers", names);
+        Assert.Contains("AlreadyHas", names);
+        Assert.Contains("Outer", names);
+        Assert.Contains("Nested", names);
+        Assert.True(names.IndexOf("Outer") < names.IndexOf("Nested"));
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_DynamicMember_UsesObjectComparerAndCompiles()
+    {
+        const string source = """
+            namespace N;
+
+            public class Bag
+            {
+                public dynamic D = 1;
+                public int X;
+                public string Name = "";
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Foo.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Bag"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var objectEquals = ExtractMethod(updated, "public override bool Equals(object?");
+        Assert.Contains("EqualityComparer<object>.Default.Equals((object)D, (object)other.D)", objectEquals, StringComparison.Ordinal);
+        Assert.Contains("X == other.X", objectEquals, StringComparison.Ordinal);
+        Assert.DoesNotContain("EqualityComparer<dynamic>", objectEquals, StringComparison.Ordinal);
+        AssertGeneratedEqualsCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_ImplementIEquatable_DynamicMember_UsesObjectComparer()
+    {
+        const string source = """
+            namespace N;
+
+            public class Bag
+            {
+                public dynamic D = 1;
+                public int X;
+                public string Name = "";
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Foo.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Bag",
+            ImplementIEquatable = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var typedEquals = ExtractMethod(updated, "public bool Equals(Bag?");
+        Assert.Contains("EqualityComparer<object>.Default.Equals((object)D, (object)other.D)", typedEquals, StringComparison.Ordinal);
+        Assert.DoesNotContain("EqualityComparer<dynamic>", typedEquals, StringComparison.Ordinal);
+        AssertGeneratedEqualsCompiles(updated);
+    }
+
+    private const string KeywordNamedMembersSource = """
+        namespace N;
+
+        public class Bag
+        {
+            private int @class;
+            private string @event = "";
+        }
+        """;
+
+    [SkippableFact]
+    public async Task GenerateEquals_GenerateOperators_KeywordNamedMembers_EscapesComparisons()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(KeywordNamedMembersSource, "Foo.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Bag",
+            GenerateOperators = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var equals = ExtractMethod(updated, "public override bool Equals(object?");
+        Assert.Contains("@class == other.@class", equals, StringComparison.Ordinal);
+        Assert.Contains("EqualityComparer<string>.Default.Equals(@event, other.@event)", equals, StringComparison.Ordinal);
+        Assert.Contains("public static bool operator ==(Bag? left, Bag? right)", updated, StringComparison.Ordinal);
+        AssertGeneratedEqualsCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_ImplementIEquatable_KeywordNamedMembers_EscapesComparisons()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(KeywordNamedMembersSource, "Foo.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Bag",
+            ImplementIEquatable = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var equals = ExtractMethod(updated, "public bool Equals(Bag?");
+        Assert.Contains("@class == other.@class", equals, StringComparison.Ordinal);
+        Assert.Contains("EqualityComparer<string>.Default.Equals(@event, other.@event)", equals, StringComparison.Ordinal);
+        AssertGeneratedEqualsCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_NoHashCodeCombine_KeywordNamedMembers_EscapesComparisons()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(KeywordNamedMembersSource, "Foo.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Bag",
+            UseHashCodeCombine = false
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        var equals = ExtractMethod(updated, "public override bool Equals(object?");
+        Assert.Contains("@class == other.@class", equals, StringComparison.Ordinal);
+        Assert.Contains("EqualityComparer<string>.Default.Equals(@event, other.@event)", equals, StringComparison.Ordinal);
+        var getHashCode = ExtractMethod(updated, "public override int GetHashCode()");
+        Assert.Contains("this.@class", getHashCode, StringComparison.Ordinal);
+        Assert.Contains("this.@event", getHashCode, StringComparison.Ordinal);
+        AssertGeneratedEqualsCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateEquals_Preview_DynamicMember_DescribesObjectComparerAndWritesNothing()
+    {
+        const string source = """
+            namespace N;
+
+            public class Bag
+            {
+                public dynamic D = 1;
+                public int X;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source, "Foo.cs");
+        var operation = new GenerateEqualsHashCodeOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var result = await operation.ExecuteAsync(new GenerateEqualsHashCodeParams
+        {
+            SourceFile = workspace.SourcePath,
+            TypeName = "Bag",
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.Contains(
+            "EqualityComparer<object>.Default.Equals((object)D, (object)other.D)",
+            result.PendingChanges![0].AfterSnippet,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("EqualityComparer<dynamic>", result.PendingChanges[0].AfterSnippet, StringComparison.Ordinal);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+
+    #endregion
+
     #region Helpers
+
+    private static void AssertGeneratedEqualsCompiles(string source)
+    {
+        source = "using System.Collections.Generic;\n" + source;
+        var assemblies = (string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!;
+        var references = assemblies
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
+            .ToList();
+
+        var compilation = CSharpCompilation.Create(
+            "GenerateEqualsDynamicCompileTest",
+            new[] { CSharpSyntaxTree.ParseText(source, CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview)) },
+            references,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var errors = compilation.GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error || d.Id == "CS8602")
+            .Select(d => d.ToString())
+            .ToList();
+        Assert.True(errors.Count == 0, "Generated equals/hashcode did not compile cleanly:\n" + string.Join("\n", errors) + "\n\n" + source);
+    }
 
     private static void AssertNoBaseEqualityCalls(string text)
     {
@@ -2407,17 +4071,93 @@ public class GenerateEqualsHashCodeOperationTests
         return text[start..];
     }
 
+    private static bool PathEquals(string left, string right) =>
+        string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+
+    private static string FlipPathCasing(string path)
+    {
+        var chars = path.ToCharArray();
+        for (var i = chars.Length - 1; i >= 0; i--)
+        {
+            if (char.IsLetter(chars[i]))
+            {
+                chars[i] = char.IsUpper(chars[i])
+                    ? char.ToLowerInvariant(chars[i])
+                    : char.ToUpperInvariant(chars[i]);
+                break;
+            }
+        }
+
+        return new string(chars);
+    }
+
+    private static string AbsoluteTestPath() =>
+        Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateEqualsMissing.cs");
+
+    private static IReadOnlyList<ClassDeclarationSyntax> GetTypes(string source, string name) =>
+        CSharpSyntaxTree.ParseText(source).GetRoot()
+            .DescendantNodes()
+            .OfType<ClassDeclarationSyntax>()
+            .Where(t => t.Identifier.Text == name)
+            .ToList();
+
+    private static bool TypeHasMethod(ClassDeclarationSyntax type, string methodName) =>
+        type.Members.OfType<MethodDeclarationSyntax>()
+            .Any(m => m.Identifier.Text == methodName);
+
+    private static string OwnEquals(ClassDeclarationSyntax type) =>
+        NormalizeNewlines(type.Members.OfType<MethodDeclarationSyntax>()
+            .Single(m => m.Identifier.Text == "Equals")
+            .ToFullString());
+
+    // Single-line snippets only — IndexOf of an LF-only snippet missed
+    // CRLF checkouts (FindMethod_ColumnOnContinuationLine on #200 / #214).
+    private static int FindLine(string source, string snippet)
+    {
+        source = NormalizeNewlines(source);
+        snippet = NormalizeNewlines(snippet);
+        var index = source.IndexOf(snippet, StringComparison.Ordinal);
+        if (index < 0)
+            throw new InvalidOperationException($"Snippet not found: {snippet}");
+
+        var line = 1;
+        for (var i = 0; i < index; i++)
+        {
+            if (source[i] == '\n')
+                line++;
+        }
+
+        return line;
+    }
+
+    private static int ColumnOf(string source, string snippet)
+    {
+        source = NormalizeNewlines(source);
+        snippet = NormalizeNewlines(snippet);
+        var index = source.IndexOf(snippet, StringComparison.Ordinal);
+        if (index < 0)
+            throw new InvalidOperationException($"Snippet not found: {snippet}");
+
+        var lineStart = source.LastIndexOf('\n', index);
+        return index - lineStart;
+    }
+
     private static string NormalizeNewlines(string text) =>
-        text.Replace("\r\n", "\n", StringComparison.Ordinal);
+        text.Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace("\r", "\n", StringComparison.Ordinal);
 
     private sealed class TempWorkspace : IAsyncDisposable
     {
         public required string DirectoryPath { get; init; }
         public required string ProjectPath { get; init; }
         public required string SourcePath { get; init; }
+        public required IReadOnlyDictionary<string, string> SourcePaths { get; init; }
         public required WorkspaceContext Context { get; init; }
 
         public string PathFor(string fileName) => Path.Combine(DirectoryPath, fileName);
+
+        public static Task<TempWorkspace> CreateWithFilesAsync(params (string FileName, string Source)[] files) =>
+            CreateAsync(files);
 
         public static Task<TempWorkspace> CreateAsync(string source, string fileName = "Person.cs") =>
             CreateAsync((fileName, source));
@@ -2440,10 +4180,12 @@ public class GenerateEqualsHashCodeOperationTests
                 """);
 
             string? sourcePath = null;
+            var sourcePaths = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var (fileName, source) in files)
             {
                 var path = Path.Combine(directory, fileName);
                 await File.WriteAllTextAsync(path, source);
+                sourcePaths[fileName] = path;
                 sourcePath ??= path;
             }
 
@@ -2464,6 +4206,7 @@ public class GenerateEqualsHashCodeOperationTests
                     DirectoryPath = directory,
                     ProjectPath = projectPath,
                     SourcePath = sourcePath,
+                    SourcePaths = sourcePaths,
                     Context = context
                 };
             }

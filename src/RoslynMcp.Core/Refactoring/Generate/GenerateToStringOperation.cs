@@ -1,23 +1,35 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
+using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
-using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
 using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Refactoring.Generate;
 
 /// <summary>
 /// Generates a ToString() override for a type.
+/// Honors optional <c>line</c> / <c>column</c> to disambiguate same-named
+/// types in one file (identifier preferred, then smallest containing type).
+/// Omitted line keeps today's <c>TypeDeclarationSyntax</c>
+/// <c>FirstOrDefault</c> pick (enum and
+/// <c>DelegateDeclarationSyntax</c> do not participate).
+/// When line is set, a covering enum or delegate is included so it
+/// reaches <c>InvalidSymbolKind</c> rather than retargeting a later class.
 /// Honors <c>format</c> for interpolated vs StringBuilder bodies,
 /// <c>includeProperties</c> when collecting ToString members,
 /// <c>includeInheritedMembers</c> to append accessible base-type members,
 /// <c>replaceExisting</c> to remove an existing non-generic parameterless
 /// ToString (instance or static) before generating a fresh override,
 /// and <c>callSuper</c> to fold the immediate base type's ToString into the body.
+/// Honors optional <c>allFiles</c> to walk every C# document (or the
+/// optional single <c>sourceFile</c>) and generate ToString on every
+/// eligible <see cref="TypeDeclarationSyntax"/>.
 /// </summary>
 public sealed class GenerateToStringOperation : RefactoringOperationBase<GenerateToStringParams>
 {
@@ -38,22 +50,42 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
     /// </summary>
     internal static void Validate(GenerateToStringParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.TypeName) ||
+                @params.Fields != null ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with typeName, fields, line, or column.");
+            }
+
+            ValidateFormat(@params.Format);
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
         if (string.IsNullOrWhiteSpace(@params.TypeName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "typeName is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        var sourceFile = @params.SourceFile!;
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        SourceFilePathHelpers.ValidateSourceFilePath(sourceFile);
 
         ValidateFormat(@params.Format);
 
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
+
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
+
+        if (!File.Exists(sourceFile))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
     }
 
     /// <inheritdoc />
@@ -62,24 +94,40 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
         GenerateToStringParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var sourceFile = @params.SourceFile!;
+        var typeName = @params.TypeName!;
+        var document = GetDocumentOrThrow(sourceFile);
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
 
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var typeDecl = root.DescendantNodes().OfType<TypeDeclarationSyntax>()
-            .FirstOrDefault(t => t.Identifier.Text == @params.TypeName);
+        // Optional line/column disambiguates same-named types. Omitted
+        // column keeps today's TypeDeclarationSyntax FirstOrDefault
+        // pick (enum and DelegateDeclarationSyntax do not participate).
+        // Line set also includes a covering enum or delegate so it
+        // reaches InvalidSymbolKind instead of retargeting a later class.
+        var found = FindTypeDeclaration(root, typeName, @params.Line, @params.Column);
 
-        if (typeDecl == null)
-            throw new RefactoringException(ErrorCodes.TypeNotFound, $"Type '{@params.TypeName}' not found.");
+        if (found == null)
+            throw new RefactoringException(ErrorCodes.TypeNotFound, $"Type '{typeName}' not found.");
 
-        var typeSymbol = semanticModel.GetDeclaredSymbol(typeDecl, cancellationToken) as INamedTypeSymbol;
+        var typeSymbol = semanticModel.GetDeclaredSymbol(found, cancellationToken) as INamedTypeSymbol;
         if (typeSymbol == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve type symbol.");
 
-        if (@params.CallSuper && IsObjectOrValueTypeBase(typeSymbol))
+        if (found is not TypeDeclarationSyntax typeDecl)
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSymbolKind,
+                $"Type '{typeSymbol.Name}' is not a supported target for generate_tostring.");
+        }
+
+        if (@params.CallSuper && NamedTypeHelpers.IsObjectOrValueTypeBase(typeSymbol))
         {
             throw new RefactoringException(
                 ErrorCodes.CallSuperOnObjectBase,
@@ -96,11 +144,19 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
         if (!@params.ReplaceExisting && HasExistingToStringOverride(typeSymbol))
             throw new RefactoringException(ErrorCodes.AlreadyHasOverride, "Type already has a ToString override.");
 
+        if (!IsStringBuilderFormat(@params.Format) && !SupportsInterpolatedStrings(typeDecl.SyntaxTree))
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidToStringFormat,
+                "format \"interpolated\" requires C# 6 or later (interpolated strings are not available in this " +
+                "project's language version, CS8026). Use format \"stringbuilder\" instead.");
+        }
+
         var members = CollectToStringMembers(typeSymbol, @params);
         if (members.Count == 0 && !@params.CallSuper)
             throw new RefactoringException(ErrorCodes.NoMembersToGenerate, "No fields or properties available for ToString generation.");
 
-        var toStringMethod = GenerateToString(@params.TypeName, members, @params.Format, @params.CallSuper);
+        var toStringMethod = GenerateToString(typeName, members, @params.Format, @params.CallSuper);
 
         if (@params.Preview)
         {
@@ -109,50 +165,345 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
             {
                 new()
                 {
-                    File = @params.SourceFile,
-                    ChangeType = Contracts.Enums.ChangeKind.Modify,
+                    File = sourceFile,
+                    ChangeType = ChangeKind.Modify,
                     Description = BuildDescription(
-                        @params.TypeName,
+                        typeName,
                         members,
                         @params.Format,
                         @params.IncludeInheritedMembers,
                         @params.ReplaceExisting,
                         @params.CallSuper),
                     BeforeSnippet = @params.ReplaceExisting
-                        ? $"// Type '{@params.TypeName}' (replacing existing ToString)"
-                        : $"// Type '{@params.TypeName}' (no ToString)",
+                        ? $"// Type '{typeName}' (replacing existing ToString)"
+                        : $"// Type '{typeName}' (no ToString)",
                     AfterSnippet = code
                 }
             };
             return RefactoringResult.PreviewResult(operationId, pendingChanges);
         }
 
-        var solution = document.Project.Solution;
-        if (@params.ReplaceExisting)
+        var solution = await ApplyToStringToSolutionAsync(
+            document.Project.Solution,
+            document,
+            typeDecl,
+            typeSymbol,
+            toStringMethod,
+            @params.ReplaceExisting,
+            typeName,
+            cancellationToken);
+        var commitResult = await CommitChangesAsync(solution, cancellationToken);
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = commitResult.FilesModified, FilesCreated = commitResult.FilesCreated, FilesDeleted = commitResult.FilesDeleted },
+            new Contracts.Models.SymbolInfo { Name = typeName, FullyQualifiedName = typeName, Kind = Contracts.Enums.SymbolKind.Class },
+            0, 0);
+    }
+
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>FormatDocumentOperation.ExecuteAllFilesAsync</c>
+    /// / <c>GenerateEqualsHashCodeOperation.ExecuteAllFilesAsync</c>
+    /// / <c>ImplementAbstractOperation.ExecuteAllFilesAsync</c>
+    /// / <c>GenerateConstructorOperation.ExecuteAllFilesAsync</c>
+    /// / <c>InlineConstantOperation.ExecuteAllFilesAsync</c>
+    /// / <c>MakeStaticOperation.ExecuteAllFilesAsync</c>
+    /// / <c>MakeNonStaticOperation.ExecuteAllFilesAsync</c>
+    /// / <c>EncapsulateFieldOperation.ExecuteAllFilesAsync</c>) and generates
+    /// ToString on every eligible
+    /// <see cref="TypeDeclarationSyntax"/> (class / struct / record /
+    /// record struct / interface, including nested — same node kind as
+    /// today's <see cref="FindTypeDeclaration"/>). Optional
+    /// <see cref="GenerateToStringParams.SourceFile"/> limits via
+    /// <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Interface,
+    /// no-members when <c>callSuper</c> is false, existing-ToString
+    /// collisions when <c>replaceExisting</c> is false,
+    /// sealed inherited parameterless instance ToString (CS0239; skipped
+    /// even when <c>replaceExisting</c> unless this type itself declares
+    /// the parameterless ToString being replaced),
+    /// <c>CallSuperOnObjectBase</c> / <c>CallSuperOnAbstractBase</c>,
+    /// uneditable, parse/symbol failures, and otherwise ineligible types
+    /// are skipped rather than failing the walk. When a later rewrite
+    /// conflicts with an earlier one, the later claim is skipped. When
+    /// every type is a no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        GenerateToStringParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var generatedCountByDoc = new Dictionary<DocumentId, int>();
+        var processedTypes = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in allDocuments)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+                continue;
+
+            while (true)
+            {
+                var currentDocument = currentSolution.GetDocument(document.Id);
+                if (currentDocument == null || !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    break;
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    break;
+
+                Solution? updated = null;
+                foreach (var typeDeclaration in TypeDeclarationHelpers.CollectTypeDeclarations(root))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var typeSymbol = semanticModel.GetDeclaredSymbol(typeDeclaration, cancellationToken) as INamedTypeSymbol;
+                    if (typeSymbol == null)
+                        continue;
+
+                    var typeKey = TypeWalkKeyHelpers.TypeWalkKey(currentDocument.Project.Id, typeSymbol);
+                    if (!processedTypes.Add(typeKey))
+                        continue;
+
+                    try
+                    {
+                        updated = await TryGenerateOneAsync(
+                            currentDocument,
+                            typeDeclaration,
+                            typeSymbol,
+                            @params,
+                            cancellationToken);
+                    }
+                    catch (RefactoringException)
+                    {
+                        // Skip interface / no-members / already-has-override
+                        // / CallSuperOnObjectBase / CallSuperOnAbstractBase
+                        // / uneditable / parse/symbol failures rather than
+                        // failing the walk.
+                        updated = null;
+                    }
+
+                    if (updated != null)
+                        break;
+                }
+
+                if (updated == null)
+                    break;
+
+                currentSolution = updated;
+                generatedCountByDoc[document.Id] =
+                    generatedCountByDoc.GetValueOrDefault(document.Id) + 1;
+            }
+        }
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var generatedCount = generatedCountByDoc.GetValueOrDefault(document.Id);
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = generatedCount > 0
+                        ? BuildAllFilesDescription(generatedCount)
+                        : "Update ToString generated in other files",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that generated ToString on
+    /// <paramref name="generatedCount"/> types.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int generatedCount) =>
+        generatedCount == 1
+            ? "Generate ToString"
+            : $"Generate ToString on {generatedCount} types";
+
+    private async Task<Solution?> TryGenerateOneAsync(
+        Document document,
+        TypeDeclarationSyntax typeDecl,
+        INamedTypeSymbol typeSymbol,
+        GenerateToStringParams @params,
+        CancellationToken cancellationToken)
+    {
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        if (typeSymbol.TypeKind == TypeKind.Interface || typeDecl is InterfaceDeclarationSyntax)
+            return null;
+
+        // Interpolated format on a pre-C# 6 project would emit $"..." (CS8026): skip the type.
+        if (!IsStringBuilderFormat(@params.Format) && !SupportsInterpolatedStrings(typeDecl.SyntaxTree))
+            return null;
+
+        if (@params.CallSuper && NamedTypeHelpers.IsObjectOrValueTypeBase(typeSymbol))
+            return null;
+
+        if (@params.CallSuper && HasAbstractBaseToString(typeSymbol))
+            return null;
+
+        if (!@params.ReplaceExisting && HasExistingToStringOverride(typeSymbol))
+            return null;
+
+        // Sealed inherited ToString is CS0239 if we emit override.
+        // replaceExisting cannot unseal an inherited method — only skip
+        // this guard when THIS type already declares the parameterless
+        // ToString being replaced.
+        if (HasSealedInheritedToString(typeSymbol) &&
+            !(@params.ReplaceExisting && HasExistingToStringOverride(typeSymbol)))
+        {
+            return null;
+        }
+
+        List<ISymbol> members;
+        try
+        {
+            members = CollectToStringMembers(typeSymbol, @params);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        if (members.Count == 0 && !@params.CallSuper)
+            return null;
+
+        var typeName = typeDecl.Identifier.Text;
+        var toStringMethod = GenerateToString(typeName, members, @params.Format, @params.CallSuper);
+
+        try
+        {
+            return await ApplyToStringToSolutionAsync(
+                document.Project.Solution,
+                document,
+                typeDecl,
+                typeSymbol,
+                toStringMethod,
+                @params.ReplaceExisting,
+                typeName,
+                cancellationToken);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<Solution> ApplyToStringToSolutionAsync(
+        Solution solution,
+        Document document,
+        TypeDeclarationSyntax typeDecl,
+        INamedTypeSymbol typeSymbol,
+        MethodDeclarationSyntax toStringMethod,
+        bool replaceExisting,
+        string typeName,
+        CancellationToken cancellationToken)
+    {
+        var root = await document.GetSyntaxRootAsync(cancellationToken)
+            ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+        // Fresh instance per execution. A static annotation is shared
+        // across operations; after CommitChanges the in-memory solution
+        // can still carry it, so a later replaceExisting on another type
+        // would recover the stale node via FirstOrDefault.
+        SyntaxAnnotation? targetTypeAnnotation = null;
+        if (replaceExisting)
+        {
+            // Annotate before the rewrite. Removing ToString from an
+            // earlier same-file partial shifts both SpanStart and the
+            // physical line of a later selected partial — do not re-find
+            // with those stale values. Today's FindTypeDeclaration(root,
+            // typeName, preferredSpanStart) is not enough.
+            targetTypeAnnotation = new SyntaxAnnotation("generate-tostring-target-type");
+            root = root.ReplaceNode(
+                typeDecl,
+                typeDecl.WithAdditionalAnnotations(targetTypeAnnotation));
+            document = document.WithSyntaxRoot(root);
+            solution = document.Project.Solution;
+
             solution = await RemoveExistingToStringOverridesAcrossPartialsAsync(
                 solution, typeSymbol, cancellationToken);
             document = solution.GetDocument(document.Id)
                 ?? throw new RefactoringException(
                     ErrorCodes.DocumentNotEditable,
-                    $"Could not locate the document for type '{@params.TypeName}'.");
+                    $"Could not locate the document for type '{typeName}'.");
             root = await document.GetSyntaxRootAsync(cancellationToken)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
-            typeDecl = FindTypeDeclaration(root, @params.TypeName, typeDecl.SpanStart)
-                ?? throw new RefactoringException(ErrorCodes.TypeNotFound, $"Type '{@params.TypeName}' not found.");
+            typeDecl = root.GetAnnotatedNodes(targetTypeAnnotation)
+                .OfType<TypeDeclarationSyntax>()
+                .FirstOrDefault()
+                ?? throw new RefactoringException(ErrorCodes.TypeNotFound, $"Type '{typeName}' not found.");
         }
 
         var newTypeDecl = typeDecl.AddMembers(
             toStringMethod.WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed, SyntaxFactory.CarriageReturnLineFeed));
+        // Strip the per-execution annotation so it does not linger in the
+        // workspace after commit.
+        if (targetTypeAnnotation != null)
+            newTypeDecl = (TypeDeclarationSyntax)newTypeDecl.WithoutAnnotations(targetTypeAnnotation);
 
         var newRoot = root.ReplaceNode(typeDecl, newTypeDecl);
-        var newDocument = document.WithSyntaxRoot(newRoot);
-        var commitResult = await CommitChangesAsync(newDocument.Project.Solution, cancellationToken);
-
-        return RefactoringResult.Succeeded(operationId,
-            new FileChanges { FilesModified = commitResult.FilesModified, FilesCreated = commitResult.FilesCreated, FilesDeleted = commitResult.FilesDeleted },
-            new Contracts.Models.SymbolInfo { Name = @params.TypeName, FullyQualifiedName = @params.TypeName, Kind = Contracts.Enums.SymbolKind.Class },
-            0, 0);
+        return document.WithSyntaxRoot(newRoot).Project.Solution;
     }
 
     internal static void ValidateFormat(string? format)
@@ -171,6 +522,15 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
             ErrorCodes.InvalidToStringFormat,
             $"Invalid format: '{format}'. Expected \"interpolated\" or \"stringbuilder\".");
     }
+
+    /// <summary>
+    /// True when <paramref name="tree"/>'s effective language version has interpolated strings
+    /// (C# 6+). The default "interpolated" format emits <c>$"..."</c>, which is CS8026 on
+    /// LangVersion 5 and earlier, so that format is refused there (#2881).
+    /// </summary>
+    internal static bool SupportsInterpolatedStrings(SyntaxTree tree) =>
+        tree.Options is not CSharpParseOptions parseOptions
+        || parseOptions.LanguageVersion.MapSpecifiedToEffectiveVersion() >= LanguageVersion.CSharp6;
 
     internal static bool IsStringBuilderFormat(string? format) =>
         !string.IsNullOrWhiteSpace(format)
@@ -247,19 +607,23 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
 
         foreach (var (tree, byPart) in membersByTreeAndPart)
         {
-            var document = solution.GetDocument(tree)
-                ?? throw new RefactoringException(
-                    ErrorCodes.DocumentNotEditable,
-                    $"Could not locate a declaring document for type '{typeSymbol.Name}'.");
+            var document = DocumentForTreeHelpers.GetDocumentForTree(solution, tree, typeSymbol.Name);
             var root = await document.GetSyntaxRootAsync(cancellationToken)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
             var replacements = new Dictionary<TypeDeclarationSyntax, TypeDeclarationSyntax>();
             foreach (var reference in typeSymbol.DeclaringSyntaxReferences)
             {
-                if (reference.SyntaxTree != tree)
+                if (!TypePartRematch.SameSyntaxTree(reference.SyntaxTree, tree))
                     continue;
-                if (await reference.GetSyntaxAsync(cancellationToken) is not TypeDeclarationSyntax part)
+                if (await reference.GetSyntaxAsync(cancellationToken) is not TypeDeclarationSyntax originalPart)
+                    continue;
+                // The solution root may already carry a target-type
+                // annotation (new tree). Rematch by span — annotation does
+                // not change SpanStart — so ReplaceNodes sees nodes from
+                // this root and keeps the annotation on the selected type.
+                var part = TypePartRematch.RematchTypeDeclaration(root, originalPart);
+                if (part == null)
                     continue;
                 if (!byPart.TryGetValue(part.SpanStart, out var keys) || keys.Count == 0)
                     continue;
@@ -291,13 +655,20 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
     private static IEnumerable<IMethodSymbol> CollectToStringOverridesToReplace(INamedTypeSymbol typeSymbol) =>
         typeSymbol.GetMembers("ToString").OfType<IMethodSymbol>().Where(IsParameterlessToString);
 
-    private static TypeDeclarationSyntax? FindTypeDeclaration(SyntaxNode root, string typeName, int preferredSpanStart)
-    {
-        var matches = root.DescendantNodes().OfType<TypeDeclarationSyntax>()
-            .Where(t => t.Identifier.Text == typeName)
-            .ToList();
-        return matches.FirstOrDefault(t => t.SpanStart == preferredSpanStart) ?? matches.FirstOrDefault();
-    }
+    /// <summary>
+    /// Forwards to <see cref="HierarchyTypeDeclarationHelpers.FindTypeDeclaration"/>
+    /// with <c>stripQualifiedName: false</c> (exact identifier text; no FQN
+    /// simple-name strip). Kept as <c>internal static</c> so existing
+    /// GenerateToString unit tests keep calling the operation type.
+    /// </summary>
+    internal static MemberDeclarationSyntax? FindTypeDeclaration(
+        SyntaxNode root,
+        string typeName,
+        int? line,
+        int? column = null) =>
+        HierarchyTypeDeclarationHelpers.FindTypeDeclaration(
+            root, typeName, line, column, stripQualifiedName: false);
+
 
     private static MethodDeclarationSyntax GenerateToString(
         string typeName,
@@ -323,7 +694,7 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
         if (callSuper)
             pieces.Add("{base.ToString()}");
         foreach (var member in members)
-            pieces.Add($"{member.Name} = {{{member.Name}}}");
+            pieces.Add($"{member.Name} = {{{SyntaxGenerationHelper.EscapedIdentifierText(member.Name)}}}");
 
         var inner = string.Join(", ", pieces);
         var interpolatedString = SyntaxFactory.ParseExpression("$\"" + typeName + " {{ " + inner + " }}\"");
@@ -359,7 +730,7 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
             var member = members[i];
             var prefix = i == 0 && !callSuper ? "" : ", ";
             statements.Add(AppendLiteral($"{prefix}{member.Name} = "));
-            statements.Add(AppendExpression(MemberAccess(member.Name)));
+            statements.Add(AppendExpression(SyntaxGenerationHelper.ThisMemberAccess(member.Name)));
         }
 
         statements.Add(AppendLiteral(" }"));
@@ -374,13 +745,6 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
         return CreateToStringMethod(SyntaxFactory.Block(statements));
     }
 
-    private static bool IsObjectOrValueTypeBase(INamedTypeSymbol typeSymbol)
-    {
-        var baseType = typeSymbol.BaseType;
-        return baseType == null
-            || baseType.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType;
-    }
-
     private static bool HasAbstractBaseToString(INamedTypeSymbol typeSymbol)
     {
         var baseType = typeSymbol.BaseType;
@@ -389,6 +753,23 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
 
         var toString = FindParameterlessInstanceToString(baseType);
         return toString?.IsAbstract == true;
+    }
+
+    /// <summary>
+    /// True when the effective inherited parameterless instance
+    /// <c>ToString</c> is sealed (same walk as
+    /// <see cref="HasAbstractBaseToString"/> via
+    /// <see cref="FindParameterlessInstanceToString"/>). Emitting
+    /// <c>public override string ToString()</c> would be CS0239.
+    /// </summary>
+    internal static bool HasSealedInheritedToString(INamedTypeSymbol typeSymbol)
+    {
+        var baseType = typeSymbol.BaseType;
+        if (baseType == null)
+            return false;
+
+        var toString = FindParameterlessInstanceToString(baseType);
+        return toString?.IsSealed == true;
     }
 
     private static IMethodSymbol? FindParameterlessInstanceToString(INamedTypeSymbol type)
@@ -424,12 +805,6 @@ public sealed class GenerateToStringOperation : RefactoringOperationBase<Generat
                 SyntaxFactory.Token(SyntaxKind.OverrideKeyword)))
             .WithBody(body)
             .NormalizeWhitespace();
-
-    private static MemberAccessExpressionSyntax MemberAccess(string memberName) =>
-        SyntaxFactory.MemberAccessExpression(
-            SyntaxKind.SimpleMemberAccessExpression,
-            SyntaxFactory.ThisExpression(),
-            SyntaxFactory.IdentifierName(memberName));
 
     private static ExpressionStatementSyntax AppendLiteral(string text) =>
         AppendExpression(SyntaxFactory.LiteralExpression(

@@ -11,6 +11,13 @@ const int ExitToolError = 1;
 const int ExitCliError = 2;
 const int ExitEnvironmentError = 3;
 
+if (args.Length > 0 && (args[0] is "--version" or "-v"))
+{
+    var version = typeof(CliArgs).Assembly.GetName().Version;
+    Console.WriteLine(version is not null ? $"{version.Major}.{version.Minor}.{version.Build}" : "0.24.0");
+    return ExitSuccess;
+}
+
 // Wire MSBuild logging to stderr so it doesn't pollute stdout
 MSBuildWorkspaceProvider.LogCallback = msg => Console.Error.WriteLine($"[info] {msg}");
 MSBuildWorkspaceProvider.LogErrorCallback = (msg, ex) =>
@@ -65,6 +72,29 @@ if (tool.RequiresWorkspace && string.IsNullOrEmpty(parsed.SolutionPath))
     return ExitCliError;
 }
 
+// A non-boolean option with no value is a usage error, not the literal "true" (#3288)
+var missingValue = ArgsToJsonConverter.FindOptionMissingValue(parsed.ValuelessOptions, tool.ParamsType);
+if (missingValue is not null)
+{
+    Console.Error.WriteLine($"Option --{missingValue} requires a value.");
+    Console.Error.WriteLine($"Run 'roslyn-cli {parsed.ToolName} --help' to see its options.");
+    return ExitCliError;
+}
+
+// Resolve a relative solution path and path-typed options against the working directory (#3061)
+parsed = new ParsedArgs
+{
+    SolutionPath = CliPathResolver.ResolvePath(parsed.SolutionPath),
+    ToolName = parsed.ToolName,
+    Options = parsed.Options,
+    ShowHelp = parsed.ShowHelp,
+    ShowToolHelp = parsed.ShowToolHelp,
+    Format = parsed.Format,
+    Verbose = parsed.Verbose,
+    ValuelessOptions = parsed.ValuelessOptions
+};
+CliPathResolver.ResolvePathOptions(parsed.Options, tool.ParamsType);
+
 // Set up cancellation
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
@@ -86,7 +116,7 @@ try
     }
 
     // Convert args to JSON
-    var json = ArgsToJsonConverter.Convert(parsed.Options);
+    var json = ArgsToJsonConverter.Convert(parsed.Options, tool.ParamsType);
 
     if (parsed.Verbose)
         Console.Error.WriteLine($"[verbose] Params JSON: {json}");
@@ -119,7 +149,7 @@ catch (Exception ex)
     Console.Error.WriteLine($"Error: {ex.Message}");
     if (parsed.Verbose)
         Console.Error.WriteLine(ex.ToString());
-    return IsEnvironmentError(ex) ? ExitEnvironmentError : ExitToolError;
+    return ExitCodeClassifier.IsEnvironmentError(ex) ? ExitEnvironmentError : ExitToolError;
 }
 
 // ── Helper methods ───────────────────────────────────────────────
@@ -142,17 +172,6 @@ int GetExitCode(object result)
         return success ? ExitSuccess : ExitToolError;
     }
     return ExitSuccess;
-}
-
-bool IsEnvironmentError(Exception ex)
-{
-    // Check exception types first for reliable detection
-    if (ex is FileNotFoundException or DirectoryNotFoundException)
-        return true;
-
-    // Fallback to message matching for MSBuild/SDK loading failures
-    return ex.Message.Contains("MSBuild", StringComparison.OrdinalIgnoreCase) ||
-           ex.Message.Contains("SDK", StringComparison.OrdinalIgnoreCase);
 }
 
 async Task<DiagnoseResult> ExecuteDiagnoseAsync(

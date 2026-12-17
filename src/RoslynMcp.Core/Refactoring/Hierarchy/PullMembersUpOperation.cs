@@ -6,12 +6,24 @@ using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Refactoring.Hierarchy;
 
 /// <summary>
 /// Moves selected members from a derived type onto an existing base class or interface.
+/// Honors optional <c>line</c> and <c>column</c> to disambiguate
+/// same-named types in one file (identifier preferred, then smallest
+/// containing type). Omitted column keeps today's typeName + optional
+/// line pick. Omitted line keeps today's <c>TypeDeclarationSyntax</c>
+/// <c>FirstOrDefault</c> pick (enum and
+/// <c>DelegateDeclarationSyntax</c> do not participate).
+/// When line is set, a covering enum or delegate is included so it
+/// reaches <c>InvalidSymbolKind</c> rather than retargeting a later class.
+/// After the pull (derived rewrite + members added to the target), the
+/// selected declaration is recovered by a per-execution syntax annotation
+/// (stripped before commit).
 /// </summary>
 public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMembersUpParams>
 {
@@ -31,6 +43,25 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
     /// </summary>
     internal static void Validate(PullMembersUpParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.TypeName) ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue ||
+                @params.Members != null ||
+                !string.IsNullOrWhiteSpace(@params.TargetBaseType))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with typeName, line, column, members, or targetBaseType.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+                SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
@@ -40,13 +71,15 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
         if (@params.Members == null || @params.Members.Count == 0 || @params.Members.All(string.IsNullOrWhiteSpace))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "members is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
 
-        if (!File.Exists(@params.SourceFile))
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
+
+        if (!File.Exists(@params.SourceFile!))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
     }
 
@@ -56,34 +89,49 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
         PullMembersUpParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var document = GetDocumentOrThrow(@params.SourceFile!);
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
 
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var derivedDecl = FindTypeDeclaration(root, @params.TypeName);
-        if (derivedDecl == null)
+        // Optional line/column disambiguates same-named types. Omitted
+        // column keeps today's TypeDeclarationSyntax FirstOrDefault
+        // pick (enum and DelegateDeclarationSyntax do not participate).
+        // Line set also includes a covering enum or delegate so it
+        // reaches InvalidSymbolKind instead of retargeting a later class.
+        var found = FindTypeDeclaration(root, @params.TypeName!, @params.Line, @params.Column);
+        if (found == null)
         {
             throw new RefactoringException(
                 ErrorCodes.TypeNotFound,
                 $"Type '{@params.TypeName}' not found in file.");
         }
 
-        var derivedSymbol = semanticModel.GetDeclaredSymbol(derivedDecl, cancellationToken) as INamedTypeSymbol;
+        var derivedSymbol = semanticModel.GetDeclaredSymbol(found, cancellationToken) as INamedTypeSymbol;
         if (derivedSymbol == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve type symbol.");
+
+        if (found is not TypeDeclarationSyntax derivedDecl)
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSymbolKind,
+                $"Type '{derivedSymbol.Name}' is not a supported target for pull_members_up.");
+        }
 
         var target = GetTargetBaseType(derivedSymbol, @params.TargetBaseType);
         ValidateTarget(target);
 
-        var members = FindMembersToPull(derivedDecl, @params.Members, semanticModel, cancellationToken);
-        ValidateMembersForPull(members, derivedSymbol, target, semanticModel);
+        var members = FindMembersToPull(derivedDecl, @params.Members!, semanticModel, target, cancellationToken);
+        ValidateMembersForPull(members, derivedSymbol, target, semanticModel, @params.MakeAbstract);
 
         var pulledNames = members.Select(m => m.Name).ToList();
         var targetMembers = members
-            .Select(m => ConvertForTarget(m.Syntax, target, @params.MakeAbstract))
+            .Select(m => ConvertForTarget(m.Syntax, m.Name, target, @params.MakeAbstract))
             .ToList();
         var derivedReplacement = BuildDerivedReplacement(
             derivedDecl,
@@ -102,6 +150,39 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
                 derivedDecl,
                 derivedReplacement);
         }
+
+        // Fresh instance per execution. A static annotation is shared
+        // across operations; after CommitChanges the in-memory solution
+        // can still carry it, so a later pull on another type would
+        // recover the stale node via FirstOrDefault.
+        // Annotate before the rewrite. Same-file pull rewrites the
+        // derived type and adds members to the target — both shift
+        // later same-named types. Do not re-find with stale SpanStart
+        // or line. Today's FindTypeInRoot preferred-span rematch is
+        // not enough by itself.
+        var targetTypeAnnotation = new SyntaxAnnotation("pull-members-up-target-type");
+        var previousTree = root.SyntaxTree;
+        root = root.ReplaceNode(
+            derivedDecl,
+            derivedDecl.WithAdditionalAnnotations(targetTypeAnnotation));
+        document = document.WithSyntaxRoot(root);
+        var annotatedSolution = document.Project.Solution;
+        // If GetDocument(oldTree) misses after the annotation rewrite,
+        // look up by file path and rematch by span (same as
+        // extract_base_class / implement_abstract).
+        document = annotatedSolution.GetDocument(previousTree)
+            ?? DocumentForTreeHelpers.GetDocumentForTree(annotatedSolution, previousTree, @params.TypeName!);
+        root = await document.GetSyntaxRootAsync(cancellationToken)
+            ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+        derivedDecl = TypePartRematch.RecoverAnnotatedType(
+            root,
+            targetTypeAnnotation,
+            derivedDecl,
+            @params.TypeName!);
+
+        // Strip the per-execution annotation so it does not linger in the
+        // workspace after commit.
+        derivedReplacement = (TypeDeclarationSyntax)derivedReplacement.WithoutAnnotations(targetTypeAnnotation);
 
         var solution = await ApplyChangesAsync(
             document,
@@ -134,16 +215,350 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
             0);
     }
 
-    private static TypeDeclarationSyntax? FindTypeDeclaration(SyntaxNode root, string typeName)
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// helpers as <c>ExtractBaseClassOperation.ExecuteAllFilesAsync</c> /
+    /// <c>ExtractInterfaceOperation.ExecuteAllFilesAsync</c>) and pulls every
+    /// pullable member from each eligible derived type onto its default target
+    /// (nearest class base, or the single implemented interface — same as
+    /// omitted <c>targetBaseType</c>). Optional <c>sourceFile</c> limits via
+    /// <see cref="DocumentSourceFileFilter"/>. Linked documents that share a
+    /// physical path are rewritten once and sibling text is coalesced via
+    /// <see cref="AllFilesDocumentHelpers.CoalesceLinkedDocumentTextAsync"/>.
+    /// Types with no base/interface, multiple interfaces requiring an explicit
+    /// target, sealed class bases, non-editable / external bases, empty
+    /// pullable member sets, unsupported kinds, uneditable / source-generated
+    /// docs, and linked multi-views are skipped rather than failing the walk.
+    /// Members inserted onto a base by an earlier pull in this walk are
+    /// tracked and skipped when that base is later visited, so they are not
+    /// cascaded further up the hierarchy (Codex P1 on #1380). De-duplication
+    /// is per declaration (<c>TypeWalkKey</c> + document), so partial types
+    /// with pullable members in multiple files are all visited (Codex P2).
+    /// Deterministic <c>SpanStart</c> order within a file. When every file is
+    /// a no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        PullMembersUpParams @params,
+        CancellationToken cancellationToken)
     {
-        var simpleName = typeName.Contains('.')
-            ? typeName[(typeName.LastIndexOf('.') + 1)..]
-            : typeName;
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
 
-        return root.DescendantNodes()
-            .OfType<TypeDeclarationSyntax>()
-            .FirstOrDefault(t => t.Identifier.Text == simpleName);
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var documentGroups = AllFilesDocumentHelpers.GroupByLinkedPath(allDocuments);
+        var pulledCountByDoc = new Dictionary<DocumentId, int>();
+        // Per-declaration keys (type + document), not type-wide: partials that
+        // declare pullable members in multiple files must each be visited
+        // (Codex P2 on #1380). Claim after success so a no-member partial does
+        // not block another partial of the same type.
+        var processedDeclarations = new HashSet<string>(StringComparer.Ordinal);
+        var insertedMembersByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
+        foreach (var linkedDocuments in documentGroups)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Linked multi-project views of the same path can diverge under
+            // preprocessor symbols; skip rather than coalescing a pull that
+            // only one compilation can honor. Same contract as
+            // extract_base_class / extract_interface allFiles.
+            if (linkedDocuments.Count > 1)
+                continue;
+
+            var primary = linkedDocuments.FirstOrDefault(d =>
+                d is not SourceGeneratedDocument &&
+                DocumentEditableHelpers.IsDocumentEditable(d, Context.Workspace));
+            if (primary == null)
+                continue;
+
+            while (true)
+            {
+                var currentDocument = currentSolution.GetDocument(primary.Id);
+                if (currentDocument == null ||
+                    currentDocument is SourceGeneratedDocument ||
+                    !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                {
+                    break;
+                }
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    break;
+
+                Solution? updated = null;
+                foreach (var typeNode in TypeDeclarationHelpers.CollectTypeDeclarations(root))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (typeNode is not TypeDeclarationSyntax typeDeclaration)
+                        continue;
+
+                    var typeSymbol = semanticModel.GetDeclaredSymbol(typeDeclaration, cancellationToken) as INamedTypeSymbol;
+                    if (typeSymbol == null)
+                        continue;
+
+                    var typeKey = TypeWalkKeyHelpers.TypeWalkKey(currentDocument.Project.Id, typeSymbol);
+                    var declarationKey = typeKey + "|" + currentDocument.Id.Id;
+                    if (processedDeclarations.Contains(declarationKey))
+                        continue;
+
+                    if (!TryGetDefaultTarget(typeSymbol, out var target))
+                        continue;
+
+                    var memberNames = CollectPullableMemberNames(
+                        typeDeclaration, semanticModel, target, @params.MakeAbstract, cancellationToken);
+                    // Skip members this walk already inserted onto this type
+                    // (cascade prevention — Codex P1 on #1380).
+                    if (insertedMembersByType.TryGetValue(typeKey, out var insertedHere) &&
+                        insertedHere.Count > 0)
+                    {
+                        memberNames = memberNames
+                            .Where(name => !insertedHere.Contains(name))
+                            .ToList();
+                    }
+
+                    if (memberNames.Count == 0)
+                        continue;
+
+                    try
+                    {
+                        var members = FindMembersToPull(
+                            typeDeclaration, memberNames, semanticModel, target, cancellationToken);
+                        if (members.Count == 0)
+                            continue;
+
+                        ValidateMembersForPull(
+                            members, typeSymbol, target, semanticModel, @params.MakeAbstract);
+
+                        var targetMembers = members
+                            .Select(m => ConvertForTarget(m.Syntax, m.Name, target, @params.MakeAbstract))
+                            .ToList();
+                        var derivedReplacement = BuildDerivedReplacement(
+                            typeDeclaration, members, target, @params.MakeAbstract);
+
+                        updated = await ApplyChangesAsync(
+                            currentDocument,
+                            typeDeclaration,
+                            derivedReplacement,
+                            target,
+                            targetMembers,
+                            @params.MakeAbstract,
+                            cancellationToken);
+                    }
+                    catch (RefactoringException)
+                    {
+                        updated = null;
+                        continue;
+                    }
+
+                    if (updated == null)
+                        continue;
+
+                    // Record names inserted onto the target so a later visit
+                    // of that base does not cascade them further.
+                    var targetProjectId = HierarchyMemberEligibilityHelpers.ResolveSymbolProjectId(currentSolution, target)
+                        ?? currentDocument.Project.Id;
+                    var targetKey = TypeWalkKeyHelpers.TypeWalkKey(targetProjectId, target);
+                    if (!insertedMembersByType.TryGetValue(targetKey, out var insertedOnTarget))
+                    {
+                        insertedOnTarget = new HashSet<string>(StringComparer.Ordinal);
+                        insertedMembersByType[targetKey] = insertedOnTarget;
+                    }
+
+                    foreach (var name in memberNames)
+                        insertedOnTarget.Add(name);
+
+                    processedDeclarations.Add(declarationKey);
+                    break;
+                }
+
+                if (updated == null)
+                    break;
+
+                var beforeSolution = currentSolution;
+                currentSolution = await AllFilesDocumentHelpers.CoalesceLinkedDocumentTextAsync(
+                    beforeSolution,
+                    updated,
+                    Context.Workspace,
+                    cancellationToken);
+
+                pulledCountByDoc[primary.Id] =
+                    pulledCountByDoc.GetValueOrDefault(primary.Id) + 1;
+            }
+        }
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocumentsIncludingAdded(originalSolution, currentSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+        var previewedPaths = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (currentDocument == null || originalDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var pathKey = PathResolver.GetPathComparisonKey(originalDocument.FilePath!);
+                if (!previewedPaths.Add(pathKey))
+                    continue;
+
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var pulledCount = pulledCountByDoc.GetValueOrDefault(document.Id);
+                if (pulledCount == 0)
+                {
+                    foreach (var linkedId in documentsToCompare
+                        .Where(d => d.FilePath != null &&
+                                    PathResolver.GetPathComparisonKey(d.FilePath!) == pathKey)
+                        .Select(d => d.Id))
+                    {
+                        pulledCount = Math.Max(pulledCount, pulledCountByDoc.GetValueOrDefault(linkedId));
+                    }
+                }
+
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = pulledCount > 0
+                        ? BuildAllFilesDescription(pulledCount)
+                        : "Update pull_members_up rewrites",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
     }
+
+    /// <summary>
+    /// Preview description for a file that pulled members from
+    /// <paramref name="pulledCount"/> derived types.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int pulledCount) =>
+        pulledCount == 1
+            ? "Pull members up"
+            : $"Pull members up from {pulledCount} types";
+
+    private static bool TryGetDefaultTarget(INamedTypeSymbol derived, out INamedTypeSymbol target)
+    {
+        try
+        {
+            target = GetTargetBaseType(derived, null);
+            ValidateTarget(target);
+            return true;
+        }
+        catch (RefactoringException)
+        {
+            target = null!;
+            return false;
+        }
+    }
+
+    private static List<string> CollectPullableMemberNames(
+        TypeDeclarationSyntax typeDeclaration,
+        SemanticModel semanticModel,
+        INamedTypeSymbol target,
+        bool makeAbstract,
+        CancellationToken cancellationToken)
+    {
+        var names = new List<string>();
+        foreach (var (name, symbol, syntax) in HierarchyDeclaredMemberHelpers.EnumerateDeclaredMembers(
+                     typeDeclaration, semanticModel, cancellationToken))
+        {
+            if (symbol == null || !HierarchyMemberEligibilityHelpers.IsSupportedMember(symbol))
+                continue;
+
+            if (symbol is IPropertySymbol { IsIndexer: true } indexer)
+            {
+                if (IsExplicitInterfaceIndexer(indexer, syntax)
+                    && !TargetSupportsExplicitInterface(target, indexer))
+                {
+                    continue;
+                }
+
+                if (makeAbstract &&
+                    target.TypeKind != TypeKind.Interface &&
+                    !CanPullAsAbstract(indexer))
+                {
+                    continue;
+                }
+
+                names.Add(name);
+                continue;
+            }
+
+            if (makeAbstract &&
+                target.TypeKind != TypeKind.Interface &&
+                !CanPullAsAbstract(symbol))
+            {
+                continue;
+            }
+
+            if (target.TypeKind == TypeKind.Interface && !HierarchyMemberEligibilityHelpers.IsInterfaceCompatible(symbol))
+                continue;
+
+            names.Add(name);
+        }
+
+        return names;
+    }
+
+    /// <summary>
+    /// Forwards to <see cref="HierarchyTypeDeclarationHelpers.FindTypeDeclaration"/>.
+    /// Kept as <c>internal static</c> so existing Pull/Push unit tests keep
+    /// calling the operation type.
+    /// </summary>
+    internal static MemberDeclarationSyntax? FindTypeDeclaration(
+        SyntaxNode root,
+        string typeName,
+        int? line,
+        int? column = null) =>
+        HierarchyTypeDeclarationHelpers.FindTypeDeclaration(root, typeName, line, column);
 
     internal static INamedTypeSymbol GetTargetBaseType(INamedTypeSymbol derived, string? targetTypeName)
     {
@@ -213,13 +628,53 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
         TypeDeclarationSyntax typeDeclaration,
         IReadOnlyList<string> memberNames,
         SemanticModel semanticModel,
+        INamedTypeSymbol target,
         CancellationToken cancellationToken)
     {
         var requested = new HashSet<string>(memberNames.Where(n => !string.IsNullOrWhiteSpace(n)));
+        var unmatched = new HashSet<string>(requested);
         var found = new List<PullableMember>();
 
-        foreach (var (name, symbol, syntax) in EnumerateDeclaredMembers(typeDeclaration, semanticModel, cancellationToken))
+        foreach (var (name, symbol, syntax) in HierarchyDeclaredMemberHelpers.EnumerateDeclaredMembers(typeDeclaration, semanticModel, cancellationToken))
         {
+            if (symbol is IPropertySymbol { IsIndexer: true } indexer)
+            {
+                // Indexers match metadata name (Item), Roslyn name (this[]),
+                // and conventional display (this[int i]) — same identity
+                // forms as implement_interface / extract_interface /
+                // extract_base_class. Explicit interface implementations
+                // are skipped when the target does not implement that
+                // interface: copying IFoo.this[...] onto a base that does
+                // not implement IFoo is CS0540.
+                if (IsExplicitInterfaceIndexer(indexer, syntax)
+                    && !TargetSupportsExplicitInterface(target, indexer))
+                {
+                    continue;
+                }
+
+                if (!MemberDisplayHelpers.MatchesRequestedMember(indexer, requested))
+                    continue;
+
+                if (!HierarchyMemberEligibilityHelpers.IsSupportedMember(indexer))
+                {
+                    throw new RefactoringException(
+                        ErrorCodes.MemberNotMoveable,
+                        $"Member '{indexer.Name}' cannot be pulled up.");
+                }
+
+                found.Add(new PullableMember(indexer.Name, indexer, syntax));
+                foreach (var request in unmatched.ToList())
+                {
+                    if (MemberDisplayHelpers.MatchesRequestedMember(
+                            indexer, new HashSet<string> { request }))
+                    {
+                        unmatched.Remove(request);
+                    }
+                }
+
+                continue;
+            }
+
             if (!requested.Contains(name))
                 continue;
 
@@ -230,7 +685,7 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
                     $"Could not resolve symbol for member '{name}'.");
             }
 
-            if (!IsSupportedMember(symbol))
+            if (!HierarchyMemberEligibilityHelpers.IsSupportedMember(symbol))
             {
                 throw new RefactoringException(
                     ErrorCodes.MemberNotMoveable,
@@ -238,87 +693,58 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
             }
 
             found.Add(new PullableMember(name, symbol, syntax));
-            requested.Remove(name);
+            unmatched.Remove(name);
         }
 
-        if (requested.Count > 0)
+        if (unmatched.Count > 0)
         {
             throw new RefactoringException(
                 ErrorCodes.MemberNotFound,
-                $"Members not found: {string.Join(", ", requested)}");
+                $"Members not found: {string.Join(", ", unmatched)}");
         }
 
         return found;
     }
 
-    private static IEnumerable<(string Name, ISymbol? Symbol, MemberDeclarationSyntax Syntax)> EnumerateDeclaredMembers(
-        TypeDeclarationSyntax typeDeclaration,
-        SemanticModel semanticModel,
-        CancellationToken cancellationToken)
-    {
-        foreach (var member in typeDeclaration.Members)
-        {
-            switch (member)
-            {
-                case MethodDeclarationSyntax method:
-                    yield return (method.Identifier.Text, semanticModel.GetDeclaredSymbol(method, cancellationToken), method);
-                    break;
-                case PropertyDeclarationSyntax property:
-                    yield return (property.Identifier.Text, semanticModel.GetDeclaredSymbol(property, cancellationToken), property);
-                    break;
-                case FieldDeclarationSyntax field:
-                    foreach (var variable in field.Declaration.Variables)
-                    {
-                        yield return (variable.Identifier.Text, semanticModel.GetDeclaredSymbol(variable, cancellationToken), field);
-                    }
-                    break;
-                case EventFieldDeclarationSyntax eventField:
-                    foreach (var variable in eventField.Declaration.Variables)
-                    {
-                        yield return (variable.Identifier.Text, semanticModel.GetDeclaredSymbol(variable, cancellationToken), eventField);
-                    }
-                    break;
-                case EventDeclarationSyntax eventDecl:
-                    yield return (eventDecl.Identifier.Text, semanticModel.GetDeclaredSymbol(eventDecl, cancellationToken), eventDecl);
-                    break;
-            }
-        }
-    }
-
-    private static bool IsSupportedMember(ISymbol symbol) => symbol switch
-    {
-        IMethodSymbol method => method.MethodKind == MethodKind.Ordinary,
-        IPropertySymbol => true,
-        IFieldSymbol => true,
-        IEventSymbol => true,
-        _ => false
-    };
-
     private static void ValidateMembersForPull(
         IReadOnlyList<PullableMember> members,
         INamedTypeSymbol derived,
         INamedTypeSymbol target,
-        SemanticModel semanticModel)
+        SemanticModel semanticModel,
+        bool makeAbstract)
     {
         var pulledNames = members.Select(m => m.Name).ToHashSet();
 
         foreach (var member in members)
         {
-            if (HasConflict(target, member.Symbol))
+            if (makeAbstract &&
+                target.TypeKind != TypeKind.Interface &&
+                !CanPullAsAbstract(member.Symbol))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MemberNotMoveable,
+                    member.Symbol is IEventSymbol
+                        ? $"Event '{member.Name}' cannot be pulled up as an abstract member."
+                        : member.Symbol is IPropertySymbol { IsIndexer: true }
+                            ? $"Indexer '{member.Name}' cannot be pulled up as an abstract member."
+                            : "Only methods, properties, indexers, and events can be pulled up as abstract members.");
+            }
+
+            if (HierarchyConflictHelpers.HasConflict(target, member.Symbol))
             {
                 throw new RefactoringException(
                     ErrorCodes.ConflictsWithExistingMember,
                     $"Member '{member.Name}' already exists in '{target.Name}'.");
             }
 
-            if (target.TypeKind == TypeKind.Interface && !IsInterfaceCompatible(member.Symbol))
+            if (target.TypeKind == TypeKind.Interface && !HierarchyMemberEligibilityHelpers.IsInterfaceCompatible(member.Symbol))
             {
                 throw new RefactoringException(
                     ErrorCodes.MemberNotInterfaceCompatible,
                     $"Member '{member.Name}' cannot be pulled to interface '{target.Name}'.");
             }
 
-            var dependency = FindDerivedOnlyDependency(member, derived, pulledNames, semanticModel);
+            var dependency = FindDerivedOnlyDependency(member, derived, pulledNames, members, semanticModel);
             if (dependency != null)
             {
                 throw new RefactoringException(
@@ -328,71 +754,70 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
         }
     }
 
-    private static bool HasConflict(INamedTypeSymbol target, ISymbol member)
+    private static bool IsExplicitInterfaceIndexer(IPropertySymbol indexer, MemberDeclarationSyntax syntax) =>
+        indexer.ExplicitInterfaceImplementations.Length > 0
+        || (syntax is IndexerDeclarationSyntax declaration && declaration.ExplicitInterfaceSpecifier != null);
+
+    private static bool TargetSupportsExplicitInterface(INamedTypeSymbol target, IPropertySymbol indexer)
     {
-        foreach (var existing in target.GetMembers(member.Name))
+        foreach (var implemented in indexer.ExplicitInterfaceImplementations)
         {
-            if (existing.IsImplicitlyDeclared)
-                continue;
+            var iface = implemented.ContainingType;
+            if (SymbolEqualityComparer.Default.Equals(target, iface))
+                return true;
 
-            if (member is IMethodSymbol method && existing is IMethodSymbol existingMethod)
+            if (target.AllInterfaces.Any(candidate =>
+                    SymbolEqualityComparer.Default.Equals(candidate, iface)))
             {
-                if (SignaturesMatch(method, existingMethod))
-                    return true;
-                continue;
+                return true;
             }
-
-            return true;
         }
 
         return false;
     }
 
-    private static bool SignaturesMatch(IMethodSymbol left, IMethodSymbol right)
+    private static bool CanPullAsAbstract(ISymbol symbol) => symbol switch
     {
-        if (left.Parameters.Length != right.Parameters.Length)
-            return false;
+        IMethodSymbol method => method.MethodKind == MethodKind.Ordinary,
+        IPropertySymbol property => !property.IsIndexer || CanPullIndexerAsAbstract(property),
+        IEventSymbol evt => !evt.IsStatic && evt.ExplicitInterfaceImplementations.Length == 0,
+        _ => false
+    };
 
-        if (left.TypeParameters.Length != right.TypeParameters.Length)
-            return false;
-
-        for (var i = 0; i < left.Parameters.Length; i++)
-        {
-            if (!SymbolEqualityComparer.Default.Equals(left.Parameters[i].Type, right.Parameters[i].Type))
-                return false;
-            if (left.Parameters[i].RefKind != right.Parameters[i].RefKind)
-                return false;
-        }
-
-        return true;
-    }
-
-    private static bool IsInterfaceCompatible(ISymbol member)
+    private static bool CanPullIndexerAsAbstract(IPropertySymbol indexer)
     {
-        if (member.IsStatic)
+        if (indexer.IsStatic || indexer.ExplicitInterfaceImplementations.Length > 0)
             return false;
 
-        if (member.DeclaredAccessibility != Accessibility.Public)
-            return false;
+        // A wholly private indexer is lifted to protected; implicit
+        // accessors follow. An explicit private accessor on a more
+        // visible indexer cannot become abstract (CS0621) and cannot
+        // stay on the override if the base drops it (CS0546).
+        if (indexer.DeclaredAccessibility == Accessibility.Private)
+            return true;
 
-        return member switch
-        {
-            IMethodSymbol method => method.MethodKind == MethodKind.Ordinary,
-            IPropertySymbol => true,
-            IEventSymbol => true,
-            _ => false
-        };
+        return indexer.GetMethod?.DeclaredAccessibility != Accessibility.Private
+            && indexer.SetMethod?.DeclaredAccessibility != Accessibility.Private;
     }
 
     private static string? FindDerivedOnlyDependency(
         PullableMember member,
         INamedTypeSymbol derived,
         HashSet<string> pulledNames,
+        IReadOnlyList<PullableMember> pulledMembers,
         SemanticModel semanticModel)
     {
-        foreach (var identifier in member.Syntax.DescendantNodes().OfType<IdentifierNameSyntax>())
+        foreach (var node in member.Syntax.DescendantNodes())
         {
-            var referenced = semanticModel.GetSymbolInfo(identifier).Symbol;
+            ISymbol? referenced = node switch
+            {
+                IdentifierNameSyntax identifier when !IsUnselectedEventDeclaratorIdentifier(member, identifier) =>
+                    semanticModel.GetSymbolInfo(identifier).Symbol,
+                ElementAccessExpressionSyntax access => semanticModel.GetSymbolInfo(access).Symbol,
+                _ => null
+            };
+
+            referenced = AssociatedMemberSymbol(referenced);
             if (referenced == null)
                 continue;
 
@@ -416,10 +841,24 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
 
             if (referenced is IMethodSymbol referencedMethod &&
                 member.Symbol is IMethodSymbol memberMethod &&
-                SignaturesMatch(referencedMethod, memberMethod) &&
+                HierarchyConflictHelpers.SignaturesMatch(referencedMethod, memberMethod) &&
                 referenced.Name == member.Name)
             {
                 continue;
+            }
+
+            // Indexers share the Roslyn name this[]. Name matching would
+            // treat an unselected overload as already pulled. Match the
+            // selected indexer by symbol instead.
+            if (referenced is IPropertySymbol { IsIndexer: true } referencedIndexer)
+            {
+                if (pulledMembers.Any(pulled =>
+                        SymbolEqualityComparer.Default.Equals(pulled.Symbol, referencedIndexer)))
+                {
+                    continue;
+                }
+
+                return referencedIndexer.Name;
             }
 
             if (pulledNames.Contains(referenced.Name))
@@ -431,18 +870,59 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
         return null;
     }
 
+    private static ISymbol? AssociatedMemberSymbol(ISymbol? symbol)
+    {
+        if (symbol is IMethodSymbol accessor
+            && accessor.AssociatedSymbol is IPropertySymbol or IEventSymbol
+            && accessor.MethodKind is MethodKind.PropertyGet
+                or MethodKind.PropertySet
+                or MethodKind.EventAdd
+                or MethodKind.EventRemove)
+        {
+            return accessor.AssociatedSymbol;
+        }
+
+        return symbol;
+    }
+
+    private static bool IsUnselectedEventDeclaratorIdentifier(
+        PullableMember member,
+        IdentifierNameSyntax identifier)
+    {
+        if (member.Syntax is not EventFieldDeclarationSyntax eventField)
+            return false;
+
+        if (eventField.Declaration.Variables.Count <= 1)
+            return false;
+
+        var declarator = identifier.FirstAncestorOrSelf<VariableDeclaratorSyntax>();
+        return declarator != null && declarator.Identifier.Text != member.Name;
+    }
+
     private static MemberDeclarationSyntax ConvertForTarget(
         MemberDeclarationSyntax member,
+        string name,
         INamedTypeSymbol target,
         bool makeAbstract)
     {
+        var isolated = IsolateMemberSyntax(member, name);
+
         if (target.TypeKind == TypeKind.Interface)
-            return ConvertToInterfaceMember(member);
+            return ConvertToInterfaceMember(isolated);
 
         return makeAbstract
-            ? ConvertToAbstract(member)
-            : ConvertToVirtualOnBase(member);
+            ? HierarchyAbstractMemberRewriter.ConvertToAbstract(
+                isolated,
+                "Only methods, properties, indexers, and events can be pulled up as abstract members.")
+            : ConvertToVirtualOnBase(isolated);
     }
+
+    /// <summary>
+    /// Keeps only the requested declarator when an event field declares
+    /// multiple variables.
+    /// </summary>
+    private static MemberDeclarationSyntax IsolateMemberSyntax(MemberDeclarationSyntax syntax, string name) =>
+        HierarchyAbstractMemberRewriter.IsolateMemberSyntax(syntax, name);
 
     private static MemberDeclarationSyntax ConvertToInterfaceMember(MemberDeclarationSyntax member)
     {
@@ -454,7 +934,10 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
                 .WithExpressionBody(null)
                 .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken))
                 .NormalizeWhitespace(),
-            PropertyDeclarationSyntax property => ToInterfaceProperty(property),
+            PropertyDeclarationSyntax property => HierarchyInterfaceMemberHelpers.ToSignatureOnlyInterfaceProperty(property),
+            IndexerDeclarationSyntax indexer => HierarchyInterfaceMemberHelpers.ToSignatureOnlyInterfaceIndexer(
+                indexer,
+                "Indexer cannot be pulled to an interface because it has no public accessors."),
             EventDeclarationSyntax eventDecl => eventDecl
                 .WithModifiers(SyntaxFactory.TokenList())
                 .WithAccessorList(null)
@@ -469,78 +952,6 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
         };
     }
 
-    private static PropertyDeclarationSyntax ToInterfaceProperty(PropertyDeclarationSyntax property)
-    {
-        var accessors = new List<AccessorDeclarationSyntax>();
-        if (property.AccessorList != null)
-        {
-            foreach (var accessor in property.AccessorList.Accessors)
-            {
-                accessors.Add(accessor
-                    .WithModifiers(SyntaxFactory.TokenList())
-                    .WithBody(null)
-                    .WithExpressionBody(null)
-                    .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)));
-            }
-        }
-        else
-        {
-            accessors.Add(SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)));
-        }
-
-        return property
-            .WithModifiers(SyntaxFactory.TokenList())
-            .WithExpressionBody(null)
-            .WithSemicolonToken(default)
-            .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors)))
-            .NormalizeWhitespace();
-    }
-
-    private static MemberDeclarationSyntax ConvertToAbstract(MemberDeclarationSyntax member)
-    {
-        return member switch
-        {
-            MethodDeclarationSyntax method => method
-                .WithModifiers(ToAbstractModifiers(method.Modifiers))
-                .WithBody(null)
-                .WithExpressionBody(null)
-                .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken))
-                .NormalizeWhitespace(),
-            PropertyDeclarationSyntax property => ToAbstractProperty(property),
-            _ => throw new RefactoringException(
-                ErrorCodes.MemberNotMoveable,
-                "Only methods and properties can be pulled up as abstract members.")
-        };
-    }
-
-    private static PropertyDeclarationSyntax ToAbstractProperty(PropertyDeclarationSyntax property)
-    {
-        var accessors = new List<AccessorDeclarationSyntax>();
-        if (property.AccessorList != null)
-        {
-            foreach (var accessor in property.AccessorList.Accessors)
-            {
-                accessors.Add(accessor
-                    .WithBody(null)
-                    .WithExpressionBody(null)
-                    .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)));
-            }
-        }
-        else
-        {
-            accessors.Add(SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)));
-        }
-
-        return property
-            .WithModifiers(ToAbstractModifiers(property.Modifiers))
-            .WithExpressionBody(null)
-            .WithSemicolonToken(default)
-            .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(accessors)))
-            .NormalizeWhitespace();
-    }
-
     private static MemberDeclarationSyntax ConvertToVirtualOnBase(MemberDeclarationSyntax member)
     {
         return member switch
@@ -550,6 +961,12 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
                 .NormalizeWhitespace(),
             PropertyDeclarationSyntax property => property
                 .WithModifiers(AdjustBaseClassModifiers(property.Modifiers, addVirtual: !property.Modifiers.Any(SyntaxKind.StaticKeyword)))
+                .NormalizeWhitespace(),
+            IndexerDeclarationSyntax indexer => indexer
+                .WithModifiers(AdjustBaseClassModifiers(
+                    indexer.Modifiers,
+                    addVirtual: !indexer.Modifiers.Any(SyntaxKind.StaticKeyword)
+                        && indexer.ExplicitInterfaceSpecifier == null))
                 .NormalizeWhitespace(),
             FieldDeclarationSyntax field => field
                 .WithModifiers(AdjustBaseClassModifiers(field.Modifiers, addVirtual: false))
@@ -564,34 +981,15 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
         };
     }
 
-    private static SyntaxTokenList ToAbstractModifiers(SyntaxTokenList modifiers)
-    {
-        var tokens = StripModifiers(
-                modifiers,
-                SyntaxKind.PrivateKeyword,
-                SyntaxKind.VirtualKeyword,
-                SyntaxKind.OverrideKeyword,
-                SyntaxKind.SealedKeyword,
-                SyntaxKind.AbstractKeyword,
-                SyntaxKind.NewKeyword)
-            .ToList();
-
-        if (!HasAccessibility(tokens))
-            tokens.Insert(0, SyntaxFactory.Token(SyntaxKind.ProtectedKeyword));
-
-        tokens.Add(SyntaxFactory.Token(SyntaxKind.AbstractKeyword));
-        return SyntaxFactory.TokenList(tokens);
-    }
-
     private static SyntaxTokenList AdjustBaseClassModifiers(SyntaxTokenList modifiers, bool addVirtual)
     {
-        var tokens = StripModifiers(
+        var tokens = AccessibilityModifiers.StripModifiers(
                 modifiers,
                 SyntaxKind.PrivateKeyword,
                 SyntaxKind.NewKeyword)
             .ToList();
 
-        if (modifiers.Any(SyntaxKind.PrivateKeyword) || !HasAccessibility(tokens))
+        if (modifiers.Any(SyntaxKind.PrivateKeyword) || !AccessibilityModifiers.HasAccessibility(tokens))
             tokens.Insert(0, SyntaxFactory.Token(SyntaxKind.ProtectedKeyword));
 
         var alreadyOverridable = tokens.Any(t =>
@@ -605,32 +1003,21 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
         return SyntaxFactory.TokenList(tokens);
     }
 
-    private static IEnumerable<SyntaxToken> StripModifiers(SyntaxTokenList modifiers, params SyntaxKind[] kinds)
-    {
-        var kindSet = kinds.ToHashSet();
-        return modifiers.Where(token => !kindSet.Contains(token.Kind()));
-    }
-
-    private static bool HasAccessibility(IEnumerable<SyntaxToken> modifiers) =>
-        modifiers.Any(token =>
-            token.IsKind(SyntaxKind.PublicKeyword) ||
-            token.IsKind(SyntaxKind.ProtectedKeyword) ||
-            token.IsKind(SyntaxKind.InternalKeyword) ||
-            token.IsKind(SyntaxKind.PrivateKeyword));
-
     private static TypeDeclarationSyntax BuildDerivedReplacement(
         TypeDeclarationSyntax derivedDecl,
         IReadOnlyList<PullableMember> members,
         INamedTypeSymbol target,
         bool makeAbstract)
     {
-        var pulledSyntax = members.Select(m => m.Syntax).ToHashSet();
+        var pulledBySyntax = members
+            .GroupBy(member => member.Syntax)
+            .ToDictionary(group => group.Key, group => group.ToList());
         var keepAsOverride = makeAbstract && target.TypeKind != TypeKind.Interface;
         var newMembers = new List<MemberDeclarationSyntax>();
 
         foreach (var member in derivedDecl.Members)
         {
-            if (!pulledSyntax.Contains(member))
+            if (!pulledBySyntax.TryGetValue(member, out var pulled))
             {
                 newMembers.Add(member);
                 continue;
@@ -642,42 +1029,65 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
                 continue;
             }
 
+            if (TryKeepRemainingEventDeclarators(member, pulled, out var remaining))
+            {
+                newMembers.Add(remaining);
+                if (keepAsOverride)
+                {
+                    foreach (var pulledMember in pulled)
+                    {
+                        newMembers.Add(AddOverrideModifier(
+                            IsolateMemberSyntax(member, pulledMember.Name),
+                            pulledMember.Symbol,
+                            target));
+                    }
+                }
+
+                continue;
+            }
+
             if (keepAsOverride)
             {
-                newMembers.Add(AddOverrideModifier(member));
+                newMembers.Add(AddOverrideModifier(member, pulled[0].Symbol, target));
             }
         }
 
         return derivedDecl.WithMembers(SyntaxFactory.List(newMembers));
     }
 
-    private static MemberDeclarationSyntax AddOverrideModifier(MemberDeclarationSyntax member)
+    private static bool TryKeepRemainingEventDeclarators(
+        MemberDeclarationSyntax member,
+        IReadOnlyList<PullableMember> pulled,
+        out MemberDeclarationSyntax remaining)
     {
-        return member switch
-        {
-            MethodDeclarationSyntax method => method.WithModifiers(ToOverrideModifiers(method.Modifiers)),
-            PropertyDeclarationSyntax property => property.WithModifiers(ToOverrideModifiers(property.Modifiers)),
-            _ => member
-        };
-    }
+        remaining = member;
+        if (member is not EventFieldDeclarationSyntax eventField)
+            return false;
 
-    private static SyntaxTokenList ToOverrideModifiers(SyntaxTokenList modifiers)
-    {
-        var tokens = StripModifiers(
-                modifiers,
-                SyntaxKind.PrivateKeyword,
-                SyntaxKind.VirtualKeyword,
-                SyntaxKind.AbstractKeyword,
-                SyntaxKind.OverrideKeyword,
-                SyntaxKind.NewKeyword)
+        var pulledNames = pulled.Select(p => p.Name).ToHashSet();
+        var keep = eventField.Declaration.Variables
+            .Where(variable => !pulledNames.Contains(variable.Identifier.Text))
             .ToList();
+        if (keep.Count == 0)
+            return false;
 
-        if (modifiers.Any(SyntaxKind.PrivateKeyword) || !HasAccessibility(tokens))
-            tokens.Insert(0, SyntaxFactory.Token(SyntaxKind.ProtectedKeyword));
-
-        tokens.Add(SyntaxFactory.Token(SyntaxKind.OverrideKeyword));
-        return SyntaxFactory.TokenList(tokens);
+        remaining = eventField.WithDeclaration(
+            eventField.Declaration.WithVariables(SyntaxFactory.SeparatedList(keep)));
+        return true;
     }
+
+    /// <summary>
+    /// Keeps an override on the derived type after <c>makeAbstract</c>.
+    /// <paramref name="target"/> is the destination base: the member
+    /// symbol still lives on the derived type, so comparing that
+    /// assembly against the base is what triggers CS0507 reduction
+    /// (same helpers as <see cref="PushMembersDownOperation"/>).
+    /// </summary>
+    private static MemberDeclarationSyntax AddOverrideModifier(
+        MemberDeclarationSyntax member,
+        ISymbol symbol,
+        INamedTypeSymbol target)
+        => HierarchyAbstractMemberRewriter.AddOverrideModifier(member, symbol, target);
 
     private async Task<Solution> ApplyChangesAsync(
         Document derivedDocument,
@@ -707,7 +1117,11 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
         var newTarget = AddMembersToTarget(targetSyntax, targetMembers, makeAbstract && target.TypeKind != TypeKind.Interface);
 
         var solution = derivedDocument.Project.Solution;
-        var targetDocument = solution.GetDocument(syntaxRef.SyntaxTree);
+        // After WithSyntaxRoot (annotation), GetDocument(oldTree) can miss
+        // when the target lives in the same file. Look up by file path
+        // rather than treating the miss as a non-editable base.
+        var targetDocument = solution.GetDocument(syntaxRef.SyntaxTree)
+            ?? DocumentForTreeHelpers.GetDocumentByFilePath(solution, syntaxRef.SyntaxTree);
         if (targetDocument == null)
         {
             throw new RefactoringException(
@@ -770,7 +1184,9 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
             target is ClassDeclarationSyntax &&
             !target.Modifiers.Any(SyntaxKind.AbstractKeyword))
         {
-            updated = updated.AddModifiers(SyntaxFactory.Token(SyntaxKind.AbstractKeyword));
+            updated = updated.AddModifiers(
+                SyntaxFactory.Token(SyntaxKind.AbstractKeyword)
+                    .WithTrailingTrivia(SyntaxFactory.Space));
         }
 
         return updated;
@@ -791,7 +1207,7 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
             targetMembers.Select(m => m.NormalizeWhitespace().ToFullString()));
 
         var targetLocation = target.Locations.FirstOrDefault(l => l.IsInSource);
-        var targetFile = targetLocation?.SourceTree?.FilePath ?? @params.SourceFile;
+        var targetFile = targetLocation?.SourceTree?.FilePath ?? @params.SourceFile!;
 
         var pendingChanges = new List<PendingChange>
         {
@@ -805,7 +1221,7 @@ public sealed class PullMembersUpOperation : RefactoringOperationBase<PullMember
             },
             new()
             {
-                File = @params.SourceFile,
+                File = @params.SourceFile!,
                 ChangeType = ChangeKind.Modify,
                 Description = target.TypeKind == TypeKind.Interface
                     ? $"Keep {memberList} on {@params.TypeName} to implement {target.Name}"

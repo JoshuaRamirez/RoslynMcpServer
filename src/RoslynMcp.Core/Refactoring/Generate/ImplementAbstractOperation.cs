@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
@@ -22,6 +23,21 @@ namespace RoslynMcp.Core.Refactoring.Generate;
 /// setters / init setters use empty blocks, except <c>ref</c> /
 /// <c>ref readonly</c> methods and getters which still throw
 /// (a default return is not a valid ref return).
+/// Honors optional <c>line</c> / <c>column</c> to disambiguate same-named
+/// types in one file (identifier preferred, then smallest containing type).
+/// Omitted line keeps today's <c>BaseTypeDeclarationSyntax</c>
+/// <c>FirstOrDefault</c> pick (enum participates; delegates do not —
+/// <c>DelegateDeclarationSyntax</c> is not a <c>BaseTypeDeclarationSyntax</c>).
+/// When line is set, a covering delegate is included so it reaches
+/// <c>InvalidSymbolKind</c> rather than retargeting a later class.
+/// Honors <c>replaceExisting</c> to include already-implemented abstract
+/// members, remove those declarations (including across partials) by
+/// signature, and insert a standard generated stub. <c>new</c> hiders,
+/// explicit interface implementations, and non-override ordinary members
+/// are never replaced.
+/// Honors optional <c>allFiles</c> to walk every C# document (or the
+/// optional single <c>sourceFile</c>) and implement missing abstract
+/// members on every eligible <see cref="TypeDeclarationSyntax"/>.
 /// </summary>
 public sealed class ImplementAbstractOperation : RefactoringOperationBase<ImplementAbstractParams>
 {
@@ -42,47 +58,39 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
     /// </summary>
     internal static void Validate(ImplementAbstractParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.TypeName) ||
+                @params.Members != null ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with typeName, members, line, or column.");
+            }
+
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
         if (string.IsNullOrWhiteSpace(@params.TypeName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "typeName is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        var sourceFile = @params.SourceFile!;
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        SourceFilePathHelpers.ValidateSourceFilePath(sourceFile);
 
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
-    }
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
 
-    /// <summary>
-    /// Rejects documents that cannot receive source edits.
-    /// </summary>
-    internal static void ValidateDocumentIsEditable(Document document, Microsoft.CodeAnalysis.Workspace workspace)
-    {
-        if (document is SourceGeneratedDocument)
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (source-generated).");
-        }
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
 
-        if (string.IsNullOrWhiteSpace(document.FilePath) || !File.Exists(document.FilePath))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable.");
-        }
-
-        if (!workspace.CanApplyChange(ApplyChangesKind.ChangeDocument))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (workspace cannot apply changes).");
-        }
+        if (!File.Exists(sourceFile))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
     }
 
     /// <inheritdoc />
@@ -91,20 +99,38 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         ImplementAbstractParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
-        ValidateDocumentIsEditable(document, Context.Workspace);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var document = GetDocumentOrThrow(@params.SourceFile!);
+        DocumentEditableHelpers.ValidateDocumentIsEditable(document, Context.Workspace);
 
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var typeDecl = root.DescendantNodes()
-            .OfType<BaseTypeDeclarationSyntax>()
-            .FirstOrDefault(t => t.Identifier.Text == @params.TypeName);
+        // Optional line/column disambiguates same-named types. Omitted
+        // column keeps today's BaseTypeDeclarationSyntax FirstOrDefault
+        // pick (enum participates; DelegateDeclarationSyntax does not).
+        // Line set also includes a covering delegate so it reaches
+        // InvalidSymbolKind instead of retargeting a later class.
+        var typeDecl = FindTypeDeclaration(
+            root, @params.TypeName!, @params.Line, @params.Column, out var hadCandidates);
 
         if (typeDecl == null)
         {
+            // Empty typeName set is today's SymbolNotFound, even when
+            // column+line is supplied. A positional miss (name exists,
+            // nothing covers that column+line) is TypeNotFound — do not
+            // silently first-match.
+            if (hadCandidates && @params.Column.HasValue && @params.Line.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.TypeNotFound,
+                    $"Type '{@params.TypeName}' not found in file.");
+            }
+
             throw new RefactoringException(
                 ErrorCodes.SymbolNotFound,
                 $"No type named '{@params.TypeName}' found in the source file.");
@@ -126,30 +152,56 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
                 $"Type '{typeSymbol.Name}' is not a supported target for implement_abstract.");
         }
 
-        var unimplemented = MemberAnalyzer.GetUnimplementedAbstractMembers(typeSymbol).ToList();
+        // Missing abstract members, plus already-implemented ones when
+        // replaceExisting is true. Skip property/event accessors — those
+        // are implemented as part of the property / indexer stub.
+        var eligibleMembers = CollectMembersToImplement(typeSymbol, @params.ReplaceExisting);
 
+        // Filter to requested members if specified. Indexers match metadata
+        // name ("Item"), Roslyn name ("this[]"), and conventional display
+        // ("this[int i]") so callers can filter by any of those forms.
         if (@params.Members != null && @params.Members.Count > 0)
         {
-            var requested = new HashSet<string>(@params.Members, StringComparer.Ordinal);
-            unimplemented = unimplemented.Where(m => requested.Contains(m.Name)).ToList();
+            var requestedSet = new HashSet<string>(@params.Members, StringComparer.Ordinal);
+            eligibleMembers = eligibleMembers.Where(m => MemberDisplayHelpers.MatchesRequestedMember(m, requestedSet)).ToList();
         }
 
-        if (unimplemented.Count == 0)
+        if (eligibleMembers.Count == 0)
         {
             throw new RefactoringException(
                 ErrorCodes.NoUnimplementedAbstractMembers,
                 $"Type '{typeSymbol.Name}' has no unimplemented abstract members.");
         }
 
-        var implementations = GenerateImplementations(unimplemented, @params.ThrowNotImplemented);
+        var replacements = ResolveReplacements(typeSymbol, eligibleMembers, @params.ReplaceExisting);
+        var membersToReplace = eligibleMembers.Where(m => replacements.ContainsKey(m)).ToList();
+        var membersToGenerate = eligibleMembers.Where(m => !replacements.ContainsKey(m)).ToList();
+
+        var implementations = GenerateImplementations(eligibleMembers, @params.ThrowNotImplemented, typeSymbol);
 
         if (@params.Preview)
-            return CreatePreviewResult(operationId, @params, unimplemented, implementations);
+        {
+            return await CreatePreviewResultAsync(
+                operationId,
+                @params,
+                membersToGenerate,
+                membersToReplace,
+                implementations,
+                replacements,
+                document.Project.Solution,
+                cancellationToken);
+        }
 
-        var newTypeDeclaration = AddMembers(hostTypeDecl, implementations);
-        var newRoot = root.ReplaceNode(hostTypeDecl, newTypeDeclaration);
-        var newDocument = document.WithSyntaxRoot(newRoot);
-        var commitResult = await CommitChangesAsync(newDocument.Project.Solution, cancellationToken);
+        var solution = await ApplyImplementationsToSolutionAsync(
+            document.Project.Solution,
+            document,
+            hostTypeDecl,
+            typeSymbol,
+            implementations,
+            replacements,
+            @params.TypeName!,
+            cancellationToken);
+        var commitResult = await CommitChangesAsync(solution, cancellationToken);
 
         return RefactoringResult.Succeeded(
             operationId,
@@ -161,12 +213,306 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.TypeName,
+                Name = @params.TypeName!,
                 FullyQualifiedName = typeSymbol.ToDisplayString(),
                 Kind = Contracts.Enums.SymbolKind.Class
             },
             0,
             0);
+    }
+
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>FormatDocumentOperation.ExecuteAllFilesAsync</c>
+    /// / <c>GenerateConstructorOperation.ExecuteAllFilesAsync</c> /
+    /// <c>InlineConstantOperation.ExecuteAllFilesAsync</c> /
+    /// <c>MakeStaticOperation.ExecuteAllFilesAsync</c> /
+    /// <c>MakeNonStaticOperation.ExecuteAllFilesAsync</c> /
+    /// <c>EncapsulateFieldOperation.ExecuteAllFilesAsync</c>) and implements
+    /// missing abstract members on every eligible
+    /// <see cref="TypeDeclarationSyntax"/> (class / struct / record /
+    /// record struct / interface, including nested — same node kind as
+    /// today's host after <c>FindTypeDeclaration</c>). Optional
+    /// <see cref="ImplementAbstractParams.SourceFile"/> limits via
+    /// <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Interface,
+    /// static, struct, enum, delegate, no-unimplemented, uneditable,
+    /// <c>NameCollision</c>, and otherwise ineligible types are skipped
+    /// rather than failing the walk. When a later rewrite conflicts with
+    /// an earlier one, the later claim is skipped. When every type is a
+    /// no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        ImplementAbstractParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var implementedCountByDoc = new Dictionary<DocumentId, int>();
+        var processedTypes = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in allDocuments)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+                continue;
+
+            while (true)
+            {
+                var currentDocument = currentSolution.GetDocument(document.Id);
+                if (currentDocument == null || !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    break;
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    break;
+
+                Solution? updated = null;
+                foreach (var typeDeclaration in TypeDeclarationHelpers.CollectTypeDeclarations(root))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var typeSymbol = semanticModel.GetDeclaredSymbol(typeDeclaration, cancellationToken) as INamedTypeSymbol;
+                    if (typeSymbol == null)
+                        continue;
+
+                    var typeKey = TypeWalkKeyHelpers.TypeWalkKey(currentDocument.Project.Id, typeSymbol);
+                    if (!processedTypes.Add(typeKey))
+                        continue;
+
+                    try
+                    {
+                        updated = await TryImplementOneAsync(
+                            currentDocument,
+                            typeDeclaration,
+                            typeSymbol,
+                            @params,
+                            cancellationToken);
+                    }
+                    catch (RefactoringException)
+                    {
+                        // Skip interface / static / struct / enum /
+                        // delegate / no-unimplemented / uneditable /
+                        // NameCollision / InvalidSymbolKind rather than
+                        // failing the walk.
+                        updated = null;
+                    }
+
+                    if (updated != null)
+                        break;
+                }
+
+                if (updated == null)
+                    break;
+
+                currentSolution = updated;
+                implementedCountByDoc[document.Id] =
+                    implementedCountByDoc.GetValueOrDefault(document.Id) + 1;
+            }
+        }
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var implementedCount = implementedCountByDoc.GetValueOrDefault(document.Id);
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = implementedCount > 0
+                        ? BuildAllFilesDescription(implementedCount)
+                        : "Update abstract implementations generated in other files",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that implemented abstract members
+    /// on <paramref name="implementedCount"/> types.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int implementedCount) =>
+        implementedCount == 1
+            ? "Implement abstract members"
+            : $"Implement abstract members on {implementedCount} types";
+
+    private async Task<Solution?> TryImplementOneAsync(
+        Document document,
+        TypeDeclarationSyntax hostTypeDecl,
+        INamedTypeSymbol typeSymbol,
+        ImplementAbstractParams @params,
+        CancellationToken cancellationToken)
+    {
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        if (typeSymbol.IsStatic
+            || typeSymbol.TypeKind is TypeKind.Enum or TypeKind.Delegate or TypeKind.Interface or TypeKind.Struct)
+        {
+            return null;
+        }
+
+        if (hostTypeDecl is InterfaceDeclarationSyntax)
+            return null;
+
+        List<ISymbol> eligibleMembers;
+        try
+        {
+            eligibleMembers = CollectMembersToImplement(typeSymbol, @params.ReplaceExisting);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        if (eligibleMembers.Count == 0)
+            return null;
+
+        Dictionary<ISymbol, ISymbol> replacements;
+        try
+        {
+            replacements = ResolveReplacements(typeSymbol, eligibleMembers, @params.ReplaceExisting);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        var implementations = GenerateImplementations(eligibleMembers, @params.ThrowNotImplemented, typeSymbol);
+        if (implementations.Count == 0)
+            return null;
+
+        try
+        {
+            return await ApplyImplementationsToSolutionAsync(
+                document.Project.Solution,
+                document,
+                hostTypeDecl,
+                typeSymbol,
+                implementations,
+                replacements,
+                typeSymbol.Name,
+                cancellationToken);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<Solution> ApplyImplementationsToSolutionAsync(
+        Solution solution,
+        Document document,
+        TypeDeclarationSyntax hostTypeDecl,
+        INamedTypeSymbol typeSymbol,
+        List<MemberDeclarationSyntax> implementations,
+        Dictionary<ISymbol, ISymbol> replacements,
+        string typeName,
+        CancellationToken cancellationToken)
+    {
+        var root = await document.GetSyntaxRootAsync(cancellationToken)
+            ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+        // Fresh instance per execution. A static annotation is shared
+        // across operations; after CommitChanges the in-memory solution
+        // can still carry it, so a later replaceExisting on another type
+        // would recover the stale node via FirstOrDefault.
+        SyntaxAnnotation? targetTypeAnnotation = null;
+        if (replacements.Count > 0)
+        {
+            // Annotate before the rewrite. Removing a member from an
+            // earlier same-file partial shifts both SpanStart and the
+            // physical line of a later selected partial — do not re-find
+            // with those stale values. Today's FindTypeDeclaration(root,
+            // typeName, preferredSpanStart) is not enough (it also still
+            // scans TypeDeclarationSyntax only).
+            targetTypeAnnotation = new SyntaxAnnotation("implement-abstract-target-type");
+            root = root.ReplaceNode(
+                hostTypeDecl,
+                hostTypeDecl.WithAdditionalAnnotations(targetTypeAnnotation));
+            document = document.WithSyntaxRoot(root);
+            solution = document.Project.Solution;
+
+            solution = await RemoveExistingImplementationsHelpers.RemoveExistingImplementationsAcrossPartialsAsync(
+                solution, typeSymbol, replacements.Values, cancellationToken);
+            document = solution.GetDocument(document.Id)
+                ?? throw new RefactoringException(
+                    ErrorCodes.DocumentNotEditable,
+                    $"Could not locate the document for type '{typeName}'.");
+            root = await document.GetSyntaxRootAsync(cancellationToken)
+                ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+            hostTypeDecl = root.GetAnnotatedNodes(targetTypeAnnotation)
+                .OfType<TypeDeclarationSyntax>()
+                .FirstOrDefault()
+                ?? throw new RefactoringException(
+                    ErrorCodes.SymbolNotFound,
+                    $"No type named '{typeName}' found in the source file.");
+        }
+
+        var newTypeDeclaration = TypeDeclarationHelpers.AddMembers(hostTypeDecl, implementations);
+        // Strip the per-execution annotation so it does not linger in the
+        // workspace after commit.
+        if (targetTypeAnnotation != null)
+            newTypeDeclaration = (TypeDeclarationSyntax)newTypeDeclaration.WithoutAnnotations(targetTypeAnnotation);
+        var newRoot = root.ReplaceNode(hostTypeDecl, newTypeDeclaration);
+        return document.WithSyntaxRoot(newRoot).Project.Solution;
     }
 
     internal static void ValidateTypeCanHostAbstractImplementations(INamedTypeSymbol typeSymbol)
@@ -180,9 +526,228 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         }
     }
 
+    /// <summary>
+    /// Missing implementable abstract members (today's
+    /// <see cref="MemberAnalyzer.GetUnimplementedAbstractMembers"/> plus
+    /// <see cref="IsImplementableAbstractMember"/>). When
+    /// <paramref name="replaceExisting"/> is true, already-implemented
+    /// abstract members declared on this type that this tool would emit
+    /// are added. <c>new</c> hiders do not count as implementations.
+    /// </summary>
+    internal static List<ISymbol> CollectMembersToImplement(
+        INamedTypeSymbol typeSymbol,
+        bool replaceExisting)
+    {
+        var result = new List<ISymbol>();
+
+        foreach (var member in MemberAnalyzer.GetUnimplementedAbstractMembers(typeSymbol))
+        {
+            if (IsImplementableAbstractMember(member, typeSymbol))
+                MemberSignatureMatchHelpers.AddUnique(result, member, SignaturesMatch);
+        }
+
+        if (!replaceExisting)
+            return result;
+
+        foreach (var member in GetExistingAbstractImplementationTargets(typeSymbol))
+            MemberSignatureMatchHelpers.AddUnique(result, member, SignaturesMatch);
+
+        return result;
+    }
+
+    /// <summary>
+    /// Abstract base members this type already implements via an eligible
+    /// override (not a <c>new</c> hider, explicit interface implementation,
+    /// or ordinary non-override). Intermediate concrete overrides mean this
+    /// tool would not emit the member, so those are skipped.
+    /// </summary>
+    private static IEnumerable<ISymbol> GetExistingAbstractImplementationTargets(INamedTypeSymbol typeSymbol)
+    {
+        foreach (var member in typeSymbol.GetMembers())
+        {
+            if (!IsEligibleExistingImplementation(member))
+                continue;
+
+            switch (member)
+            {
+                case IMethodSymbol method:
+                    var methodTarget = GetImplementedAbstractMethod(method);
+                    if (methodTarget != null)
+                        yield return methodTarget;
+                    break;
+                case IPropertySymbol property:
+                    var propertyTarget = GetImplementedAbstractProperty(property);
+                    if (propertyTarget != null)
+                        yield return propertyTarget;
+                    break;
+                case IEventSymbol evt:
+                    var eventTarget = GetImplementedAbstractEvent(evt);
+                    if (eventTarget != null)
+                        yield return eventTarget;
+                    break;
+            }
+        }
+    }
+
+    private static IMethodSymbol? GetImplementedAbstractMethod(IMethodSymbol method)
+    {
+        var current = method.OverriddenMethod;
+        while (current != null)
+        {
+            if (current.IsAbstract && current.MethodKind == MethodKind.Ordinary)
+                return current;
+            if (!current.IsAbstract)
+                return null;
+            current = current.OverriddenMethod;
+        }
+
+        return null;
+    }
+
+    private static IPropertySymbol? GetImplementedAbstractProperty(IPropertySymbol property)
+    {
+        var current = property.OverriddenProperty;
+        while (current != null)
+        {
+            if (current.IsAbstract)
+                return current;
+            if (!current.IsAbstract)
+                return null;
+            current = current.OverriddenProperty;
+        }
+
+        return null;
+    }
+
+    private static IEventSymbol? GetImplementedAbstractEvent(IEventSymbol evt)
+    {
+        var current = evt.OverriddenEvent;
+        while (current != null)
+        {
+            if (current.IsAbstract)
+                return current;
+            if (!current.IsAbstract)
+                return null;
+            current = current.OverriddenEvent;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Maps each selected abstract member to the existing implementation
+    /// on this type that will be removed. Exact signature match wins. Two
+    /// same-name existing implementations with no exact match is
+    /// <see cref="ErrorCodes.NameCollision"/>.
+    /// </summary>
+    internal static Dictionary<ISymbol, ISymbol> ResolveReplacements(
+        INamedTypeSymbol typeSymbol,
+        IReadOnlyList<ISymbol> selectedMembers,
+        bool replaceExisting)
+    {
+        var replacements = new Dictionary<ISymbol, ISymbol>(SymbolEqualityComparer.Default);
+        if (!replaceExisting)
+            return replacements;
+
+        foreach (var selected in selectedMembers)
+        {
+            var existing = FindExistingImplementation(typeSymbol, selected, out var ambiguous);
+            if (ambiguous)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.NameCollision,
+                    $"Multiple existing implementations named '{selected.Name}' and none matches the selected signature.");
+            }
+
+            if (existing != null)
+                replacements[selected] = existing;
+        }
+
+        return replacements;
+    }
+
+    private static ISymbol? FindExistingImplementation(
+        INamedTypeSymbol typeSymbol,
+        ISymbol selected,
+        out bool ambiguous)
+    {
+        ambiguous = false;
+        var sameName = new List<ISymbol>();
+        ISymbol? exact = null;
+
+        foreach (var member in typeSymbol.GetMembers())
+        {
+            if (!IsEligibleExistingImplementation(member))
+                continue;
+            if (!NamesMatch(member, selected))
+                continue;
+
+            sameName.Add(member);
+            if (SignaturesMatch(member, selected))
+                exact = member;
+        }
+
+        if (exact != null)
+            return exact;
+
+        if (sameName.Count >= 2)
+        {
+            ambiguous = true;
+            return null;
+        }
+
+        return null;
+    }
+
+    private static bool IsEligibleExistingImplementation(ISymbol member)
+    {
+        if (member.IsImplicitlyDeclared)
+            return false;
+        if (ExplicitImplementationHelpers.IsExplicitImplementation(member))
+            return false;
+
+        return member switch
+        {
+            IMethodSymbol method => method.IsOverride
+                && method.MethodKind == MethodKind.Ordinary,
+            IPropertySymbol property => property.IsOverride,
+            IEventSymbol evt => evt.IsOverride,
+            _ => false
+        };
+    }
+
+    private static bool NamesMatch(ISymbol left, ISymbol right) =>
+        MemberSignatureMatchHelpers.NamesMatch(left, right, static symbol => symbol.Name);
+
+    internal static bool SignaturesMatch(ISymbol left, ISymbol right) =>
+        MemberSignatureMatchHelpers.SignaturesMatch(left, right, static symbol => symbol.Name);
+
+    /// <summary>
+    /// Abstract methods, properties/indexers, and events that are visible
+    /// for override from <paramref name="fromType"/>. Public / protected /
+    /// protected-internal always; <c>internal</c> / <c>private protected</c>
+    /// only in the same assembly — same gate as
+    /// <see cref="MemberAnalyzer.IsAccessibleFrom"/> /
+    /// <c>generate_overrides</c>.
+    /// </summary>
+    internal static bool IsImplementableAbstractMember(ISymbol member, INamedTypeSymbol fromType)
+    {
+        if (!MemberAnalyzer.IsAccessibleFrom(member, fromType))
+            return false;
+
+        return member switch
+        {
+            IMethodSymbol method => method.MethodKind == MethodKind.Ordinary && method.IsAbstract,
+            IPropertySymbol property => property.IsAbstract,
+            IEventSymbol evt => evt.IsAbstract,
+            _ => false
+        };
+    }
+
     private static List<MemberDeclarationSyntax> GenerateImplementations(
         List<ISymbol> members,
-        bool throwNotImplemented)
+        bool throwNotImplemented,
+        INamedTypeSymbol emittingType)
     {
         var implementations = new List<MemberDeclarationSyntax>();
 
@@ -190,9 +755,10 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         {
             MemberDeclarationSyntax? impl = member switch
             {
-                IMethodSymbol method => CreateMethodStub(method, throwNotImplemented),
-                IPropertySymbol { IsIndexer: true } indexer => CreateIndexerStub(indexer, throwNotImplemented),
-                IPropertySymbol property => CreatePropertyStub(property, throwNotImplemented),
+                IMethodSymbol method => CreateMethodStub(method, emittingType, throwNotImplemented),
+                IPropertySymbol { IsIndexer: true } indexer => CreateIndexerStub(indexer, emittingType, throwNotImplemented),
+                IPropertySymbol property => CreatePropertyStub(property, emittingType, throwNotImplemented),
+                IEventSymbol evt => CreateEventStub(evt, emittingType),
                 _ => null
             };
 
@@ -213,16 +779,18 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
     /// </summary>
     internal static MethodDeclarationSyntax CreateMethodStub(
         IMethodSymbol method,
+        INamedTypeSymbol emittingType,
         bool throwNotImplemented = true)
     {
         var parameters = method.Parameters.Select(CreateParameter);
-        var body = RequiresThrowBody(method, throwNotImplemented)
-            ? CreateThrowNotImplementedBody()
+        var body = ThrowNotImplementedBodyHelpers.RequiresThrowBody(method, throwNotImplemented)
+            || NullableFlowAttributeHelpers.HasPostconditionAttributes(method, emittingType)
+            ? ThrowNotImplementedBodyHelpers.CreateThrowNotImplementedBody()
             : SyntaxGenerationHelper.CreateDefaultReturnBody(method.ReturnType);
         var methodDecl = SyntaxFactory.MethodDeclaration(
                 CreateMemberType(method.ReturnType, method.ReturnsByRef, method.ReturnsByRefReadonly),
                 method.Name)
-            .WithModifiers(CreateOverrideModifiers(method.DeclaredAccessibility))
+            .WithModifiers(CreateOverrideModifiers(method, emittingType))
             .WithParameterList(SyntaxFactory.ParameterList(SyntaxFactory.SeparatedList(parameters)))
             .WithBody(body);
 
@@ -230,9 +798,11 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         {
             methodDecl = methodDecl.WithTypeParameterList(
                 SyntaxFactory.TypeParameterList(
-                    SyntaxFactory.SeparatedList(method.TypeParameters.Select(tp => SyntaxFactory.TypeParameter(tp.Name)))));
+                    SyntaxFactory.SeparatedList(method.TypeParameters.Select(tp =>
+                        SyntaxFactory.TypeParameter(SyntaxGenerationHelper.EscapedIdentifier(tp.Name))))));
         }
 
+        methodDecl = NullableFlowAttributeHelpers.WithNullableFlowAttributes(methodDecl, method, emittingType);
         return methodDecl.NormalizeWhitespace();
     }
 
@@ -246,14 +816,16 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
     /// </summary>
     internal static PropertyDeclarationSyntax CreatePropertyStub(
         IPropertySymbol property,
+        INamedTypeSymbol emittingType,
         bool throwNotImplemented = true)
     {
-        return SyntaxFactory.PropertyDeclaration(
+        var propertyDecl = SyntaxFactory.PropertyDeclaration(
                 CreateMemberType(property.Type, property.ReturnsByRef, property.ReturnsByRefReadonly),
                 property.Name)
-            .WithModifiers(CreateOverrideModifiers(property.DeclaredAccessibility, property.IsRequired))
-            .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(CreateAccessors(property, throwNotImplemented))))
-            .NormalizeWhitespace();
+            .WithModifiers(CreateOverrideModifiers(property, emittingType, property.IsRequired))
+            .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(CreateAccessors(property, emittingType, throwNotImplemented))));
+        propertyDecl = NullableFlowAttributeHelpers.WithNullableFlowAttributes(propertyDecl, property, emittingType);
+        return propertyDecl.NormalizeWhitespace();
     }
 
     /// <summary>
@@ -262,28 +834,55 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
     /// </summary>
     internal static IndexerDeclarationSyntax CreateIndexerStub(
         IPropertySymbol indexer,
+        INamedTypeSymbol emittingType,
         bool throwNotImplemented = true)
     {
         var parameters = indexer.Parameters.Select(CreateParameter);
-        return SyntaxFactory.IndexerDeclaration(
+        var indexerDecl = SyntaxFactory.IndexerDeclaration(
                 CreateMemberType(indexer.Type, indexer.ReturnsByRef, indexer.ReturnsByRefReadonly))
-            .WithModifiers(CreateOverrideModifiers(indexer.DeclaredAccessibility, indexer.IsRequired))
+            .WithModifiers(CreateOverrideModifiers(indexer, emittingType, indexer.IsRequired))
             .WithParameterList(SyntaxFactory.BracketedParameterList(SyntaxFactory.SeparatedList(parameters)))
-            .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(CreateAccessors(indexer, throwNotImplemented))))
+            .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(CreateAccessors(indexer, emittingType, throwNotImplemented))));
+        indexerDecl = NullableFlowAttributeHelpers.WithNullableFlowAttributes(indexerDecl, indexer, emittingType);
+        return indexerDecl.NormalizeWhitespace();
+    }
+
+    /// <summary>
+    /// Creates an override event stub with empty add/remove accessors —
+    /// same body shape as <see cref="SyntaxGenerationHelper.CreateEventStub"/>,
+    /// plus <c>override</c> and the abstract member's accessibility.
+    /// Cross-assembly <c>protected internal</c> is emitted as
+    /// <c>protected</c> (CS0507).
+    /// </summary>
+    internal static EventDeclarationSyntax CreateEventStub(IEventSymbol evt, INamedTypeSymbol emittingType)
+    {
+        var addAccessor = SyntaxFactory.AccessorDeclaration(SyntaxKind.AddAccessorDeclaration)
+            .WithBody(SyntaxFactory.Block());
+        var removeAccessor = SyntaxFactory.AccessorDeclaration(SyntaxKind.RemoveAccessorDeclaration)
+            .WithBody(SyntaxFactory.Block());
+
+        return SyntaxFactory.EventDeclaration(
+                SyntaxFactory.ParseTypeName(evt.Type.ToDisplayString()).WithTrailingTrivia(SyntaxFactory.Space),
+                evt.Name)
+            .WithModifiers(CreateOverrideModifiers(evt, emittingType))
+            .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(new[] { addAccessor, removeAccessor })))
             .NormalizeWhitespace();
     }
 
     private static List<AccessorDeclarationSyntax> CreateAccessors(
         IPropertySymbol property,
+        INamedTypeSymbol emittingType,
         bool throwNotImplemented)
     {
         var accessors = new List<AccessorDeclarationSyntax>();
+        var propertyAccessibility = SyntaxGenerationHelper.OverrideAccessibility(property, emittingType);
 
         if (property.GetMethod != null)
         {
             accessors.Add(CreateAccessor(
                 property.GetMethod,
-                property.DeclaredAccessibility,
+                propertyAccessibility,
+                emittingType,
                 SyntaxKind.GetAccessorDeclaration,
                 throwNotImplemented));
         }
@@ -295,7 +894,8 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
                 : SyntaxKind.SetAccessorDeclaration;
             accessors.Add(CreateAccessor(
                 property.SetMethod,
-                property.DeclaredAccessibility,
+                propertyAccessibility,
+                emittingType,
                 kind,
                 throwNotImplemented));
         }
@@ -306,15 +906,18 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
     private static AccessorDeclarationSyntax CreateAccessor(
         IMethodSymbol accessor,
         Accessibility propertyAccessibility,
+        INamedTypeSymbol emittingType,
         SyntaxKind kind,
         bool throwNotImplemented)
     {
         BlockSyntax body;
         if (kind == SyntaxKind.GetAccessorDeclaration
-            ? RequiresThrowBody(accessor, throwNotImplemented)
+            ? ThrowNotImplementedBodyHelpers.RequiresThrowBody(accessor, throwNotImplemented)
+                || (accessor.AssociatedSymbol is IPropertySymbol owner
+                    && NullableFlowAttributeHelpers.HasGetterPostconditionAttributes(owner, emittingType))
             : throwNotImplemented)
         {
-            body = CreateThrowNotImplementedBody();
+            body = ThrowNotImplementedBodyHelpers.CreateThrowNotImplementedBody();
         }
         else if (kind == SyntaxKind.GetAccessorDeclaration)
         {
@@ -328,15 +931,14 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         var declaration = SyntaxFactory.AccessorDeclaration(kind)
             .WithBody(body);
 
-        var modifiers = CreateAccessorModifiers(accessor.DeclaredAccessibility, propertyAccessibility);
+        var modifiers = CreateAccessorModifiers(
+            SyntaxGenerationHelper.OverrideAccessibility(accessor, emittingType),
+            propertyAccessibility);
         if (modifiers.Count > 0)
             declaration = declaration.WithModifiers(modifiers);
 
         return declaration;
     }
-
-    private static bool RequiresThrowBody(IMethodSymbol method, bool throwNotImplemented)
-        => throwNotImplemented || method.ReturnsByRef || method.ReturnsByRefReadonly;
 
     private static SyntaxTokenList CreateAccessorModifiers(
         Accessibility accessorAccessibility,
@@ -374,39 +976,47 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         return inner.WithTrailingTrivia(SyntaxFactory.Space);
     }
 
-    internal static BlockSyntax CreateThrowNotImplementedBody()
-    {
-        return SyntaxFactory.Block(
-            SyntaxFactory.ThrowStatement(
-                SyntaxFactory.ObjectCreationExpression(
-                    SyntaxFactory.ParseTypeName("global::System.NotImplementedException"))
-                .WithArgumentList(SyntaxFactory.ArgumentList())));
-    }
-
     private static ParameterSyntax CreateParameter(IParameterSymbol parameter)
     {
-        var syntax = SyntaxFactory.Parameter(SyntaxFactory.Identifier(parameter.Name))
+        // EscapedIdentifier so a keyword param such as @class is emitted
+        // as @class, not class (CS1001). #1182
+        var syntax = SyntaxFactory.Parameter(SyntaxGenerationHelper.EscapedIdentifier(parameter.Name))
             .WithType(SyntaxFactory.ParseTypeName(parameter.Type.ToDisplayString()).WithTrailingTrivia(SyntaxFactory.Space));
 
-        var refKeyword = parameter.RefKind switch
-        {
-            RefKind.Ref => SyntaxKind.RefKeyword,
-            RefKind.Out => SyntaxKind.OutKeyword,
-            RefKind.In => SyntaxKind.InKeyword,
-            _ => SyntaxKind.None
-        };
+        var modifiers = SyntaxGenerationHelper.RefKindParameterModifiers(parameter.RefKind);
+        // scoped must survive or the override is CS8987 (#2404). params
+        // spans are implicitly scoped; `scoped params` is CS1001.
+        if (SyntaxGenerationHelper.EmitsScopedModifier(parameter) && !parameter.IsParams)
+            modifiers = modifiers.Insert(0, SyntaxFactory.Token(SyntaxKind.ScopedKeyword));
+        if (parameter.IsParams)
+            modifiers = modifiers.Add(SyntaxFactory.Token(SyntaxKind.ParamsKeyword));
+        if (modifiers.Count > 0)
+            syntax = syntax.WithModifiers(modifiers);
 
-        if (refKeyword == SyntaxKind.None)
-            return syntax;
+        syntax = NullableFlowAttributeHelpers.WithNullableFlowAttributes(syntax, parameter);
 
-        return syntax.WithModifiers(SyntaxFactory.TokenList(
-            SyntaxFactory.Token(refKeyword).WithTrailingTrivia(SyntaxFactory.Space)));
+        // Rebuild identifier defaults from ExplicitDefaultValue so a
+        // private base const (`int n = K`) does not become `= K` (CS0122).
+        // Shared with extract_interface (#1195).
+        if (SyntaxGenerationHelper.TryGetParameterDefault(parameter, out var defaultClause))
+            syntax = syntax.WithDefault(defaultClause);
+
+        return syntax;
     }
 
-    private static SyntaxTokenList CreateOverrideModifiers(Accessibility accessibility, bool isRequired = false)
+    /// <summary>
+    /// Override modifiers using the inherited accessibility, reduced for
+    /// CS0507 when <paramref name="member"/> is <c>protected internal</c>
+    /// and lives in another assembly.
+    /// </summary>
+    private static SyntaxTokenList CreateOverrideModifiers(
+        ISymbol member,
+        INamedTypeSymbol emittingType,
+        bool isRequired = false)
     {
         var tokens = new List<SyntaxToken>();
-        tokens.AddRange(ParseAccessibility(accessibility));
+        tokens.AddRange(ParseAccessibility(
+            SyntaxGenerationHelper.OverrideAccessibility(member, emittingType)));
         tokens.Add(SyntaxFactory.Token(SyntaxKind.OverrideKeyword).WithTrailingTrivia(SyntaxFactory.Space));
         if (isRequired)
             tokens.Add(SyntaxFactory.Token(SyntaxKind.RequiredKeyword).WithTrailingTrivia(SyntaxFactory.Space));
@@ -442,47 +1052,220 @@ public sealed class ImplementAbstractOperation : RefactoringOperationBase<Implem
         };
     }
 
-    private static TypeDeclarationSyntax AddMembers(
-        TypeDeclarationSyntax typeDeclaration,
-        List<MemberDeclarationSyntax> newMembers)
-    {
-        var members = typeDeclaration.Members.ToList();
+    /// <summary>
+    /// Finds a type by <paramref name="typeName"/>. Omitted
+    /// <paramref name="column"/> keeps today's typeName + optional
+    /// <paramref name="line"/> pick, including omitted-line
+    /// <c>BaseTypeDeclarationSyntax</c> <c>FirstOrDefault</c> (enum
+    /// participates; <c>DelegateDeclarationSyntax</c> does not) and
+    /// line-only exclusive-end coverage (<see cref="SpanCoverage.SpanCoversLine(FileLinePositionSpan, int)"/>).
+    /// Do not force column 1 when omitted. Do not change
+    /// omitted-line/omitted-column to <c>TypeDeclarationSyntax</c> /
+    /// <c>ClassDeclarationSyntax</c> FirstOrDefault. Do not add delegates
+    /// to the omitted-line set. Column without line keeps today's
+    /// first-match after the typeName filter (BaseTypeDeclarationSyntax
+    /// only) rather than substituting each candidate's own start line.
+    /// When column is set with line, picks the type whose identifier or
+    /// declaration span covers that 1-based column (same exclusive-end
+    /// coverage as <c>GeneratePropertyOperation.SpanCoversColumn</c> /
+    /// <c>GenerateOverridesOperation.SpanCoversColumn</c>). Prefer the
+    /// identifier hit, then the smallest containing type. Nested types,
+    /// enums, and <c>DelegateDeclarationSyntax</c> participate when line
+    /// is set so a covering enum or delegate still reaches
+    /// <c>InvalidSymbolKind</c> rather than retargeting a later class. Do
+    /// not require the declaration to start on <paramref name="line"/>
+    /// when column is set — a split declaration may put the identifier on
+    /// a continuation line. If column is set with line and nothing covers
+    /// that position, return null (TypeNotFound) rather than falling back
+    /// to first-match. An empty typeName candidate set also returns null
+    /// (<c>hadCandidates</c> false → SymbolNotFound). After
+    /// <see cref="RemoveExistingImplementationsHelpers.RemoveExistingImplementationsAcrossPartialsAsync"/>, recover
+    /// the selected type from the per-execution syntax annotation — do not
+    /// reuse a pre-rewrite SpanStart or line.
+    /// </summary>
+    internal static MemberDeclarationSyntax? FindTypeDeclaration(
+        SyntaxNode root,
+        string typeName,
+        int? line,
+        int? column = null) =>
+        FindTypeDeclaration(root, typeName, line, column, out _);
 
-        foreach (var member in newMembers)
+    /// <inheritdoc cref="FindTypeDeclaration(SyntaxNode, string, int?, int?)"/>
+    internal static MemberDeclarationSyntax? FindTypeDeclaration(
+        SyntaxNode root,
+        string typeName,
+        int? line,
+        int? column,
+        out bool hadCandidates)
+    {
+        var typeCandidates = root.DescendantNodes()
+            .OfType<BaseTypeDeclarationSyntax>()
+            .Where(t => t.Identifier.Text == typeName)
+            .ToList();
+
+        // Line set (including column+line) also includes
+        // DelegateDeclarationSyntax so a covering delegate reaches
+        // InvalidSymbolKind rather than retargeting a later class.
+        // Omitted-line / column-without-line stay BaseType only.
+        var includeDelegates = line.HasValue;
+        var lineCandidates = typeCandidates
+            .Cast<MemberDeclarationSyntax>()
+            .Concat(includeDelegates
+                ? root.DescendantNodes()
+                    .OfType<DelegateDeclarationSyntax>()
+                    .Where(d => d.Identifier.Text == typeName)
+                : Enumerable.Empty<MemberDeclarationSyntax>())
+            .ToList();
+
+        // Empty typeName set is today's missing-name (hadCandidates
+        // false). When line is set, a delegate-only name is present.
+        hadCandidates = includeDelegates
+            ? lineCandidates.Count > 0
+            : typeCandidates.Count > 0;
+
+        // Column without line is not a source position: substituting each
+        // candidate's own start line would match every equally-aligned
+        // same-name type and could silently pick the shortest. Keep
+        // today's FirstOrDefault after the typeName filter
+        // (BaseTypeDeclarationSyntax only).
+        if (column.HasValue && !line.HasValue)
+            return typeCandidates.FirstOrDefault();
+
+        if (column.HasValue)
         {
-            members.Add(member
-                .WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed, SyntaxFactory.CarriageReturnLineFeed)
-                .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed));
+            // Do not require the declaration to start on `line` — a split
+            // type's identifier may live on a continuation line whose
+            // declaration span still covers that column. Prefer the
+            // identifier hit, then the smallest containing type (nested
+            // over outer). Include enum and delegate candidates so a
+            // covering delegate still reaches InvalidSymbolKind. Do not
+            // silently pick the first when a covering node exists
+            // elsewhere — scan every candidate. If nothing covers this
+            // position, keep today's not-found (null) rather than
+            // inventing a first-match.
+            return lineCandidates
+                .Where(t => TypeCoverage.TypeCoversColumn(t, line!.Value, column.Value))
+                .OrderBy(t => TypeCoverage.IdentifierCoversColumn(t, line!.Value, column.Value) ? 0 : 1)
+                .ThenBy(t => t.Span.Length)
+                .FirstOrDefault();
         }
 
-        return typeDeclaration.WithMembers(SyntaxFactory.List(members));
+        if (!line.HasValue)
+            return typeCandidates.FirstOrDefault();
+
+        // Line set: include DelegateDeclarationSyntax in the covering-line
+        // set. Do not require the declaration to start on `line` — a split
+        // type's identifier may live on a continuation line whose
+        // declaration span still covers that line. Prefer the identifier
+        // hit, then the smallest containing type (nested over outer).
+        // Include enum and delegate candidates. Do not silently pick the
+        // first when a covering node exists elsewhere — scan every
+        // candidate. If nothing covers this line, keep today's
+        // BaseTypeDeclarationSyntax first-match rather than inventing a
+        // not-found (delegates stay out of that omitted-line fallback).
+        if (lineCandidates.Count == 0)
+            return null;
+
+        return lineCandidates
+            .Where(t => TypeCoverage.TypeCoversLine(t, line.Value))
+            .OrderBy(t => TypeCoverage.IdentifierCoversLine(t, line.Value) ? 0 : 1)
+            .ThenBy(t => t.Span.Length)
+            .FirstOrDefault()
+            ?? typeCandidates.FirstOrDefault();
     }
 
-    private static RefactoringResult CreatePreviewResult(
+    /// <summary>
+    /// Creates a preview result describing generate vs replace.
+    /// When an existing member lives in another partial, also includes a
+    /// Modify pending change per distinct declaring file with that member
+    /// as <c>BeforeSnippet</c> — same as implement_interface /
+    /// generate_property replaceExisting preview.
+    /// </summary>
+    private static async Task<RefactoringResult> CreatePreviewResultAsync(
         Guid operationId,
         ImplementAbstractParams @params,
-        List<ISymbol> members,
-        List<MemberDeclarationSyntax> implementations)
+        List<ISymbol> membersToGenerate,
+        List<ISymbol> membersToReplace,
+        List<MemberDeclarationSyntax> implementations,
+        Dictionary<ISymbol, ISymbol> replacements,
+        Solution solution,
+        CancellationToken cancellationToken)
     {
-        var memberNames = string.Join(", ", members.Select(m => m.Name));
-        var implCode = string.Join("\n\n",
-            implementations.Select(i => i.NormalizeWhitespace().ToFullString()));
+        var selectedMembers = membersToGenerate.Concat(membersToReplace).ToList();
         var throwNote = @params.ThrowNotImplemented
             ? "stubs will throw NotImplementedException"
             : "stubs will not throw";
+        var description = membersToReplace.Count > 0 || @params.ReplaceExisting
+            ? $"{BuildPreviewDescription(membersToGenerate, membersToReplace)} ({throwNote})"
+            : $"Implement abstract members on '{@params.TypeName}': {string.Join(", ", selectedMembers.Select(m => m.Name))} ({throwNote})";
+        var implCode = string.Join("\n\n",
+            implementations.Select(i => i.NormalizeWhitespace().ToFullString()));
 
         var pendingChanges = new List<PendingChange>
         {
             new()
             {
-                File = @params.SourceFile,
+                File = @params.SourceFile!,
                 ChangeType = ChangeKind.Modify,
-                Description = $"Implement abstract members on '{@params.TypeName}': {memberNames} ({throwNote})",
-                BeforeSnippet = $"// End of type '{@params.TypeName}'",
+                Description = description,
+                BeforeSnippet = membersToReplace.Count > 0
+                    ? $"// Type '{@params.TypeName}' (replacing existing abstract members)"
+                    : $"// End of type '{@params.TypeName}'",
                 AfterSnippet = implCode
             }
         };
 
+        if (replacements.Count > 0)
+        {
+            var sourcePath = PathResolver.NormalizePath(@params.SourceFile!);
+            var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var existing in replacements.Values)
+            {
+                foreach (var reference in existing.DeclaringSyntaxReferences)
+                {
+                    var syntax = await reference.GetSyntaxAsync(cancellationToken);
+                    var memberSyntax = RemovableMemberHelpers.AsRemovableMember(syntax);
+                    if (memberSyntax == null)
+                        continue;
+
+                    var declaringDocument = solution.GetDocument(syntax.SyntaxTree);
+                    var filePath = declaringDocument?.FilePath ?? syntax.SyntaxTree.FilePath;
+                    if (string.IsNullOrWhiteSpace(filePath))
+                        continue;
+
+                    var normalized = PathResolver.NormalizePath(filePath);
+                    if (!seenFiles.Add(normalized))
+                        continue;
+                    if (string.Equals(normalized, sourcePath, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    pendingChanges.Add(new PendingChange
+                    {
+                        File = filePath,
+                        ChangeType = ChangeKind.Modify,
+                        Description = $"Remove existing {MemberDisplayHelpers.DescribeMemberKind(existing)} '{existing.Name}' from {@params.TypeName}",
+                        BeforeSnippet = memberSyntax.NormalizeWhitespace().ToFullString(),
+                        AfterSnippet = $"// {MemberDisplayHelpers.DescribeMemberKind(existing)} removed"
+                    });
+                }
+            }
+        }
+
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
     }
+
+    internal static string BuildPreviewDescription(
+        IReadOnlyList<ISymbol> membersToGenerate,
+        IReadOnlyList<ISymbol> membersToReplace)
+    {
+        var generated = string.Join(", ", membersToGenerate.Select(m => m.Name));
+        var replaced = string.Join(", ", membersToReplace.Select(m => m.Name));
+
+        if (membersToReplace.Count == 0)
+            return $"Generate abstract members: {generated}";
+        if (membersToGenerate.Count == 0)
+            return $"Replace existing abstract members: {replaced}";
+        return $"Generate abstract members: {generated}; replace existing abstract members: {replaced}";
+    }
+
 }

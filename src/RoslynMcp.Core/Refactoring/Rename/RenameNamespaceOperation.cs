@@ -5,11 +5,14 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Rename;
+using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Refactoring.Rename;
@@ -17,6 +20,9 @@ namespace RoslynMcp.Core.Refactoring.Rename;
 /// <summary>
 /// Renames a namespace across the solution, updating declarations,
 /// using directives, and qualified name references.
+/// Optional <c>allFiles</c> walks every C# document (or the optional single
+/// <c>sourceFile</c>) and renames every eligible top-level namespace declaration
+/// to <c>newName</c>, skipping ineligible declarations rather than throwing.
 /// </summary>
 public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNamespaceParams>
 {
@@ -40,36 +46,8 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
     /// </summary>
     internal static void Validate(RenameNamespaceParams @params)
     {
-        if (string.IsNullOrWhiteSpace(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
-
-        if (string.IsNullOrWhiteSpace(@params.NamespaceName))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "namespaceName is required.");
-
         if (string.IsNullOrWhiteSpace(@params.NewName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "newName is required.");
-
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
-
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
-
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
-
-        if (@params.Line.HasValue && @params.Line.Value < 1)
-            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "line must be >= 1.");
-
-        if (@params.Column.HasValue && @params.Column.Value < 1)
-            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
-
-        if (!IsValidNamespaceName(@params.NamespaceName))
-        {
-            throw new RefactoringException(
-                ErrorCodes.InvalidNamespace,
-                $"'{@params.NamespaceName}' is not a valid namespace name.");
-        }
 
         if (!IsValidNamespaceName(@params.NewName))
         {
@@ -88,7 +66,50 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
             }
         }
 
-        if (string.Equals(@params.NamespaceName.Trim(), @params.NewName.Trim(), StringComparison.Ordinal))
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.NamespaceName) ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with namespaceName, line, or column.");
+            }
+
+            // Optional sourceFile still must be an absolute .cs path when set
+            // (RemoveParameter / MoveTypeToNamespace allFiles).
+            if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+                SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(@params.SourceFile))
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
+
+        if (string.IsNullOrWhiteSpace(@params.NamespaceName))
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "namespaceName is required.");
+
+        SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+        if (!File.Exists(@params.SourceFile!))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "line must be >= 1.");
+
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
+
+        if (!IsValidNamespaceName(@params.NamespaceName!))
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidNamespace,
+                $"'{@params.NamespaceName}' is not a valid namespace name.");
+        }
+
+        if (string.Equals(@params.NamespaceName!.Trim(), @params.NewName.Trim(), StringComparison.Ordinal))
         {
             throw new RefactoringException(
                 ErrorCodes.SameLocation,
@@ -96,38 +117,12 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         }
     }
 
+
     /// <summary>
     /// True when <paramref name="name"/> is a dotted sequence of C# identifiers.
     /// </summary>
     internal static bool IsValidNamespaceName(string name) =>
         !string.IsNullOrWhiteSpace(name) && NamespacePattern.IsMatch(name.Trim());
-
-    /// <summary>
-    /// Rejects documents that cannot receive source edits.
-    /// </summary>
-    internal static void ValidateDocumentIsEditable(Document document, Microsoft.CodeAnalysis.Workspace workspace)
-    {
-        if (document is SourceGeneratedDocument)
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (source-generated).");
-        }
-
-        if (string.IsNullOrWhiteSpace(document.FilePath) || !File.Exists(document.FilePath))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable.");
-        }
-
-        if (!workspace.CanApplyChange(ApplyChangesKind.ChangeDocument))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (workspace cannot apply changes).");
-        }
-    }
 
     /// <inheritdoc />
     protected override async Task<RefactoringResult> ExecuteCoreAsync(
@@ -135,8 +130,11 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         RenameNamespaceParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
-        ValidateDocumentIsEditable(document, Context.Workspace);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var document = GetDocumentOrThrow(@params.SourceFile!);
+        DocumentEditableHelpers.ValidateDocumentIsEditable(document, Context.Workspace);
 
         var namespaceSymbol = await FindNamespaceAsync(document, @params, cancellationToken);
         var oldFullName = GetFullName(namespaceSymbol);
@@ -155,10 +153,12 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         ValidateNoNameConflict(namespaceSymbol, newFullName, compilation);
 
         var references = await ReferenceTracker.FindAllReferencesAsync(namespaceSymbol, cancellationToken);
-        var newSolution = await ComputeRenamedSolutionAsync(
+        var (newSolution, inactiveReferenceCount) = await ComputeRenamedSolutionAsync(
             namespaceSymbol,
             oldFullName,
             newFullName,
+            @params.RenameInComments,
+            @params.RenameInStrings,
             cancellationToken);
 
         ValidateChangedDocumentsAreEditable(Context.Solution, newSolution);
@@ -206,8 +206,462 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
                 FilesDeleted = filesDeleted
             },
             CreateSymbolInfo(namespaceSymbol, oldFullName, newFullName, resultSourceFile),
-            references.TotalReferenceCount,
+            // Inactive #if/#else rewrites are invisible to FindReferences (#2941).
+            references.TotalReferenceCount + inactiveReferenceCount,
             0);
+    }
+
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>RemoveParameterOperation.ExecuteAllFilesAsync</c>)
+    /// and renames every eligible top-level <see cref="BaseNamespaceDeclarationSyntax"/>
+    /// to <paramref name="params"/>.NewName. Optional <c>sourceFile</c> limits
+    /// via <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>.
+    /// Linked multi-project views of
+    /// the same path are skipped rather than coalescing (same contract as
+    /// <c>SafeDeleteOperation.ExecuteAllFilesAsync</c> / remove_parameter allFiles).
+    /// Namespaces already at <c>newName</c>, name-conflict cases, uneditable /
+    /// source-generated docs, and otherwise inapplicable declarations are skipped
+    /// rather than failing the walk. Deterministic <c>SpanStart</c> order within
+    /// a file. The document-group walk repeats until a full pass makes no progress.
+    /// When every file is a no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        RenameNamespaceParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var newFullName = @params.NewName.Trim();
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var documentGroups = AllFilesDocumentHelpers.GroupByLinkedPath(allDocuments);
+        // Full-solution multi-view counts (independent of optional sourceFile)
+        // so solution-wide rename cannot coalesce onto a linked multi-view path.
+        var linkedPathCounts = AllFilesDocumentHelpers.BuildLinkedPathCounts(originalSolution);
+        // Key by project + full name so same-named namespaces in unrelated
+        // compilations are each renamed once (Codex).
+        var renamedKeys = new HashSet<(ProjectId ProjectId, string FullName)>();
+        var folderPlans = new List<FolderMovePlan>();
+        var claimedFolderPaths = new List<string>();
+        var changedCountByDoc = new Dictionary<DocumentId, int>();
+
+        bool madeProgress;
+        do
+        {
+            madeProgress = false;
+
+            foreach (var linkedDocuments in documentGroups)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (linkedDocuments.Count > 1)
+                    continue;
+
+                var primary = linkedDocuments.FirstOrDefault(d =>
+                    d is not SourceGeneratedDocument &&
+                    DocumentEditableHelpers.IsDocumentEditable(d, Context.Workspace));
+                if (primary == null)
+                    continue;
+
+                while (true)
+                {
+                    Context.UpdateSolution(currentSolution);
+
+                    var currentDocument = currentSolution.GetDocument(primary.Id);
+                    if (currentDocument == null ||
+                        currentDocument is SourceGeneratedDocument ||
+                        !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    {
+                        break;
+                    }
+
+                    var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                    var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                    if (root == null || semanticModel == null)
+                        break;
+
+                    Solution? updated = null;
+                    FolderMovePlan? folderPlan = null;
+                    foreach (var namespaceDecl in CollectTopLevelNamespaces(root))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        try
+                        {
+                            (updated, folderPlan) = await TryRenameOneAsync(
+                                currentDocument,
+                                semanticModel,
+                                namespaceDecl,
+                                newFullName,
+                                @params.UpdateFolders,
+                                @params.RenameInComments,
+                                @params.RenameInStrings,
+                                renamedKeys,
+                                claimedFolderPaths,
+                                linkedPathCounts,
+                                cancellationToken);
+                        }
+                        catch (RefactoringException)
+                        {
+                            updated = null;
+                            folderPlan = null;
+                        }
+
+                        if (updated != null)
+                            break;
+                    }
+
+                    if (updated == null)
+                        break;
+
+                    var beforeSolution = currentSolution;
+                    currentSolution = await AllFilesDocumentHelpers.CoalesceLinkedDocumentTextAsync(
+                        beforeSolution,
+                        updated,
+                        Context.Workspace,
+                        cancellationToken);
+                    Context.UpdateSolution(currentSolution);
+
+                    if (folderPlan != null)
+                    {
+                        folderPlans.Add(folderPlan);
+                        foreach (var folder in folderPlan.Folders)
+                        {
+                            claimedFolderPaths.Add(folder.SourceFolder);
+                            claimedFolderPaths.Add(folder.DestinationFolder);
+                        }
+                    }
+
+                    changedCountByDoc[primary.Id] =
+                        changedCountByDoc.GetValueOrDefault(primary.Id) + 1;
+                    madeProgress = true;
+                }
+            }
+        } while (madeProgress);
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+        var previewedPaths = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var pathKey = PathResolver.GetPathComparisonKey(originalDocument.FilePath!);
+                if (!previewedPaths.Add(pathKey))
+                    continue;
+
+                var changedCount = changedCountByDoc.GetValueOrDefault(document.Id);
+                if (changedCount == 0)
+                {
+                    foreach (var linkedId in documentsToCompare
+                        .Where(d => d.FilePath != null &&
+                                    PathResolver.GetPathComparisonKey(d.FilePath!) == pathKey)
+                        .Select(d => d.Id))
+                    {
+                        changedCount = Math.Max(changedCount, changedCountByDoc.GetValueOrDefault(linkedId));
+                    }
+                }
+
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = changedCount > 0
+                        ? BuildAllFilesDescription(changedCount, newFullName)
+                        : $"Rename namespace to '{newFullName}'"
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+        {
+            foreach (var plan in folderPlans)
+            {
+                foreach (var folder in plan.Folders)
+                {
+                    allPendingChanges.Add(new PendingChange
+                    {
+                        File = folder.SourceFolder,
+                        ChangeType = ChangeKind.Delete,
+                        Description = $"Move folder to match namespace '{newFullName}'"
+                    });
+                    allPendingChanges.Add(new PendingChange
+                    {
+                        File = folder.DestinationFolder,
+                        ChangeType = ChangeKind.Create,
+                        Description = $"Move '{folder.SourceFolder}' to '{folder.DestinationFolder}'"
+                    });
+                }
+
+                foreach (var projectPath in plan.ProjectTexts.Keys)
+                {
+                    allPendingChanges.Add(new PendingChange
+                    {
+                        File = projectPath,
+                        ChangeType = ChangeKind.Modify,
+                        Description = "Update explicit Compile items to the moved folder"
+                    });
+                }
+            }
+
+            Context.UpdateSolution(originalSolution);
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+        }
+
+        Context.UpdateSolution(originalSolution);
+
+        if (!anyChanged && folderPlans.Count == 0)
+        {
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+                null, 0, 0);
+        }
+
+        var filesModified = new List<string>();
+        var filesCreated = new List<string>();
+        var filesDeleted = new List<string>();
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            filesModified.AddRange(commitResult.FilesModified);
+            filesCreated.AddRange(commitResult.FilesCreated);
+            filesDeleted.AddRange(commitResult.FilesDeleted);
+        }
+
+        foreach (var folderPlan in folderPlans)
+        {
+            ApplyFolderMoves(folderPlan);
+            Context.UpdateSolution(ApplyDocumentPathUpdates(Context.Solution, folderPlan));
+
+            filesModified = filesModified.Select(path => RemapCommittedPath(path, folderPlan)).ToList();
+            foreach (var file in folderPlan.Files)
+            {
+                filesCreated.Add(file.DestinationFile);
+                filesDeleted.Add(file.SourceFile);
+            }
+        }
+
+        // Compose project-file rewrites from the original XML across every
+        // accepted plan so later plans cannot overwrite earlier Compile
+        // remaps (Codex).
+        if (folderPlans.Count > 0)
+        {
+            var composedProjectTexts = ComposeFolderPlanProjectTexts(folderPlans);
+            WriteProjectUpdates(composedProjectTexts);
+            filesModified.AddRange(composedProjectTexts.Keys);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges
+            {
+                FilesModified = filesModified,
+                FilesCreated = filesCreated,
+                FilesDeleted = filesDeleted
+            },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that renamed
+    /// <paramref name="changedCount"/> namespace declarations to
+    /// <paramref name="newFullName"/>.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int changedCount, string newFullName) =>
+        changedCount == 1
+            ? $"Rename namespace to '{newFullName}'"
+            : $"Rename {changedCount} namespaces to '{newFullName}'";
+
+    /// <summary>
+    /// Top-level namespace declarations in a file (file-scoped or block).
+    /// Nested namespace declarations are ignored so bulk does not rename
+    /// child segments independently of their outer declaration.
+    /// </summary>
+    internal static IReadOnlyList<BaseNamespaceDeclarationSyntax> CollectTopLevelNamespaces(SyntaxNode root) =>
+        root.ChildNodes()
+            .OfType<BaseNamespaceDeclarationSyntax>()
+            .OrderBy(n => n.SpanStart)
+            .ThenBy(n => n.Span.Length)
+            .ToList();
+
+    private async Task<(Solution? Solution, FolderMovePlan? FolderPlan)> TryRenameOneAsync(
+        Document document,
+        SemanticModel semanticModel,
+        BaseNamespaceDeclarationSyntax namespaceDecl,
+        string newFullName,
+        bool updateFolders,
+        bool renameInComments,
+        bool renameInStrings,
+        HashSet<(ProjectId ProjectId, string FullName)> renamedKeys,
+        List<string> claimedFolderPaths,
+        IReadOnlyDictionary<string, int> linkedPathCounts,
+        CancellationToken cancellationToken)
+    {
+        if (semanticModel.GetDeclaredSymbol(namespaceDecl, cancellationToken) is not INamespaceSymbol namespaceSymbol)
+            return (null, null);
+
+        if (namespaceSymbol.IsGlobalNamespace)
+            return (null, null);
+
+        var oldFullName = GetFullName(namespaceSymbol);
+        if (string.IsNullOrEmpty(oldFullName))
+            return (null, null);
+
+        var renameKey = (document.Project.Id, oldFullName);
+        if (renamedKeys.Contains(renameKey))
+            return (null, null);
+
+        if (string.Equals(oldFullName, newFullName, StringComparison.Ordinal))
+            return (null, null);
+
+        var compilation = await document.Project.GetCompilationAsync(cancellationToken);
+        if (compilation == null)
+            return (null, null);
+
+        ValidateNoNameConflict(namespaceSymbol, newFullName, compilation);
+
+        var beforeSolution = document.Project.Solution;
+        var (newSolution, _) = await ComputeRenamedSolutionAsync(
+            namespaceSymbol,
+            oldFullName,
+            newFullName,
+            renameInComments,
+            renameInStrings,
+            cancellationToken);
+
+        // Renamer may rewrite references on linked multi-view paths; coalesce
+        // would then copy onto siblings. Skip-not-throw (Copilot / remove_parameter).
+        if (AllFilesDocumentHelpers.ChangedDocumentsTouchLinkedMultiView(beforeSolution, newSolution, linkedPathCounts))
+            return (null, null);
+
+        ValidateChangedDocumentsAreEditable(Context.Solution, newSolution);
+
+        FolderMovePlan? folderPlan = null;
+        if (updateFolders)
+        {
+            try
+            {
+                // Plan against the pre-rename document path / solution so folder
+                // matching still sees the old namespace segments on disk.
+                folderPlan = PlanFolderMoves(
+                    document,
+                    oldFullName,
+                    newFullName,
+                    Context.Solution,
+                    Context.Workspace);
+
+                // Skip when any source/destination overlaps a previously claimed
+                // folder tree (not only equal destinations) so applying one plan
+                // cannot invalidate another (Codex).
+                if (FolderPlanOverlapsClaimed(folderPlan, claimedFolderPaths))
+                    folderPlan = null;
+            }
+            catch (RefactoringException)
+            {
+                folderPlan = null;
+            }
+        }
+
+        renamedKeys.Add(renameKey);
+        return (newSolution, folderPlan);
+    }
+
+    /// <summary>
+    /// True when any folder in <paramref name="plan"/> shares a path tree with
+    /// a previously claimed source or destination folder.
+    /// </summary>
+    private static bool FolderPlanOverlapsClaimed(
+        FolderMovePlan plan,
+        IReadOnlyList<string> claimedFolderPaths)
+    {
+        foreach (var folder in plan.Folders)
+        {
+            foreach (var claimed in claimedFolderPaths)
+            {
+                if (FoldersOverlap(folder.SourceFolder, claimed) ||
+                    FoldersOverlap(folder.DestinationFolder, claimed))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="left"/> and <paramref name="right"/> refer to
+    /// the same directory or one is nested under the other.
+    /// </summary>
+    internal static bool FoldersOverlap(string left, string right) =>
+        ReferToSameDirectory(left, right) ||
+        IsUnderOrEqual(left, right) ||
+        IsUnderOrEqual(right, left);
+
+    /// <summary>
+    /// Rebuilds project XML remaps from the original on-disk texts for every
+    /// accepted folder plan so Compile updates compose instead of overwrite.
+    /// </summary>
+    private static IReadOnlyDictionary<string, string> ComposeFolderPlanProjectTexts(
+        IReadOnlyList<FolderMovePlan> plans)
+    {
+        var compileMoves = plans
+            .SelectMany(plan => plan.Files)
+            .Select(file => (file.SourceFile, file.DestinationFile))
+            .ToList();
+        var folderPairs = plans
+            .SelectMany(plan => plan.Folders)
+            .Select(folder => (folder.SourceFolder, folder.DestinationFolder))
+            .ToList();
+
+        var projectPaths = plans
+            .SelectMany(plan => plan.ProjectTexts.Keys)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var composed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var projectPath in projectPaths)
+        {
+            if (!File.Exists(projectPath))
+                continue;
+
+            var projectDirectory = Path.GetDirectoryName(projectPath);
+            if (string.IsNullOrEmpty(projectDirectory))
+                continue;
+
+            var original = File.ReadAllText(projectPath);
+            var updated = UpdateExplicitCompileItemsForMoves(
+                original,
+                projectDirectory,
+                compileMoves,
+                folderPairs);
+            if (!string.Equals(original, updated, StringComparison.Ordinal))
+                composed[projectPath] = updated;
+        }
+
+        return composed;
     }
 
     /// <summary>
@@ -224,9 +678,39 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var requested = @params.NamespaceName.Trim();
+        return FindNamespace(
+            root,
+            semanticModel,
+            @params.NamespaceName!,
+            @params.Line,
+            @params.Column,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Resolves the namespace in <paramref name="root"/> that matches
+    /// <paramref name="namespaceName"/>. Omitted <paramref name="column"/>
+    /// keeps today's namespaceName + optional line covering-span pick
+    /// exactly (do not force column 1; do not rewrite line-only to
+    /// covering-span). <paramref name="column"/> without
+    /// <paramref name="line"/> keeps today's omitted-line path — do not
+    /// invent column-only disambiguation across lines. When both are set,
+    /// picks the smallest namespace whose matching name segment or
+    /// declaration span covers that 1-based column (that candidate's
+    /// identifier preferred, then smallest covering declaration, then
+    /// the declared symbol of that declaration).
+    /// </summary>
+    internal static INamespaceSymbol FindNamespace(
+        SyntaxNode root,
+        SemanticModel semanticModel,
+        string namespaceName,
+        int? line,
+        int? column,
+        CancellationToken cancellationToken = default)
+    {
+        var requested = namespaceName.Trim();
         var declarations = root.DescendantNodes().OfType<BaseNamespaceDeclarationSyntax>().ToList();
-        var matches = new List<(INamespaceSymbol Symbol, BaseNamespaceDeclarationSyntax Declaration)>();
+        var matches = new List<(INamespaceSymbol Symbol, BaseNamespaceDeclarationSyntax Declaration, INamespaceSymbol Declared)>();
 
         foreach (var declaration in declarations)
         {
@@ -236,7 +720,7 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
             foreach (var candidate in EnumerateNamespaceChain(declared))
             {
                 if (NamespaceMatches(candidate, declaration, requested, declared))
-                    matches.Add((candidate, declaration));
+                    matches.Add((candidate, declaration, declared));
             }
         }
 
@@ -244,10 +728,49 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
             .DistinctBy(m => (GetFullName(m.Symbol), m.Declaration.SpanStart))
             .ToList();
 
-        if (@params.Line.HasValue)
+        // Column without Line is not a source position: do not invent
+        // column-only cross-line disambiguation or substitute each
+        // candidate's own start line.
+        if (line.HasValue)
         {
+            if (column.HasValue)
+            {
+                // Exclusive-end covering-span: prefer the name segment
+                // that corresponds to this candidate (not the whole
+                // qualified name), then the smallest covering
+                // declaration, then the declared symbol of that
+                // declaration (chain ancestors of the same node lose).
+                // A repeated segment such as Foo.Bar.Foo must not treat
+                // both Foos as a name hit.
+                var covering = matches
+                    .Select(m => (
+                        m.Symbol,
+                        m.Declared,
+                        m.Declaration,
+                        NameHit: NameCoversColumn(m.Symbol, m.Declared, m.Declaration, line.Value, column.Value),
+                        DeclarationHit: SpanCoverage.SpanCoversColumn(
+                            m.Declaration.GetLocation().GetLineSpan(), line.Value, column.Value)))
+                    .Where(m => m.NameHit || m.DeclarationHit)
+                    .OrderBy(m => m.NameHit ? 0 : 1)
+                    .ThenBy(m => m.Declaration.Span.Length)
+                    .ThenBy(m => SymbolEqualityComparer.Default.Equals(m.Symbol, m.Declared) ? 0 : 1)
+                    .ToList();
+
+                if (covering.Count == 0)
+                {
+                    throw new RefactoringException(
+                        ErrorCodes.SymbolNotFound,
+                        $"No namespace named '{requested}' found at line {line}.");
+                }
+
+                return covering[0].Symbol;
+            }
+
+            // Omitted column keeps today's namespaceName + optional line
+            // pick exactly. SpanCoversLine without a column is multi-line
+            // declaration coverage — do not force column 1.
             var atLocation = matches
-                .Where(m => SpanCoversLine(m.Declaration.GetLocation().GetLineSpan(), @params.Line.Value, @params.Column))
+                .Where(m => SpanCoverage.SpanCoversLine(m.Declaration.GetLocation().GetLineSpan(), line.Value, column: null))
                 .ToList();
 
             if (atLocation.Count == 1)
@@ -257,7 +780,7 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
             {
                 throw new RefactoringException(
                     ErrorCodes.SymbolNotFound,
-                    $"No namespace named '{requested}' found at line {@params.Line}.");
+                    $"No namespace named '{requested}' found at line {line}.");
             }
 
             var distinct = atLocation.Select(m => GetFullName(m.Symbol)).Distinct(StringComparer.Ordinal).ToList();
@@ -266,7 +789,7 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
 
             throw new RefactoringException(
                 ErrorCodes.SymbolAmbiguous,
-                $"Multiple namespaces named '{requested}' found at line {@params.Line}. Provide column.");
+                $"Multiple namespaces named '{requested}' found at line {line}. Provide column.");
         }
 
         if (matches.Count == 0)
@@ -412,23 +935,76 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         return current;
     }
 
-    internal static bool SpanCoversLine(FileLinePositionSpan span, int line, int? column)
+    /// <summary>
+    /// True when the identifier token for <paramref name="candidate"/> in
+    /// <paramref name="declaration"/>'s name covers the column. Walks from
+    /// the declared (rightmost) identifier up through containing segments
+    /// so <c>namespace Foo.Bar.Foo</c> maps the first <c>Foo</c> to the
+    /// ancestor and the last <c>Foo</c> to the declared namespace.
+    /// </summary>
+    private static bool NameCoversColumn(
+        INamespaceSymbol candidate,
+        INamespaceSymbol declared,
+        BaseNamespaceDeclarationSyntax declaration,
+        int line,
+        int column)
     {
-        var startLine = span.StartLinePosition.Line + 1;
-        var endLine = span.EndLinePosition.Line + 1;
-        if (line < startLine || line > endLine)
-            return false;
+        var token = FindNameToken(candidate, declared, declaration);
+        return token.HasValue
+               && SpanCoverage.SpanCoversColumn(token.Value.GetLocation().GetLineSpan(), line, column);
+    }
 
-        if (!column.HasValue)
-            return true;
+    private static SyntaxToken? FindNameToken(
+        INamespaceSymbol candidate,
+        INamespaceSymbol declared,
+        BaseNamespaceDeclarationSyntax declaration)
+    {
+        var identifiers = GetNameIdentifiers(declaration.Name);
+        if (identifiers.Count == 0)
+            return null;
 
-        var startCol = span.StartLinePosition.Character + 1;
-        var endCol = span.EndLinePosition.Character + 1;
-        if (line == startLine && column.Value < startCol)
-            return false;
-        if (line == endLine && column.Value > endCol)
-            return false;
-        return true;
+        var current = declared;
+        for (var i = identifiers.Count - 1; i >= 0; i--)
+        {
+            if (current is null || current.IsGlobalNamespace)
+                return null;
+
+            if (SymbolEqualityComparer.Default.Equals(current, candidate))
+            {
+                if (!string.Equals(identifiers[i].Text, candidate.Name, StringComparison.Ordinal))
+                    return null;
+                return identifiers[i];
+            }
+
+            current = current.ContainingNamespace;
+        }
+
+        return null;
+    }
+
+    private static List<SyntaxToken> GetNameIdentifiers(NameSyntax name)
+    {
+        var tokens = new List<SyntaxToken>();
+        CollectNameIdentifiers(name, tokens);
+        return tokens;
+    }
+
+    private static void CollectNameIdentifiers(NameSyntax name, List<SyntaxToken> tokens)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier:
+                tokens.Add(identifier.Identifier);
+                break;
+            case QualifiedNameSyntax qualified:
+                CollectNameIdentifiers(qualified.Left, tokens);
+                tokens.Add(qualified.Right.Identifier);
+                break;
+            default:
+                foreach (var identifier in name.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+                    tokens.Add(identifier.Identifier);
+                break;
+        }
     }
 
     private static IEnumerable<INamespaceSymbol> EnumerateNamespaceChain(INamespaceSymbol symbol)
@@ -522,29 +1098,329 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         return current;
     }
 
-    private async Task<Solution> ComputeRenamedSolutionAsync(
+    private async Task<(Solution Solution, int InactiveReferenceCount)> ComputeRenamedSolutionAsync(
         INamespaceSymbol namespaceSymbol,
         string oldFullName,
         string newFullName,
+        bool renameInComments,
+        bool renameInStrings,
         CancellationToken cancellationToken)
     {
+        Solution solution;
         if (IsLastSegmentRename(oldFullName, newFullName))
         {
             var options = new SymbolRenameOptions(
                 RenameOverloads: false,
-                RenameInStrings: false,
-                RenameInComments: false,
+                RenameInStrings: renameInStrings,
+                RenameInComments: renameInComments,
                 RenameFile: false);
 
-            return await Renamer.RenameSymbolAsync(
+            solution = await Renamer.RenameSymbolAsync(
                 Context.Solution,
                 namespaceSymbol,
                 options,
                 GetLastSegment(newFullName),
                 cancellationToken);
         }
+        else
+        {
+            solution = await RewriteFullNamespaceAsync(namespaceSymbol, oldFullName, newFullName, cancellationToken);
+        }
 
-        return await RewriteFullNamespaceAsync(namespaceSymbol, oldFullName, newFullName, cancellationToken);
+        // Renamer / GetSymbolInfo only see the active preprocessor configuration.
+        // Rewrite using OldNs; and OldNs.… still sitting in disabled #else / #if !DEBUG text (#2941).
+        return await RewriteInactiveNamespaceTextAsync(solution, oldFullName, newFullName, cancellationToken);
+    }
+
+    /// <summary>
+    /// Rewrites <paramref name="oldFullName"/> to <paramref name="newFullName"/>
+    /// inside disabled preprocessor trivia so Release-only <c>using</c> and
+    /// qualified names do not stay stale.
+    /// </summary>
+    private static async Task<(Solution Solution, int EditCount)> RewriteInactiveNamespaceTextAsync(
+        Solution solution,
+        string oldFullName,
+        string newFullName,
+        CancellationToken cancellationToken)
+    {
+        var editCount = 0;
+        foreach (var project in solution.Projects)
+        {
+            foreach (var document in project.Documents)
+            {
+                if (!document.SupportsSyntaxTree)
+                    continue;
+
+                var root = await document.GetSyntaxRootAsync(cancellationToken);
+                if (root == null)
+                    continue;
+
+                var originals = new List<SyntaxTrivia>();
+                var replacements = new List<SyntaxTrivia>();
+                foreach (var trivia in root.DescendantTrivia(descendIntoTrivia: true))
+                {
+                    if (!trivia.IsKind(SyntaxKind.DisabledTextTrivia))
+                        continue;
+
+                    var original = trivia.ToFullString();
+                    var rewritten = ReplaceNamespaceReferences(
+                        original,
+                        oldFullName,
+                        newFullName,
+                        GetEnclosingNamespaceNames(trivia),
+                        out var triviaEdits);
+                    if (rewritten == original)
+                        continue;
+
+                    editCount += triviaEdits;
+
+                    originals.Add(trivia);
+                    replacements.Add(SyntaxFactory.DisabledText(rewritten));
+                }
+
+                if (originals.Count == 0)
+                    continue;
+
+                var index = 0;
+                root = root.ReplaceTrivia(originals, (_, _) => replacements[index++]);
+                solution = solution.WithDocumentSyntaxRoot(document.Id, root);
+            }
+        }
+
+        return (solution, editCount);
+    }
+
+    /// <summary>
+    /// Full names of the active namespace declarations enclosing
+    /// <paramref name="trivia"/>, innermost first (e.g. <c>A.D</c>, <c>A</c>).
+    /// </summary>
+    private static List<string> GetEnclosingNamespaceNames(SyntaxTrivia trivia)
+    {
+        var parts = trivia.Token.Parent?
+            .AncestorsAndSelf()
+            .OfType<BaseNamespaceDeclarationSyntax>()
+            .Select(n => n.Name.ToString())
+            .Reverse()
+            .ToList() ?? new List<string>();
+
+        var names = new List<string>();
+        var current = string.Empty;
+        foreach (var part in parts)
+        {
+            current = current.Length == 0 ? part : current + "." + part;
+            names.Insert(0, current);
+        }
+
+        return names;
+    }
+
+    /// <summary>
+    /// Lexes disabled text and rewrites only dotted identifier sequences that
+    /// name <paramref name="oldFullName"/>: the full name (not as the suffix of
+    /// another qualified name such as <c>X.OldNs</c>), or a name relative to an
+    /// enclosing namespace (<c>using B;</c> / <c>B.Type</c> inside
+    /// <c>namespace A</c> for <c>A.B</c>). Comments and string/char literals are
+    /// separate tokens/trivia and are never touched.
+    /// </summary>
+    internal static string ReplaceNamespaceReferences(
+        string text,
+        string oldFullName,
+        string newFullName,
+        IReadOnlyList<string> enclosingNamespaces) =>
+        ReplaceNamespaceReferences(text, oldFullName, newFullName, enclosingNamespaces, out _);
+
+    internal static string ReplaceNamespaceReferences(
+        string text,
+        string oldFullName,
+        string newFullName,
+        IReadOnlyList<string> enclosingNamespaces,
+        out int editCount)
+    {
+        editCount = 0;
+        // Candidate (old segments, replacement) pairs: full name first, then
+        // forms relative to each enclosing namespace.
+        var candidates = new List<(string[] Segments, string Replacement, bool Relative)>
+        {
+            (oldFullName.Split('.'), newFullName, false)
+        };
+        foreach (var enclosing in enclosingNamespaces)
+        {
+            var prefix = enclosing + ".";
+            if (!oldFullName.StartsWith(prefix, StringComparison.Ordinal) ||
+                oldFullName.Length == prefix.Length)
+            {
+                continue;
+            }
+
+            var relative = oldFullName.Substring(prefix.Length);
+            var replacement = newFullName.StartsWith(prefix, StringComparison.Ordinal) &&
+                              newFullName.Length > prefix.Length
+                ? newFullName.Substring(prefix.Length)
+                : newFullName;
+            candidates.Add((relative.Split('.'), replacement, true));
+        }
+
+        if (!candidates.Any(c => text.Contains(c.Segments[0], StringComparison.Ordinal)))
+            return text;
+
+        var tokens = SyntaxFactory.ParseTokens(text)
+            .Where(t => !t.IsKind(SyntaxKind.EndOfFileToken))
+            .ToList();
+
+        var edits = new List<(TextSpan Span, string Replacement)>();
+        // A hole edit is one span that may carry several reference rewrites;
+        // holeEditCount adds the extra rewrites to editCount.
+        var holeEditCount = 0;
+        var i = 0;
+        while (i < tokens.Count)
+        {
+            var matched = false;
+            if (tokens[i].IsKind(SyntaxKind.IdentifierToken) &&
+                (i == 0 || !tokens[i - 1].IsKind(SyntaxKind.DotToken)))
+            {
+                foreach (var (segments, replacement, relative) in candidates)
+                {
+                    var end = MatchDottedName(tokens, i, segments);
+                    if (end < 0)
+                        continue;
+
+                    // A relative name is only treated as the namespace in a
+                    // using/namespace directive or as a qualifier (B.Type), never
+                    // as a bare identifier (a local or member named B).
+                    if (relative && !IsRelativeNamespaceContext(tokens, i, end))
+                        continue;
+
+                    edits.Add((TextSpan.FromBounds(tokens[i].SpanStart, tokens[end].Span.End), replacement));
+                    i = end + 1;
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (!matched)
+            {
+                if (tokens[i].IsKind(SyntaxKind.InterpolatedStringToken))
+                {
+                    AddInterpolationHoleEdits(
+                        tokens[i], oldFullName, newFullName, enclosingNamespaces, edits, ref holeEditCount);
+                }
+
+                i++;
+            }
+        }
+
+        editCount = edits.Count + holeEditCount;
+        if (edits.Count == 0)
+            return text;
+
+        var builder = new System.Text.StringBuilder(text);
+        for (var e = edits.Count - 1; e >= 0; e--)
+        {
+            builder.Remove(edits[e].Span.Start, edits[e].Span.Length);
+            builder.Insert(edits[e].Span.Start, edits[e].Replacement);
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// <c>ParseTokens</c> lexes a whole interpolated string (<c>$"…"</c>,
+    /// <c>$@"…"</c>, <c>@$"…"</c>, raw <c>$"""…"""</c> / <c>$$"""…"""</c>) as
+    /// one token, so namespace references inside its holes were invisible to
+    /// the disabled-text scan (#2941). Re-parses the token and rewrites each
+    /// hole expression and alignment through
+    /// <see cref="ReplaceNamespaceReferences(string, string, string, IReadOnlyList{string}, out int)"/>,
+    /// which recurses into nested interpolated strings. A token that does not
+    /// re-parse cleanly is left untouched.
+    /// </summary>
+    private static void AddInterpolationHoleEdits(
+        SyntaxToken token,
+        string oldFullName,
+        string newFullName,
+        IReadOnlyList<string> enclosingNamespaces,
+        List<(TextSpan Span, string Replacement)> edits,
+        ref int holeEditCount)
+    {
+        var tokenText = token.Text;
+        if (SyntaxFactory.ParseExpression(tokenText) is not InterpolatedStringExpressionSyntax interpolated ||
+            interpolated.FullSpan.Length != tokenText.Length ||
+            interpolated.ContainsDiagnostics)
+        {
+            return;
+        }
+
+        var extra = 0;
+        foreach (var hole in interpolated.Contents.OfType<InterpolationSyntax>())
+        {
+            AddHolePartEdit(hole.Expression);
+            if (hole.AlignmentClause != null)
+                AddHolePartEdit(hole.AlignmentClause.Value);
+        }
+
+        holeEditCount += extra;
+
+        void AddHolePartEdit(ExpressionSyntax part)
+        {
+            var partText = part.ToString();
+            var rewritten = ReplaceNamespaceReferences(
+                partText, oldFullName, newFullName, enclosingNamespaces, out var partEdits);
+            if (partEdits == 0)
+                return;
+
+            edits.Add((new TextSpan(token.SpanStart + part.SpanStart, partText.Length), rewritten));
+            extra += partEdits - 1;
+        }
+    }
+
+    private static bool IsRelativeNamespaceContext(List<SyntaxToken> tokens, int start, int end)
+    {
+        if (start > 0)
+        {
+            var previous = tokens[start - 1];
+            if (previous.IsKind(SyntaxKind.ColonColonToken))
+                return false;
+            if (previous.IsKind(SyntaxKind.UsingKeyword) || previous.IsKind(SyntaxKind.NamespaceKeyword))
+                return true;
+            // Alias target: `using Alias = B;`
+            if (previous.IsKind(SyntaxKind.EqualsToken) && start >= 3 &&
+                tokens[start - 2].IsKind(SyntaxKind.IdentifierToken) &&
+                tokens[start - 3].IsKind(SyntaxKind.UsingKeyword))
+            {
+                return true;
+            }
+        }
+
+        return end + 1 < tokens.Count && tokens[end + 1].IsKind(SyntaxKind.DotToken);
+    }
+
+    /// <summary>
+    /// Returns the index of the last identifier token when the tokens starting
+    /// at <paramref name="start"/> spell <paramref name="segments"/> joined by
+    /// dots; otherwise -1.
+    /// </summary>
+    private static int MatchDottedName(List<SyntaxToken> tokens, int start, string[] segments)
+    {
+        var index = start;
+        for (var s = 0; s < segments.Length; s++)
+        {
+            if (s > 0)
+            {
+                if (index >= tokens.Count || !tokens[index].IsKind(SyntaxKind.DotToken))
+                    return -1;
+                index++;
+            }
+
+            if (index >= tokens.Count ||
+                !tokens[index].IsKind(SyntaxKind.IdentifierToken) ||
+                !string.Equals(tokens[index].ValueText, segments[s], StringComparison.Ordinal))
+            {
+                return -1;
+            }
+
+            index++;
+        }
+
+        return index - 1;
     }
 
     /// <summary>
@@ -581,7 +1457,7 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
             if (document == null)
                 continue;
 
-            ValidateDocumentIsEditable(document, Context.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(document, Context.Workspace);
 
             var root = await document.GetSyntaxRootAsync(cancellationToken);
             var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
@@ -661,7 +1537,7 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
             {
                 var document = oldSolution.GetDocument(documentId);
                 if (document != null)
-                    ValidateDocumentIsEditable(document, Context.Workspace);
+                    DocumentEditableHelpers.ValidateDocumentIsEditable(document, Context.Workspace);
             }
         }
     }
@@ -1031,7 +1907,7 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         if (!changed)
             return projectXml;
 
-        return SerializeProjectXml(document, projectXml);
+        return ProjectXmlHelpers.SerializeProjectXml(document, projectXml);
     }
 
     /// <summary>
@@ -1220,7 +2096,7 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
                         $"Source file not found: {document.FilePath}");
                 }
 
-                ValidateDocumentIsEditable(document, workspace);
+                DocumentEditableHelpers.ValidateDocumentIsEditable(document, workspace);
             }
         }
 
@@ -1339,13 +2215,16 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         return solution;
     }
 
-    private static void WriteProjectUpdates(FolderMovePlan plan)
+    private static void WriteProjectUpdates(FolderMovePlan plan) =>
+        WriteProjectUpdates(plan.ProjectTexts);
+
+    private static void WriteProjectUpdates(IReadOnlyDictionary<string, string> projectTexts)
     {
-        foreach (var (projectPath, text) in plan.ProjectTexts)
+        foreach (var (projectPath, text) in projectTexts)
         {
             try
             {
-                File.WriteAllText(projectPath, text);
+                TextFileEncoding.WriteAllText(projectPath, text);
             }
             catch (IOException ex)
             {
@@ -1479,28 +2358,6 @@ public sealed class RenameNamespaceOperation : RefactoringOperationBase<RenameNa
         }
 
         return false;
-    }
-
-    private static string SerializeProjectXml(XDocument document, string originalXml)
-    {
-        var writerSettings = new System.Xml.XmlWriterSettings
-        {
-            OmitXmlDeclaration = !originalXml.Contains("<?xml", StringComparison.OrdinalIgnoreCase),
-            NewLineHandling = System.Xml.NewLineHandling.Replace,
-            NewLineChars = originalXml.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n",
-            Indent = false
-        };
-
-        using var writer = new StringWriter();
-        using (var xmlWriter = System.Xml.XmlWriter.Create(writer, writerSettings))
-        {
-            document.Save(xmlWriter);
-        }
-
-        var serialized = writer.ToString();
-        if (originalXml.EndsWith('\n') && !serialized.EndsWith('\n'))
-            serialized += writerSettings.NewLineChars;
-        return serialized;
     }
 
     private sealed record FolderMove(string SourceFolder, string DestinationFolder);

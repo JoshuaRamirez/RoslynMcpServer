@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Hierarchy;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,52 +33,61 @@ public sealed class PullMembersUpTool : IToolHandler
     public string Name => "pull_members_up";
 
     /// <inheritdoc />
-    public string Description => "Move selected members from a derived type onto an existing base class or interface.";
+    public string Description =>
+        "Move members from a derived type onto an existing base class or interface. Without allFiles, give sourceFile, typeName and members; allFiles pulls every pullable member of each eligible type onto its nearest class base (or its single interface) and excludes typeName, line, column, members and targetBaseType.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "typeName", "members" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Derived class or struct"),
+            line = Line,
+            column = Column,
+            members = Strings("Members to move; an indexer is Item, this[] or this[int i]"),
+            targetBaseType = Str("Base class or interface; omitted = nearest base"),
+            makeAbstract = Bool(false, "Declare abstract on the base, keep overrides in the derived type"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "typeName", "members" }
             },
-            sourceFile = new
+            new
             {
-                type = "string",
-                description = "Absolute path to the source file containing the derived type"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the derived class or struct"
-            },
-            members = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Names of members to move to the base class or interface"
-            },
-            targetBaseType = new
-            {
-                type = "string",
-                description = "Target base class or interface name. Uses the nearest base if omitted."
-            },
-            makeAbstract = new
-            {
-                type = "boolean",
-                description = "Declare abstract members on the base class and keep overrides on the derived type",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "typeName" } },
+                        new { required = new[] { "line" } },
+                        new { required = new[] { "column" } },
+                        new { required = new[] { "members" } },
+                        new { required = new[] { "targetBaseType" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -107,8 +117,11 @@ public sealed class PullMembersUpTool : IToolHandler
             var @params = new PullMembersUpParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
-                Members = args.Members ?? new List<string>(),
+                Line = args.Line,
+                Column = args.Column,
+                Members = args.Members,
                 TargetBaseType = args.TargetBaseType,
                 MakeAbstract = args.MakeAbstract ?? false,
                 Preview = args.Preview ?? false
@@ -139,8 +152,11 @@ public sealed class PullMembersUpTool : IToolHandler
     private sealed class PullMembersUpArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string TypeName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? TypeName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
         public List<string>? Members { get; init; }
         public string? TargetBaseType { get; init; }
         public bool? MakeAbstract { get; init; }

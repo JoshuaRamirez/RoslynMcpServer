@@ -89,6 +89,103 @@ public class GetSymbolInfoToolTests
         Assert.True(properties.TryGetProperty("symbolName", out _));
         Assert.True(properties.TryGetProperty("line", out _));
         Assert.True(properties.TryGetProperty("column", out _));
+        Assert.True(properties.TryGetProperty("maxResults", out _));
+        Assert.True(properties.TryGetProperty("kindFilter", out _));
+        Assert.True(properties.TryGetProperty("accessibilityFilter", out _));
+        Assert.True(properties.TryGetProperty("nameFilter", out _));
+    }
+
+    [Fact]
+    public void GetDefinition_MaxResults_IsOptionalIntegerWithMinimumOne()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var maxResults = doc.RootElement.GetProperty("properties").GetProperty("maxResults");
+
+        Assert.Equal("integer", maxResults.GetProperty("type").GetString());
+        Assert.Equal(1, maxResults.GetProperty("minimum").GetInt32());
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("maxResults", required);
+        Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
+    }
+
+    [Fact]
+    public void GetDefinition_DescriptionMentionsMaxResults()
+    {
+        Assert.Contains("maxResults", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Members", _tool.Description, StringComparison.Ordinal);
+    }
+
+
+    [Fact]
+    public void GetDefinition_KindFilter_IsOptionalString()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var kindFilter = doc.RootElement.GetProperty("properties").GetProperty("kindFilter");
+
+        Assert.Equal("string", kindFilter.GetProperty("type").GetString());
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("kindFilter", required);
+        Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
+    }
+
+    [Fact]
+    public void GetDefinition_AccessibilityFilter_IsOptionalString()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var accessibilityFilter = doc.RootElement.GetProperty("properties").GetProperty("accessibilityFilter");
+
+        Assert.Equal("string", accessibilityFilter.GetProperty("type").GetString());
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("accessibilityFilter", required);
+    }
+
+    [Fact]
+    public void GetDefinition_DescriptionStatesSharedFilterRules()
+    {
+        Assert.Contains("only to a type's Members", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("never the target itself", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("AND", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("apply before maxResults", _tool.Description, StringComparison.Ordinal);
+        Assert.True(_tool.Description.Length < 600);
+    }
+
+    [Fact]
+    public void GetDefinition_NameFilter_IsOptionalString()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var nameFilter = doc.RootElement.GetProperty("properties").GetProperty("nameFilter");
+
+        Assert.Equal("string", nameFilter.GetProperty("type").GetString());
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("nameFilter", required);
+    }
+
+
+
+    [Fact]
+    public void GetDefinition_NamespaceFilter_IsOptionalString()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var namespaceFilter = doc.RootElement.GetProperty("properties").GetProperty("namespaceFilter");
+
+        Assert.Equal("string", namespaceFilter.GetProperty("type").GetString());
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("namespaceFilter", required);
     }
 
     #endregion
@@ -158,4 +255,182 @@ public class GetSymbolInfoToolTests
     }
 
     #endregion
+
+    [Fact]
+    public void GetDefinition_StaticFilter_IsOptionalBoolean()
+    {
+        var json = JsonSerializer.Serialize(_tool.InputSchema);
+        var doc = JsonDocument.Parse(json);
+        var staticFilter = doc.RootElement.GetProperty("properties").GetProperty("staticFilter");
+
+        Assert.Equal("boolean", staticFilter.GetProperty("type").GetString());
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("staticFilter", required);
+    }
+
+    [Theory]
+    [InlineData("\"yes\"")]
+    [InlineData("\"true\"")]
+    [InlineData("1")]
+    public async Task ExecuteAsync_StaticFilterNonBoolean_ReturnsInternalError(string rawValue)
+    {
+        // A non-boolean staticFilter fails deserialization before workspace creation.
+        var args = JsonDocument.Parse($$"""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Foo.cs",
+                "symbolName": "Foo",
+                "staticFilter": {{rawValue}}
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        var text = GetResultText(result);
+        Assert.Contains("INTERNAL_ERROR", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Workspace creation should not have been attempted", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_StaticFilterBoolean_ParsesAndReachesWorkspace()
+    {
+        var args = JsonDocument.Parse("""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Foo.cs",
+                "symbolName": "Foo",
+                "staticFilter": false
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        var text = GetResultText(result);
+        Assert.Contains("Workspace creation should not have been attempted", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GetDefinition_AbstractFilter_IsOptionalBoolean()
+    {
+        var json = JsonSerializer.Serialize(_tool.InputSchema);
+        var doc = JsonDocument.Parse(json);
+        var abstractFilter = doc.RootElement.GetProperty("properties").GetProperty("abstractFilter");
+
+        Assert.Equal("boolean", abstractFilter.GetProperty("type").GetString());
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("abstractFilter", required);
+    }
+
+    [Fact]
+    public void GetDefinition_Description_StatesKindsNeverInMembers()
+    {
+        Assert.Contains("Members never include operators, constructors, indexers, accessors or explicit interface implementations", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("metadata types work too", _tool.Description, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("\"yes\"")]
+    [InlineData("\"true\"")]
+    [InlineData("1")]
+    public async Task ExecuteAsync_AbstractFilterNonBoolean_ReturnsInternalError(string rawValue)
+    {
+        // A non-boolean abstractFilter fails deserialization before workspace creation.
+        var args = JsonDocument.Parse($$"""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Foo.cs",
+                "symbolName": "Foo",
+                "abstractFilter": {{rawValue}}
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        var text = GetResultText(result);
+        Assert.Contains("INTERNAL_ERROR", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Workspace creation should not have been attempted", text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("false")]
+    public async Task ExecuteAsync_AbstractFilterBoolean_ParsesAndReachesWorkspace(string rawValue)
+    {
+        var args = JsonDocument.Parse($$"""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Foo.cs",
+                "symbolName": "Foo",
+                "abstractFilter": {{rawValue}}
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        Assert.Contains("Workspace creation should not have been attempted", GetResultText(result), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GetDefinition_SealedFilter_IsOptionalBoolean()
+    {
+        var json = JsonSerializer.Serialize(_tool.InputSchema);
+        var doc = JsonDocument.Parse(json);
+        var sealedFilter = doc.RootElement.GetProperty("properties").GetProperty("sealedFilter");
+
+        Assert.Equal("boolean", sealedFilter.GetProperty("type").GetString());
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("sealedFilter", required);
+        Assert.Contains("sealed", sealedFilter.GetProperty("description").GetString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("\"yes\"")]
+    [InlineData("\"true\"")]
+    [InlineData("1")]
+    public async Task ExecuteAsync_SealedFilterNonBoolean_ReturnsInternalError(string rawValue)
+    {
+        // A non-boolean sealedFilter fails deserialization before workspace creation.
+        var args = JsonDocument.Parse($$"""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Foo.cs",
+                "symbolName": "Foo",
+                "sealedFilter": {{rawValue}}
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        var text = GetResultText(result);
+        Assert.Contains("INTERNAL_ERROR", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Workspace creation should not have been attempted", text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("false")]
+    public async Task ExecuteAsync_SealedFilterBoolean_ParsesAndReachesWorkspace(string rawValue)
+    {
+        var args = JsonDocument.Parse($$"""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Foo.cs",
+                "symbolName": "Foo",
+                "sealedFilter": {{rawValue}}
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        Assert.Contains("Workspace creation should not have been attempted", GetResultText(result), StringComparison.Ordinal);
+    }
 }

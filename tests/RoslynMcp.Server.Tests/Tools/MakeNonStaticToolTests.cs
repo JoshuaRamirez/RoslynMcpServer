@@ -7,16 +7,16 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for MakeNonStaticTool.
+/// Unit tests for set_static with isStatic false (served by MakeNonStaticTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class MakeNonStaticToolTests
 {
-    private readonly MakeNonStaticTool _tool;
+    private readonly IToolHandler _tool;
 
     public MakeNonStaticToolTests()
     {
-        _tool = new MakeNonStaticTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.SetStatic(new ThrowingWorkspaceProvider()), "isStatic", false);
     }
 
     #region GetDefinition Tests
@@ -24,7 +24,7 @@ public class MakeNonStaticToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("make_non_static", _tool.Name);
+        Assert.Equal("set_static", _tool.Name);
     }
 
     [Fact]
@@ -45,6 +45,8 @@ public class MakeNonStaticToolTests
         Assert.Equal("object", root.GetProperty("type").GetString());
         Assert.True(root.TryGetProperty("properties", out _));
         Assert.True(root.TryGetProperty("required", out _));
+        Assert.True(root.TryGetProperty("additionalProperties", out var additional));
+        Assert.False(additional.GetBoolean());
     }
 
     [Fact]
@@ -62,11 +64,13 @@ public class MakeNonStaticToolTests
         }
 
         Assert.Contains("solutionPath", requiredFields);
-        Assert.Contains("sourceFile", requiredFields);
-        Assert.Contains("startLine", requiredFields);
-        Assert.Contains("startColumn", requiredFields);
-        Assert.Contains("endLine", requiredFields);
-        Assert.Contains("endColumn", requiredFields);
+        Assert.Contains("isStatic", requiredFields);
+        Assert.DoesNotContain("sourceFile", requiredFields);
+        Assert.DoesNotContain("startLine", requiredFields);
+        Assert.DoesNotContain("startColumn", requiredFields);
+        Assert.DoesNotContain("endLine", requiredFields);
+        Assert.DoesNotContain("endColumn", requiredFields);
+        Assert.DoesNotContain("allFiles", requiredFields);
     }
 
     [Fact]
@@ -79,12 +83,49 @@ public class MakeNonStaticToolTests
 
         Assert.True(properties.TryGetProperty("solutionPath", out _));
         Assert.True(properties.TryGetProperty("sourceFile", out _));
+        Assert.True(properties.TryGetProperty("isStatic", out _));
+        Assert.True(properties.TryGetProperty("allFiles", out _));
         Assert.True(properties.TryGetProperty("startLine", out _));
         Assert.True(properties.TryGetProperty("startColumn", out _));
         Assert.True(properties.TryGetProperty("endLine", out _));
         Assert.True(properties.TryGetProperty("endColumn", out _));
         Assert.True(properties.TryGetProperty("symbolName", out _));
         Assert.True(properties.TryGetProperty("preview", out _));
+        Assert.False(RequiredFieldsContains(doc, "allFiles"));
+        Assert.False(RequiredFieldsContains(doc, "sourceFile"));
+    }
+
+    [Fact]
+    public void GetDefinition_AllFilesProperty_DefaultsToFalse()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
+
+        Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
+        Assert.False(allFiles.GetProperty("default").GetBoolean());
+        var description = allFiles.GetProperty("description").GetString();
+        Assert.Contains("every eligible site", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no single-site selectors", description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void GetDefinition_DescriptionNamesInstanceMode()
+    {
+        Assert.Contains("instance method (false", _tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("call sites", _tool.Description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool RequiredFieldsContains(JsonDocument doc, string name)
+    {
+        foreach (var item in doc.RootElement.GetProperty("required").EnumerateArray())
+        {
+            if (item.GetString() == name)
+                return true;
+        }
+
+        return false;
     }
 
     #endregion
@@ -125,6 +166,24 @@ public class MakeNonStaticToolTests
         var result = await _tool.ExecuteAsync(args);
 
         Assert.True(result.IsError);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_AllFilesTrueWithoutSourceFile_AcceptsArgs()
+    {
+        var args = JsonDocument.Parse("""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "allFiles": true
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        // ThrowingWorkspaceProvider rejects workspace creation; args including allFiles parsed.
+        Assert.True(result.IsError);
+        Assert.DoesNotContain("Failed to parse arguments", GetResultText(result));
+        Assert.DoesNotContain("Arguments required", GetResultText(result));
     }
 
     #endregion

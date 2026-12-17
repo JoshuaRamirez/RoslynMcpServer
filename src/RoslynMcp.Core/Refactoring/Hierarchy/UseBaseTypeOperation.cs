@@ -5,8 +5,9 @@ using Microsoft.CodeAnalysis.FindSymbols;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
-using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Refactoring.Hierarchy;
@@ -14,6 +15,28 @@ namespace RoslynMcp.Core.Refactoring.Hierarchy;
 /// <summary>
 /// Replaces selected derived-type references with a compatible base type or
 /// interface where every used member exists on that base.
+/// Honors optional <c>line</c> and <c>column</c> to disambiguate
+/// same-named types in one file (identifier preferred, then smallest
+/// containing type). Omitted column keeps today's typeName + optional
+/// line pick. Omitted line keeps today's <c>TypeDeclarationSyntax</c>
+/// first-match (<c>matches[0]</c> when the name has no <c>.</c> or there
+/// is a single match; otherwise semantic <c>TypeNameMatches</c> for FQN).
+/// Enum and <c>DelegateDeclarationSyntax</c> do not participate on
+/// omitted line. When line is set, a covering enum or delegate is
+/// included so it reaches <c>InvalidSymbolKind</c> rather than
+/// retargeting a later class. After resolving the derived symbol,
+/// reference discovery keys off <c>FindTypeReferencesAsync</c> — there
+/// is no post-rewrite rematch of the derived declaration. Optional
+/// <c>allFiles</c> walks every C# document and every
+/// <c>TypeDeclarationSyntax</c> (class/struct/interface), rewriting
+/// eligible references of each type (skip per-type
+/// <c>InvalidSymbolKind</c> / <c>NoCommonBase</c> /
+/// <c>BaseClassNotFound</c> / <c>NoEligibleReferences</c> /
+/// <c>BaseCannotSatisfyUsedMembers</c> / <c>DocumentNotEditable</c>
+/// rather than throwing). Optional <c>sourceFile</c> when
+/// <c>allFiles</c> is true limits the walk via
+/// <c>FilterAllFilesDocumentsBySourceFile</c>. Bulk walks every
+/// eligible type, not a broader search for one typeName.
 /// </summary>
 public sealed class UseBaseTypeOperation : RefactoringOperationBase<UseBaseTypeParams>
 {
@@ -33,17 +56,38 @@ public sealed class UseBaseTypeOperation : RefactoringOperationBase<UseBaseTypeP
     /// </summary>
     internal static void Validate(UseBaseTypeParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.TypeName) ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with typeName, line, or column.");
+            }
+
+            // When processing all files, sourceFile is optional; validate path
+            // shape only (filter throws SourceFileNotFound / SourceNotInWorkspace).
+            if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+                SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
         if (string.IsNullOrWhiteSpace(@params.TypeName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "typeName is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile);
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
+
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
 
         if (!File.Exists(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
@@ -55,65 +99,44 @@ public sealed class UseBaseTypeOperation : RefactoringOperationBase<UseBaseTypeP
         UseBaseTypeParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var document = GetDocumentOrThrow(@params.SourceFile!);
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
 
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var derivedDecl = FindTypeDeclaration(root, semanticModel, @params.TypeName, cancellationToken);
-        if (derivedDecl == null)
+        // Optional line/column disambiguates same-named types. Omitted
+        // column keeps today's TypeDeclarationSyntax first-match / FQN
+        // semantic pick (enum and DelegateDeclarationSyntax do not
+        // participate). Line set also includes a covering enum or
+        // delegate so it reaches InvalidSymbolKind instead of
+        // retargeting a later class.
+        var found = FindTypeDeclaration(
+            root, semanticModel, @params.TypeName!, @params.Line, @params.Column, cancellationToken);
+        if (found == null)
         {
             throw new RefactoringException(
                 ErrorCodes.TypeNotFound,
                 $"Type '{@params.TypeName}' not found in file.");
         }
 
-        var derivedSymbol = semanticModel.GetDeclaredSymbol(derivedDecl, cancellationToken) as INamedTypeSymbol;
+        var derivedSymbol = semanticModel.GetDeclaredSymbol(found, cancellationToken) as INamedTypeSymbol;
         if (derivedSymbol == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve type symbol.");
 
-        var target = GetTargetBaseType(derivedSymbol, @params.TargetBaseType);
-        var candidates = await FindTypeReferencesAsync(derivedSymbol, cancellationToken);
-        if (candidates.Count == 0)
+        if (found is not TypeDeclarationSyntax)
         {
             throw new RefactoringException(
-                ErrorCodes.NoEligibleReferences,
-                $"No eligible type references of '{derivedSymbol.Name}' can be rewritten to '{target.Name}'.");
+                ErrorCodes.InvalidSymbolKind,
+                $"Type '{derivedSymbol.Name}' is not a supported target for use_base_type.");
         }
 
-        var rewrites = new List<RewritableReference>();
-        var sawIncompatibleMembers = false;
-
-        foreach (var candidate in candidates)
-        {
-            ValidateDocumentIsEditable(candidate.Document, Context.Workspace);
-
-            if (!await CanUseBaseTypeAsync(candidate, derivedSymbol, target, cancellationToken))
-            {
-                sawIncompatibleMembers = true;
-                continue;
-            }
-
-            var constructed = GetConstructedTarget(target, candidate.TypeSyntax, candidate.SemanticModel);
-            rewrites.Add(new RewritableReference(
-                candidate.Document,
-                candidate.TypeSyntax,
-                CreateBaseTypeReference(constructed, candidate.TypeSyntax, candidate.SemanticModel),
-                constructed));
-        }
-
-        if (rewrites.Count == 0)
-        {
-            throw new RefactoringException(
-                sawIncompatibleMembers
-                    ? ErrorCodes.BaseCannotSatisfyUsedMembers
-                    : ErrorCodes.NoEligibleReferences,
-                sawIncompatibleMembers
-                    ? $"Base type '{target.Name}' cannot satisfy members used through '{derivedSymbol.Name}'."
-                    : $"No eligible type references of '{derivedSymbol.Name}' can be rewritten to '{target.Name}'.");
-        }
+        var (rewrites, target) = await CollectRewritesAsync(
+            derivedSymbol, @params.TargetBaseType, cancellationToken);
 
         if (@params.Preview)
             return CreatePreviewResult(operationId, rewrites, derivedSymbol, target);
@@ -141,21 +164,465 @@ public sealed class UseBaseTypeOperation : RefactoringOperationBase<UseBaseTypeP
             0);
     }
 
-    private static TypeDeclarationSyntax? FindTypeDeclaration(
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>FormatDocumentOperation.ExecuteAllFilesAsync</c>
+    /// / <c>EncapsulateFieldOperation.ExecuteAllFilesAsync</c> /
+    /// <c>AddNullChecksOperation.ExecuteAllFilesAsync</c> /
+    /// <c>ConvertToAsyncOperation.ExecuteAllFilesAsync</c> /
+    /// <c>ConvertPropertyOperation.ExecuteAllFilesAsync</c> /
+    /// <c>InvertIfOperation.ExecuteAllFilesAsync</c>) and rewrites eligible
+    /// references of every <c>TypeDeclarationSyntax</c> (class/struct/interface).
+    /// Optional <c>sourceFile</c> limits the walk via
+    /// <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>
+    /// (default path; same as FormatDocument / SortUsings / AddMissingUsings /
+    /// RemoveUnusedUsings / simplify_name / add_braces / remove_braces /
+    /// convert_expression_body / invert_if / convert_foreach_linq /
+    /// convert_property / convert_to_async / convert_to_pattern_matching /
+    /// convert_to_interpolated_string / encapsulate_field / add_null_checks).
+    /// Per-type <c>InvalidSymbolKind</c>, <c>NoCommonBase</c>,
+    /// <c>BaseClassNotFound</c>, <c>NoEligibleReferences</c>,
+    /// <c>BaseCannotSatisfyUsedMembers</c>, <c>DocumentNotEditable</c>, and
+    /// similar failures are skipped. A type whose eligible rewrites would
+    /// collapse sibling overloads onto the same signature (CS0111) when
+    /// combined with already-accepted rewrites is also skipped. Optional
+    /// <c>targetBaseType</c> filters to types that have that base. When
+    /// every type is a no-op, succeeds with empty changes. Bulk walks
+    /// every eligible type, not a broader search for one typeName.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        UseBaseTypeParams @params,
+        CancellationToken cancellationToken)
+    {
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(Context.Solution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+        {
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(
+                allDocuments, @params.SourceFile!);
+        }
+
+        var seenTypes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        var allRewrites = new List<RewritableReference>();
+
+        foreach (var document in allDocuments)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (document is SourceGeneratedDocument)
+                continue;
+
+            var root = await document.GetSyntaxRootAsync(cancellationToken);
+            var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
+            if (root == null || semanticModel == null)
+                continue;
+
+            foreach (var typeDecl in TypeDeclarationHelpers.CollectTypeDeclarations(root))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                try
+                {
+                    var derived = semanticModel.GetDeclaredSymbol(typeDecl, cancellationToken) as INamedTypeSymbol;
+                    if (derived == null)
+                        continue;
+
+                    if (!seenTypes.Add(derived.OriginalDefinition))
+                        continue;
+
+                    var (rewrites, _) = await CollectRewritesAsync(
+                        derived, @params.TargetBaseType, cancellationToken);
+                    if (await BatchWouldCollapseOverloadsAsync(
+                            allRewrites, rewrites, cancellationToken))
+                    {
+                        continue;
+                    }
+
+                    allRewrites.AddRange(rewrites);
+                }
+                catch (RefactoringException)
+                {
+                    // Skip per-type failures that single-site would throw.
+                }
+            }
+        }
+
+        if (@params.Preview)
+            return CreateAllFilesPreviewResult(operationId, allRewrites);
+
+        if (allRewrites.Count == 0)
+        {
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+                null, 0, 0);
+        }
+
+        var solution = await ApplyRewritesAsync(allRewrites, cancellationToken);
+        var commitResult = await CommitChangesAsync(solution, cancellationToken);
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges
+            {
+                FilesModified = commitResult.FilesModified,
+                FilesCreated = commitResult.FilesCreated,
+                FilesDeleted = commitResult.FilesDeleted
+            },
+            null, allRewrites.Count, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that would rewrite
+    /// <paramref name="rewriteCount"/> type references.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int rewriteCount) =>
+        rewriteCount == 1
+            ? "Replace derived-type reference with a compatible base type"
+            : $"Replace {rewriteCount} derived-type references with compatible base types";
+
+    private async Task<(List<RewritableReference> Rewrites, INamedTypeSymbol Target)> CollectRewritesAsync(
+        INamedTypeSymbol derivedSymbol,
+        string? targetBaseType,
+        CancellationToken cancellationToken)
+    {
+        var target = GetTargetBaseType(derivedSymbol, targetBaseType);
+        var candidates = await FindTypeReferencesAsync(derivedSymbol, cancellationToken);
+        if (candidates.Count == 0)
+        {
+            throw new RefactoringException(
+                ErrorCodes.NoEligibleReferences,
+                $"No eligible type references of '{derivedSymbol.Name}' can be rewritten to '{target.Name}'.");
+        }
+
+        var rewrites = new List<RewritableReference>();
+        var sawIncompatibleMembers = false;
+
+        foreach (var candidate in candidates)
+        {
+            DocumentEditableHelpers.ValidateDocumentIsEditable(candidate.Document, Context.Workspace);
+
+            if (!await CanUseBaseTypeAsync(candidate, derivedSymbol, target, cancellationToken))
+            {
+                sawIncompatibleMembers = true;
+                continue;
+            }
+
+            var constructed = GetConstructedTarget(target, candidate.TypeSyntax, candidate.SemanticModel);
+            rewrites.Add(new RewritableReference(
+                candidate.Document,
+                candidate.TypeSyntax,
+                CreateBaseTypeReference(constructed, candidate.TypeSyntax, candidate.SemanticModel),
+                constructed));
+        }
+
+        if (rewrites.Count == 0)
+        {
+            throw new RefactoringException(
+                sawIncompatibleMembers
+                    ? ErrorCodes.BaseCannotSatisfyUsedMembers
+                    : ErrorCodes.NoEligibleReferences,
+                sawIncompatibleMembers
+                    ? $"Base type '{target.Name}' cannot satisfy members used through '{derivedSymbol.Name}'."
+                    : $"No eligible type references of '{derivedSymbol.Name}' can be rewritten to '{target.Name}'.");
+        }
+
+        return (rewrites, target);
+    }
+
+    /// <summary>
+    /// True when adding <paramref name="candidate"/> to
+    /// <paramref name="accepted"/> would make two methods or constructors
+    /// in the same container share a parameter signature (CS0111), e.g.
+    /// <c>M(Dog)</c> + <c>M(Cat)</c> both rewritten to <c>M(Animal)</c>.
+    /// Each type is validated alone against the original solution; this
+    /// rechecks the combined batch before apply / preview.
+    /// </summary>
+    private static async Task<bool> BatchWouldCollapseOverloadsAsync(
+        IReadOnlyList<RewritableReference> accepted,
+        IReadOnlyList<RewritableReference> candidate,
+        CancellationToken cancellationToken)
+    {
+        var combined = accepted.Concat(candidate).ToList();
+        var paramRewrites = combined.Where(IsParameterTypeRewrite).ToList();
+        if (paramRewrites.Count == 0)
+            return false;
+
+        var replacementBySpan = new Dictionary<(DocumentId Id, int Start, int End), INamedTypeSymbol>();
+        foreach (var rewrite in paramRewrites)
+        {
+            var outermost = GetOutermostTypeSyntax(rewrite.Original);
+            replacementBySpan[(rewrite.Document.Id, outermost.Span.Start, outermost.Span.End)] =
+                rewrite.BaseType;
+        }
+
+        var seenMethods = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        var signatures = new List<(ISymbol Container, string Name, int Arity, string Parameters)>();
+
+        foreach (var rewrite in paramRewrites)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var model = await rewrite.Document.GetSemanticModelAsync(cancellationToken);
+            if (model == null)
+                continue;
+
+            if (!TryGetParameterMethod(
+                    rewrite.Original, model, cancellationToken, out var method, out var parameterList))
+            {
+                continue;
+            }
+
+            if (!seenMethods.Add(method.OriginalDefinition))
+                continue;
+
+            if (method.ContainingSymbol == null)
+                continue;
+
+            signatures.Add((
+                method.ContainingSymbol,
+                method.Name,
+                method.TypeParameters.Length,
+                BuildParameterSignatureKey(
+                    method, parameterList, rewrite.Document.Id, replacementBySpan)));
+        }
+
+        return signatures
+            .GroupBy(
+                signature => signature,
+                new OverloadSignatureComparer())
+            .Any(group => group.Count() > 1);
+    }
+
+    private static bool IsParameterTypeRewrite(RewritableReference rewrite) =>
+        GetOutermostTypeSyntax(rewrite.Original).Parent is ParameterSyntax;
+
+    private static bool TryGetParameterMethod(
+        TypeSyntax original,
+        SemanticModel model,
+        CancellationToken cancellationToken,
+        out IMethodSymbol method,
+        out BaseParameterListSyntax parameterList)
+    {
+        method = null!;
+        parameterList = null!;
+
+        if (GetOutermostTypeSyntax(original).Parent is not ParameterSyntax parameter)
+            return false;
+
+        switch (parameter.Parent?.Parent)
+        {
+            case MethodDeclarationSyntax declaredMethod
+                when model.GetDeclaredSymbol(declaredMethod, cancellationToken) is IMethodSymbol declared:
+                method = declared;
+                parameterList = declaredMethod.ParameterList;
+                return true;
+            case ConstructorDeclarationSyntax constructor
+                when model.GetDeclaredSymbol(constructor, cancellationToken) is IMethodSymbol ctor:
+                method = ctor;
+                parameterList = constructor.ParameterList;
+                return true;
+            case LocalFunctionStatementSyntax localFunction
+                when model.GetDeclaredSymbol(localFunction, cancellationToken) is IMethodSymbol local:
+                method = local;
+                parameterList = localFunction.ParameterList;
+                return true;
+            case IndexerDeclarationSyntax indexer
+                when model.GetDeclaredSymbol(indexer, cancellationToken) is IMethodSymbol indexerSymbol:
+                method = indexerSymbol;
+                parameterList = indexer.ParameterList;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static string BuildParameterSignatureKey(
+        IMethodSymbol method,
+        BaseParameterListSyntax parameterList,
+        DocumentId documentId,
+        IReadOnlyDictionary<(DocumentId Id, int Start, int End), INamedTypeSymbol> replacements)
+    {
+        var parts = new List<string>(method.Parameters.Length);
+        for (var i = 0; i < method.Parameters.Length; i++)
+        {
+            var parameter = method.Parameters[i];
+            var type = parameter.Type;
+            if (i < parameterList.Parameters.Count &&
+                parameterList.Parameters[i].Type is { } typeSyntax)
+            {
+                var outermost = GetOutermostTypeSyntax(typeSyntax);
+                if (replacements.TryGetValue(
+                        (documentId, outermost.Span.Start, outermost.Span.End),
+                        out var rewritten))
+                {
+                    type = rewritten;
+                }
+            }
+
+            parts.Add($"{parameter.RefKind}:{type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}");
+        }
+
+        return string.Join("\u001f", parts);
+    }
+
+    private sealed class OverloadSignatureComparer :
+        IEqualityComparer<(ISymbol Container, string Name, int Arity, string Parameters)>
+    {
+        public bool Equals(
+            (ISymbol Container, string Name, int Arity, string Parameters) left,
+            (ISymbol Container, string Name, int Arity, string Parameters) right) =>
+            SymbolEqualityComparer.Default.Equals(left.Container, right.Container) &&
+            left.Name == right.Name &&
+            left.Arity == right.Arity &&
+            left.Parameters == right.Parameters;
+
+        public int GetHashCode((ISymbol Container, string Name, int Arity, string Parameters) value) =>
+            HashCode.Combine(
+                SymbolEqualityComparer.Default.GetHashCode(value.Container),
+                value.Name,
+                value.Arity,
+                value.Parameters);
+    }
+
+    private static RefactoringResult CreateAllFilesPreviewResult(
+        Guid operationId,
+        IReadOnlyList<RewritableReference> rewrites)
+    {
+        var pendingChanges = rewrites
+            .GroupBy(rewrite => rewrite.Document.FilePath ?? rewrite.Document.Name)
+            .Select(group => new PendingChange
+            {
+                File = group.Key,
+                ChangeType = ChangeKind.Modify,
+                Description = BuildAllFilesDescription(group.Count()),
+                BeforeSnippet = string.Join(", ", group.Select(item => item.Original.ToString()).Distinct()),
+                AfterSnippet = string.Join(", ", group.Select(item => item.Replacement.ToString()).Distinct())
+            })
+            .ToList();
+
+        return RefactoringResult.PreviewResult(operationId, pendingChanges);
+    }
+
+    /// <summary>
+    /// Finds a type by <paramref name="typeName"/>. Omitted
+    /// <paramref name="column"/> keeps today's typeName + optional
+    /// <paramref name="line"/> pick, including omitted-line
+    /// <c>TypeDeclarationSyntax</c> <c>PickOmittedLineMatch</c> (enum and
+    /// <c>DelegateDeclarationSyntax</c> do not participate) and line-only
+    /// exclusive-end coverage (<see cref="SpanCoverage.SpanCoversLine(FileLinePositionSpan, int)"/>). Do not force
+    /// column 1 when omitted. Do not change omitted-line/omitted-column to
+    /// <c>BaseTypeDeclarationSyntax</c> FirstOrDefault. Do not add enums
+    /// or delegates to the omitted-line set. Column without line keeps
+    /// today's <c>PickOmittedLineMatch</c> after the typeName filter
+    /// (<c>TypeDeclarationSyntax</c> only) rather than substituting each
+    /// candidate's own start line. When column is set with line, picks
+    /// the type whose identifier or declaration span covers that 1-based
+    /// column (same exclusive-end coverage as
+    /// <c>SpanCoverage.SpanCoversColumn</c>). Prefer the
+    /// identifier hit, then the smallest containing type. Nested types,
+    /// enums, and <c>DelegateDeclarationSyntax</c> participate when line
+    /// is set so a covering enum or delegate still reaches
+    /// <c>InvalidSymbolKind</c> rather than retargeting a later class. Do
+    /// not require the declaration to start on <paramref name="line"/>
+    /// when column is set — a split declaration may put the identifier on
+    /// a continuation line. If column is set with line and nothing covers
+    /// that position, return null (TypeNotFound) rather than falling back
+    /// to first-match. After resolving the derived symbol, reference
+    /// discovery keys off that symbol — do not rematch the derived
+    /// declaration by typeName, stale SpanStart, or line.
+    /// </summary>
+    internal static MemberDeclarationSyntax? FindTypeDeclaration(
         SyntaxNode root,
         SemanticModel model,
         string typeName,
-        CancellationToken cancellationToken)
+        int? line,
+        int? column = null,
+        CancellationToken cancellationToken = default)
     {
         var simpleName = typeName.Contains('.')
             ? typeName[(typeName.LastIndexOf('.') + 1)..]
             : typeName;
 
-        var matches = root.DescendantNodes()
+        var typeCandidates = root.DescendantNodes()
             .OfType<TypeDeclarationSyntax>()
             .Where(type => type.Identifier.Text == simpleName)
             .ToList();
 
+        // Line set (including column+line) uses BaseTypeDeclarationSyntax
+        // (enum) plus DelegateDeclarationSyntax so a covering enum or
+        // delegate reaches InvalidSymbolKind rather than retargeting a
+        // later class. Omitted-line / column-without-line stay
+        // TypeDeclarationSyntax only — do not switch that set to
+        // BaseTypeDeclarationSyntax (that would add enums).
+        var lineCandidates = line.HasValue
+            ? root.DescendantNodes()
+                .OfType<BaseTypeDeclarationSyntax>()
+                .Where(t => t.Identifier.Text == simpleName)
+                .Cast<MemberDeclarationSyntax>()
+                .Concat(root.DescendantNodes()
+                    .OfType<DelegateDeclarationSyntax>()
+                    .Where(d => d.Identifier.Text == simpleName))
+                .ToList()
+            : typeCandidates.Cast<MemberDeclarationSyntax>().ToList();
+
+        // Column without line is not a source position: substituting each
+        // candidate's own start line would match every equally-aligned
+        // same-name type and could silently pick the shortest. Keep
+        // today's PickOmittedLineMatch after the typeName filter
+        // (TypeDeclarationSyntax only).
+        if (column.HasValue && !line.HasValue)
+            return PickOmittedLineMatch(typeCandidates, model, typeName, cancellationToken);
+
+        if (column.HasValue)
+        {
+            // Do not require the declaration to start on `line` — a split
+            // type's identifier may live on a continuation line whose
+            // declaration span still covers that column. Prefer the
+            // identifier hit, then the smallest containing type (nested
+            // over outer). Include enum and delegate candidates so a
+            // covering enum or delegate still reaches InvalidSymbolKind.
+            // Do not silently pick the first when a covering node exists
+            // elsewhere — scan every candidate. If nothing covers this
+            // position, keep today's not-found (null) rather than
+            // inventing a first-match.
+            return lineCandidates
+                .Where(t => TypeCoverage.TypeCoversColumn(t, line!.Value, column.Value))
+                .OrderBy(t => TypeCoverage.IdentifierCoversColumn(t, line!.Value, column.Value) ? 0 : 1)
+                .ThenBy(t => t.Span.Length)
+                .FirstOrDefault();
+        }
+
+        if (!line.HasValue)
+            return PickOmittedLineMatch(typeCandidates, model, typeName, cancellationToken);
+
+        // Line set: include BaseTypeDeclarationSyntax (enum) and
+        // DelegateDeclarationSyntax in the covering-line set. Do not
+        // require the declaration to start on `line` — a split type's
+        // identifier may live on a continuation line whose declaration
+        // span still covers that line. Prefer the identifier hit, then
+        // the smallest containing type (nested over outer). Include enum
+        // and delegate candidates. Do not silently pick the first when a
+        // covering node exists elsewhere — scan every candidate. If
+        // nothing covers this line, keep today's TypeDeclarationSyntax
+        // first-match / FQN semantic pick rather than inventing a
+        // not-found (enums and delegates stay out of that omitted-line
+        // fallback).
+        if (lineCandidates.Count == 0)
+            return null;
+
+        return lineCandidates
+            .Where(t => TypeCoverage.TypeCoversLine(t, line.Value))
+            .OrderBy(t => TypeCoverage.IdentifierCoversLine(t, line.Value) ? 0 : 1)
+            .ThenBy(t => t.Span.Length)
+            .FirstOrDefault()
+            ?? PickOmittedLineMatch(typeCandidates, model, typeName, cancellationToken);
+    }
+
+    private static TypeDeclarationSyntax? PickOmittedLineMatch(
+        List<TypeDeclarationSyntax> matches,
+        SemanticModel model,
+        string typeName,
+        CancellationToken cancellationToken)
+    {
         if (matches.Count == 0)
             return null;
 
@@ -245,33 +712,6 @@ public sealed class UseBaseTypeOperation : RefactoringOperationBase<UseBaseTypeP
         }
 
         return match;
-    }
-
-    /// <summary>
-    /// Rejects documents that cannot receive source edits.
-    /// </summary>
-    internal static void ValidateDocumentIsEditable(Document document, Microsoft.CodeAnalysis.Workspace workspace)
-    {
-        if (document is SourceGeneratedDocument)
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (source-generated).");
-        }
-
-        if (string.IsNullOrWhiteSpace(document.FilePath) || !File.Exists(document.FilePath))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable.");
-        }
-
-        if (!workspace.CanApplyChange(ApplyChangesKind.ChangeDocument))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (workspace cannot apply changes).");
-        }
     }
 
     private async Task<List<TypeReference>> FindTypeReferencesAsync(
@@ -651,24 +1091,9 @@ public sealed class UseBaseTypeOperation : RefactoringOperationBase<UseBaseTypeP
         return ImplementsInterfaceMember(property);
     }
 
-    private static bool ImplementsInterfaceMember(ISymbol symbol)
-    {
-        var containing = symbol.ContainingType;
-        if (containing == null)
-            return false;
-
-        foreach (var iface in containing.AllInterfaces)
-        {
-            foreach (var member in iface.GetMembers(symbol.Name))
-            {
-                var implementation = containing.FindImplementationForInterfaceMember(member);
-                if (implementation != null && SymbolEqualityComparer.Default.Equals(implementation, symbol))
-                    return true;
-            }
-        }
-
-        return false;
-    }
+    private static bool ImplementsInterfaceMember(ISymbol symbol) =>
+        symbol.ContainingType is { } containing &&
+        MethodInterfaceHelpers.ImplicitlyImplementsInterfaceMember(symbol, containing);
 
     private async Task<bool> UsagesCompatibleWithBaseAsync(
         ISymbol symbol,
@@ -680,7 +1105,10 @@ public sealed class UseBaseTypeOperation : RefactoringOperationBase<UseBaseTypeP
         if (symbol is IMethodSymbol method &&
             GetOutermostTypeSyntax(candidate.TypeSyntax).Parent is MethodDeclarationSyntax or LocalFunctionStatementSyntax)
         {
-            return await AnalyzeMethodReturnUsagesAsync(method, derived, baseType, cancellationToken);
+            if (!await AnalyzeMethodReturnUsagesAsync(method, derived, baseType, cancellationToken))
+                return false;
+
+            return await InactiveUsagesCompatibleWithBaseAsync(method, derived, baseType, isMethodReturn: true, cancellationToken);
         }
 
         var references = await SymbolFinder.FindReferencesAsync(symbol, Context.Solution, cancellationToken);
@@ -703,7 +1131,339 @@ public sealed class UseBaseTypeOperation : RefactoringOperationBase<UseBaseTypeP
             }
         }
 
+        // FindReferencesAsync only sees the active configuration. A derived-only
+        // member under #else / #if !DEBUG would otherwise allow a widen that
+        // breaks Release (CS1061, #2944).
+        return await InactiveUsagesCompatibleWithBaseAsync(symbol, derived, baseType, isMethodReturn: false, cancellationToken);
+    }
+
+    /// <summary>
+    /// False when disabled preprocessor text that can see <paramref name="symbol"/>
+    /// uses it in a way <paramref name="baseType"/> cannot satisfy. Locals and
+    /// parameters scan their enclosing member; private members scan their
+    /// containing type; other members scan every C# document (#2944).
+    /// </summary>
+    private async Task<bool> InactiveUsagesCompatibleWithBaseAsync(
+        ISymbol symbol,
+        INamedTypeSymbol derived,
+        INamedTypeSymbol baseType,
+        bool isMethodReturn,
+        CancellationToken cancellationToken)
+    {
+        // An indexer is used as `x[i]`, never by its metadata name (`this[]`).
+        var isIndexer = symbol is IPropertySymbol { IsIndexer: true };
+        foreach (var scope in await GetInactiveScanScopesAsync(symbol, cancellationToken))
+        {
+            if (!InactiveIdentifierUsesCompatible(scope, symbol.Name, derived, baseType, isMethodReturn, isIndexer))
+                return false;
+        }
+
         return true;
+    }
+
+    private async Task<IReadOnlyList<SyntaxNode>> GetInactiveScanScopesAsync(
+        ISymbol symbol,
+        CancellationToken cancellationToken)
+    {
+        var scopes = new List<SyntaxNode>();
+        var isLocal = symbol is ILocalSymbol or IParameterSymbol or IRangeVariableSymbol ||
+                      symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction };
+        if (isLocal)
+        {
+            foreach (var syntaxRef in symbol.DeclaringSyntaxReferences)
+            {
+                var node = await syntaxRef.GetSyntaxAsync(cancellationToken);
+                SyntaxNode? scope = node.FirstAncestorOrSelf<MethodDeclarationSyntax>();
+                scope ??= node.FirstAncestorOrSelf<AccessorDeclarationSyntax>();
+                scope ??= node.FirstAncestorOrSelf<BaseMethodDeclarationSyntax>();
+                scope ??= node.FirstAncestorOrSelf<BasePropertyDeclarationSyntax>();
+                scope ??= node.FirstAncestorOrSelf<TypeDeclarationSyntax>();
+                scope ??= node.SyntaxTree.GetRoot(cancellationToken);
+                scopes.Add(scope);
+            }
+
+            return scopes;
+        }
+
+        if (symbol.DeclaredAccessibility == Accessibility.Private && symbol.ContainingType != null)
+        {
+            foreach (var syntaxRef in symbol.ContainingType.DeclaringSyntaxReferences)
+                scopes.Add(await syntaxRef.GetSyntaxAsync(cancellationToken));
+
+            return scopes;
+        }
+
+        foreach (var document in AllFilesDocumentHelpers.EnumerateCsharpDocuments(Context.Solution))
+        {
+            var root = await document.GetSyntaxRootAsync(cancellationToken);
+            if (root != null)
+                scopes.Add(root);
+        }
+
+        return scopes;
+    }
+
+    private static bool InactiveIdentifierUsesCompatible(
+        SyntaxNode scope,
+        string identifier,
+        INamedTypeSymbol derived,
+        INamedTypeSymbol baseType,
+        bool isMethodReturn,
+        bool isIndexer)
+    {
+        foreach (var trivia in scope.DescendantTrivia(descendIntoTrivia: true))
+        {
+            if (!trivia.IsKind(SyntaxKind.DisabledTextTrivia))
+                continue;
+
+            var compatible = isIndexer
+                ? InactiveIndexerTextCompatibleWithBase(trivia.ToFullString(), derived, baseType)
+                : InactiveTextCompatibleWithBase(trivia.ToFullString(), identifier, derived, baseType, isMethodReturn);
+            if (!compatible)
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Lexes disabled text so comments and string literals are not treated as
+    /// code, then requires every use of <paramref name="identifier"/> to be a
+    /// member access the base can satisfy (<c>x.M</c> / <c>x?.M</c>, or
+    /// <c>Get().M</c> for a method-return candidate).
+    /// </summary>
+    internal static bool InactiveTextCompatibleWithBase(
+        string text,
+        string identifier,
+        INamedTypeSymbol derived,
+        INamedTypeSymbol baseType,
+        bool isMethodReturn)
+    {
+        var tokens = SyntaxFactory.ParseTokens(text)
+            .Where(token => !token.IsKind(SyntaxKind.EndOfFileToken))
+            .ToList();
+
+        if (!InterpolationHolesCompatible(
+                tokens,
+                identifier,
+                hole => InactiveTextCompatibleWithBase(hole, identifier, derived, baseType, isMethodReturn)))
+        {
+            return false;
+        }
+
+        return InactiveTokensCompatibleWithBase(tokens, 0, tokens.Count, identifier, derived, baseType, isMethodReturn);
+    }
+
+    /// <summary>
+    /// <c>ParseTokens</c> lexes a whole interpolated string (<c>$"…"</c>,
+    /// <c>$@"…"</c>, <c>$"""…"""</c>) as one token, so uses inside its holes
+    /// are invisible to the token scan (#2944). Re-parses each such token and
+    /// runs <paramref name="checkHole"/> on every hole expression and
+    /// alignment (recursing into nested interpolated strings). If the token
+    /// cannot be re-parsed as an interpolated string and its text mentions
+    /// <paramref name="identifier"/> (or, when null, contains a hole at all),
+    /// declines conservatively.
+    /// </summary>
+    private static bool InterpolationHolesCompatible(
+        List<SyntaxToken> tokens,
+        string? identifier,
+        Func<string, bool> checkHole)
+    {
+        foreach (var token in tokens)
+        {
+            if (!token.IsKind(SyntaxKind.InterpolatedStringToken))
+                continue;
+
+            var expression = SyntaxFactory.ParseExpression(token.Text);
+            if (expression is not InterpolatedStringExpressionSyntax interpolated ||
+                expression.FullSpan.Length != token.Text.Length ||
+                expression.ContainsDiagnostics)
+            {
+                var mentionsCandidate = identifier == null
+                    ? token.Text.Contains('{', StringComparison.Ordinal)
+                    : token.Text.Contains(identifier, StringComparison.Ordinal);
+                if (mentionsCandidate)
+                    return false;
+
+                continue;
+            }
+
+            foreach (var hole in interpolated.Contents.OfType<InterpolationSyntax>())
+            {
+                if (!checkHole(hole.Expression.ToFullString()))
+                    return false;
+
+                if (hole.AlignmentClause != null && !checkHole(hole.AlignmentClause.Value.ToFullString()))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Indexer return-type variant: disabled text cannot be bound, so any
+    /// element access followed by a member (<c>x[i].M</c> / <c>x[i]?.M</c>)
+    /// must name a member the base can satisfy. Conservative: unrelated
+    /// element accesses with a derived-only member also decline the widen.
+    /// </summary>
+    internal static bool InactiveIndexerTextCompatibleWithBase(
+        string text,
+        INamedTypeSymbol derived,
+        INamedTypeSymbol baseType)
+    {
+        var tokens = SyntaxFactory.ParseTokens(text)
+            .Where(token => !token.IsKind(SyntaxKind.EndOfFileToken))
+            .ToList();
+
+        if (!InterpolationHolesCompatible(
+                tokens,
+                identifier: null,
+                hole => InactiveIndexerTextCompatibleWithBase(hole, derived, baseType)))
+        {
+            return false;
+        }
+
+        for (var index = 0; index < tokens.Count; index++)
+        {
+            if (!tokens[index].IsKind(SyntaxKind.CloseBracketToken))
+                continue;
+
+            var i = index + 1;
+            if (i < tokens.Count && tokens[i].IsKind(SyntaxKind.QuestionToken))
+                i++;
+
+            if (i + 1 >= tokens.Count ||
+                !tokens[i].IsKind(SyntaxKind.DotToken) ||
+                !tokens[i + 1].IsKind(SyntaxKind.IdentifierToken))
+            {
+                continue;
+            }
+
+            if (!IsMemberAvailableOnBase(tokens[i + 1].ValueText, derived, baseType))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool InactiveTokensCompatibleWithBase(
+        List<SyntaxToken> tokens,
+        int start,
+        int end,
+        string identifier,
+        INamedTypeSymbol derived,
+        INamedTypeSymbol baseType,
+        bool isMethodReturn)
+    {
+        for (var index = start; index < end; index++)
+        {
+            var token = tokens[index];
+            if (!token.IsKind(SyntaxKind.IdentifierToken) || token.ValueText != identifier)
+                continue;
+
+            var i = index + 1;
+            if (isMethodReturn)
+            {
+                i = SkipBalanced(tokens, i, SyntaxKind.LessThanToken, SyntaxKind.GreaterThanToken);
+                if (i >= tokens.Count || !tokens[i].IsKind(SyntaxKind.OpenParenToken))
+                    return false;
+
+                var argsStart = i + 1;
+                i = SkipBalanced(tokens, i, SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken);
+
+                // Nested calls in the argument list (Get(Get(x)).M) are uses too.
+                if (!InactiveTokensCompatibleWithBase(tokens, argsStart, Math.Max(argsStart, i - 1), identifier, derived, baseType, isMethodReturn))
+                    return false;
+            }
+
+            if (i < tokens.Count && tokens[i].IsKind(SyntaxKind.QuestionToken))
+                i++;
+
+            // Some other use of the identifier (call argument, assignment, …)
+            // cannot be proven safe without a bind.
+            if (i + 1 >= tokens.Count ||
+                !tokens[i].IsKind(SyntaxKind.DotToken) ||
+                !tokens[i + 1].IsKind(SyntaxKind.IdentifierToken))
+            {
+                return false;
+            }
+
+            if (!IsMemberAvailableOnBase(tokens[i + 1].ValueText, derived, baseType))
+                return false;
+
+            index = i + 1;
+        }
+
+        return true;
+    }
+
+    private static int SkipBalanced(List<SyntaxToken> tokens, int i, SyntaxKind open, SyntaxKind close)
+    {
+        if (i >= tokens.Count || !tokens[i].IsKind(open))
+            return i;
+
+        var depth = 0;
+        for (; i < tokens.Count; i++)
+        {
+            if (tokens[i].IsKind(open))
+                depth++;
+            else if (tokens[i].IsKind(close) && --depth == 0)
+                return i + 1;
+        }
+
+        return i;
+    }
+
+    /// <summary>
+    /// True only when looking up <paramref name="memberName"/> through the base
+    /// resolves the same member set as through the derived type: no derived
+    /// member of that name hides or overloads the base, and the base exposes an
+    /// accessible instance member of that name.
+    /// </summary>
+    private static bool IsMemberAvailableOnBase(string memberName, INamedTypeSymbol derived, INamedTypeSymbol baseType)
+    {
+        for (var type = (INamedTypeSymbol?)derived; type != null; type = type.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, baseType.OriginalDefinition))
+                break;
+
+            foreach (var member in type.GetMembers(memberName))
+            {
+                if (member.IsImplicitlyDeclared)
+                    continue;
+
+                if (!IsAvailableOn(member, baseType))
+                    return false;
+            }
+        }
+
+        var baseSide = new List<INamedTypeSymbol>();
+        for (var type = (INamedTypeSymbol?)baseType; type != null; type = type.BaseType)
+            baseSide.Add(type);
+        baseSide.AddRange(baseType.AllInterfaces);
+        if (baseType.TypeKind == TypeKind.Interface)
+        {
+            var root = derived;
+            while (root.BaseType != null)
+                root = root.BaseType;
+            if (root.SpecialType == SpecialType.System_Object)
+                baseSide.Add(root);
+        }
+
+        foreach (var type in baseSide)
+        {
+            foreach (var member in type.GetMembers(memberName))
+            {
+                if (member.IsStatic || member is ITypeSymbol)
+                    continue;
+
+                if (member.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal)
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private async Task<bool> AnalyzeMethodReturnUsagesAsync(
@@ -1079,7 +1839,7 @@ public sealed class UseBaseTypeOperation : RefactoringOperationBase<UseBaseTypeP
             if (document == null)
                 throw new RefactoringException(ErrorCodes.RoslynError, "Could not locate document to update.");
 
-            ValidateDocumentIsEditable(document, document.Project.Solution.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(document, document.Project.Solution.Workspace);
 
             var root = await document.GetSyntaxRootAsync(cancellationToken);
             if (root == null)

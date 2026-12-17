@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Encapsulate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,47 +33,26 @@ public sealed class EncapsulateFieldTool : IToolHandler
     public string Name => "encapsulate_field";
 
     /// <inheritdoc />
-    public string Description => "Convert a field to a property with backing field.";
+    public string Description =>
+        "Wrap a field in a property, keeping the field as its private backing field; references in the same class stay on the field. Without allFiles, sourceFile is required; allFiles encapsulates every eligible field and excludes fieldName, line, column and propertyName.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "fieldName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file"
-            },
-            fieldName = new
-            {
-                type = "string",
-                description = "Name of the field to encapsulate"
-            },
-            propertyName = new
-            {
-                type = "string",
-                description = "Name for the property. If not specified, derives from field name (e.g., _name -> Name)"
-            },
-            readOnly = new
-            {
-                type = "boolean",
-                description = "Create read-only property (getter only)",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            fieldName = Str("Field to encapsulate"),
+            line = Line,
+            column = Column,
+            propertyName = Str("Property name; omitted derives it (_name -> Name)"),
+            readOnly = Bool(false, "Getter only"),
+            updateReferences = Bool(true, "Point references outside the class at the property"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -101,9 +81,13 @@ public sealed class EncapsulateFieldTool : IToolHandler
             var @params = new EncapsulateFieldParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 FieldName = args.FieldName,
+                Line = args.Line,
+                Column = args.Column,
                 PropertyName = args.PropertyName,
                 ReadOnly = args.ReadOnly ?? false,
+                UpdateReferences = args.UpdateReferences ?? true,
                 Preview = args.Preview ?? false
             };
 
@@ -132,10 +116,14 @@ public sealed class EncapsulateFieldTool : IToolHandler
     private sealed class EncapsulateFieldArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string FieldName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? FieldName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
         public string? PropertyName { get; init; }
         public bool? ReadOnly { get; init; }
+        public bool? UpdateReferences { get; init; }
         public bool? Preview { get; init; }
     }
 }

@@ -8,7 +8,7 @@
 
 Let AI assistants like Claude safely refactor your C# codebase using the same Roslyn compiler platform that powers Visual Studio.
 
-Roslyn MCP Server is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that exposes **62 Roslyn-powered tools** to AI assistants and other MCP clients. It combines 36 refactoring operations, 5 code navigation tools, 6 analysis and metrics tools, 5 code generation tools, and 10 code conversion tools -- giving your AI deep code intelligence, comprehensive refactoring, and modern C# syntax transformations with full solution-wide reference tracking and preview support.
+Roslyn MCP Server is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that exposes **66 Roslyn-powered tools** to AI assistants and other MCP clients. It combines 37 refactoring operations, 5 code navigation tools, 6 analysis and metrics tools, 5 code generation tools, and 13 code conversion tools -- giving your AI deep code intelligence, comprehensive refactoring, and modern C# syntax transformations with full solution-wide reference tracking and preview support.
 
 ---
 
@@ -30,7 +30,7 @@ Roslyn MCP Server is a [Model Context Protocol (MCP)](https://modelcontextprotoc
 
 ## Why RoslynMcpServer?
 
-- **62 tools** -- refactoring, navigation, analysis, generation, and conversion tools, the most comprehensive Roslyn MCP server available
+- **55 tools** -- refactoring, navigation, analysis, generation, and conversion tools, the most comprehensive Roslyn MCP server available, with short schemas and edits that tidy their own usings and formatting
 - **Preview mode on every operation** -- see exactly what will change before applying
 - **Atomic file writes with rollback** -- if any file write fails, all changes are reverted
 - **Solution-wide reference updates** -- renames and moves propagate across your entire solution
@@ -102,7 +102,7 @@ Claude will use the `rename_symbol` tool to rename the class and update every re
 
 ## Standalone CLI
 
-All 62 tools are also available as a standalone CLI for use in scripts, CI/CD pipelines, and terminals without an AI assistant.
+All 66 operations are also available as standalone CLI commands (one command per operation, under the pre-0.20 names in kebab-case) for use in scripts, CI/CD pipelines, and terminals without an AI assistant.
 
 ### Install
 
@@ -129,6 +129,15 @@ roslyn-cli C:/path/to/MySolution.sln rename-symbol --source-file C:/path/to/Foo.
 
 # Get compiler diagnostics (errors only), pipe to jq
 roslyn-cli C:/path/to/MySolution.sln get-diagnostics --severity-filter Error | jq '.data'
+
+# Count diagnostics per ID and severity instead of listing them
+roslyn-cli C:/path/to/MySolution.sln get-diagnostics --summary
+
+# Count symbols matching a name per kind instead of listing them
+roslyn-cli C:/path/to/MySolution.sln search-symbols --query Service --summary
+
+# Count references to a symbol per file instead of listing them
+roslyn-cli C:/path/to/MySolution.sln find-references --source-file C:/path/to/Foo.cs --symbol-name Foo --summary
 
 # Preview a refactoring without applying
 roslyn-cli C:/path/to/MySolution.sln extract-method --source-file Foo.cs --start-line 10 --end-line 20 --method-name DoWork --preview
@@ -182,132 +191,117 @@ Config file locations:
 
 ## Available Tools
 
-All tools accept a `solutionPath` parameter (absolute path to a `.sln`, `.slnx`, or `.csproj` file). Refactoring tools also accept a `preview` parameter (set to `true` to see changes without applying them).
+55 tools. All take `solutionPath` (absolute `.sln`, `.slnx` or `.csproj`). Edit tools take `preview` (return the changes without writing) and `tidy` (default `true`: after the edit, in the same call, add the usings the edit needs, remove the usings it made unused, sort the usings when they were sorted before, and format the lines the edit changed, leaving every other line as it was; `false` leaves them as the edit wrote them). Tools with a mode argument (`mode`, `kind`, `action`, `from`, `isStatic`) serve several related operations; see the CHANGELOG for the names they replace.
 
-### Move and Rename
+### Navigation and query
 
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `move_type_to_file` | Move a C# type declaration to a different file. Updates all references automatically. | `sourceFile`, `symbolName`, `targetFile`, `createTargetFile` |
-| `move_type_to_namespace` | Change the namespace of a C# type. Updates all using directives and qualified references. | `sourceFile`, `symbolName`, `targetNamespace`, `updateFileLocation` |
-| `rename_symbol` | Rename any C# symbol (type, method, property, field, variable, etc.) with automatic reference updates across the solution. | `sourceFile`, `symbolName`, `newName`, `line`, `column`, `renameOverloads`, `renameFile` |
-| `rename_file_to_match_type` | Rename a source file so its name matches the primary type declared in it, without renaming the type or its references. | `sourceFile`, `typeName`, `line`, `column` |
-| `rename_namespace` | Rename a C# namespace across the solution, updating declarations, using directives, and qualified name references. Does not move folders by default. | `sourceFile`, `namespaceName`, `newName`, `line`, `column`, `updateFolders` |
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `find_references` | Find references to a C# symbol (mode references) or its call sites (mode callers). Locate it by sourceFile plus symbolName or line/column. Filters judge each site's enclosing member (in callers mode, the calling member), combine with AND, and apply before maxResults. summary (references mode) returns per-file counts instead of rows: a files entry per file (count, definitionCount, first line and column; most locations first) and fileCount, over every match (maxResults does not apply). | `sourceFile`, `symbolName`, `line`, `column`, `mode`, `includeDeclaration`, `referenceFile`, `projectPath`, `namespaceFilter`, `accessibilityFilter`, `kindFilter`, `nameFilter`, `staticFilter`, `maxResults`, `summary` |
+| `go_to_definition` | Find where a C# symbol is declared: file, line and column of each definition (several for partial types). definitionFile and projectPath filter before maxResults and exclude metadata definitions. | `sourceFile`, `symbolName`, `line`, `column`, `maxResults`, `definitionFile`, `projectPath` |
+| `get_symbol_info` | Details of a C# symbol: kind, modifiers, type hierarchy, members, parameters, return type and XML docs; metadata types work too. The filters and maxResults apply only to a type's Members (never the target itself, Interfaces or Parameters), judge each member's own symbol, combine with AND and apply before maxResults. Members never include operators, constructors, indexers, accessors or explicit interface implementations. | `sourceFile`, `symbolName`, `line`, `column`, `maxResults`, `kindFilter`, `accessibilityFilter`, `nameFilter`, `namespaceFilter`, `staticFilter`, `abstractFilter`, `sealedFilter` |
+| `find_implementations` | Find the source implementations of a C# interface or interface member across the solution; class targets and overridden class members return nothing. Filters judge each implementation itself (for a member target, the implementing member), combine with AND and apply before maxResults. Metadata implementers are not listed but count toward totalCount. | `sourceFile`, `symbolName`, `line`, `column`, `maxResults`, `implementationFile`, `projectPath`, `transitive`, `namespaceFilter`, `accessibilityFilter`, `kindFilter`, `nameFilter`, `staticFilter`, `abstractFilter` |
+| `search_symbols` | Find C# symbols declared in source whose name contains query (metadata symbols are never returned). Operators, constructors, indexers, accessors and explicit interface implementations are not searched. Filters judge each symbol itself, combine with AND and apply before maxResults; setting staticFilter, abstractFilter or sealedFilter drops namespaces. summary returns per-kind counts (kinds, kindCount) instead of rows and ignores maxResults. | `query`, `kindFilter`, `maxResults`, `sourceFile`, `caseSensitive`, `exactMatch`, `namespaceFilter`, `projectPath`, `accessibilityFilter`, `staticFilter`, `abstractFilter`, `sealedFilter` |
+| `get_type_hierarchy` | Get a C# type's base types, interfaces and derived types (derived types include metadata types). Every filter and maxResults applies only to DerivedTypes, combined with AND and before maxResults; BaseTypes and Interfaces are never filtered or capped. Interface, struct, enum, delegate, static and sealed roots have no DerivedTypes; use find_implementations for implementers. | `sourceFile`, `symbolName`, `line`, `column`, `direction`, `maxResults`, `derivedFile`, `projectPath`, `transitive`, `namespaceFilter`, `accessibilityFilter`, `kindFilter`, `nameFilter`, `abstractFilter` |
+| `get_document_outline` | Outline of the declarations in one C# file (namespaces, types, members) with lines and accessibility. Operators, indexers, finalizers, accessors and local functions are not listed. Filters judge each entry's own symbol (namespaces never match the accessibility, static and abstract filters), combine with AND, keep matches plus their containing types and namespaces, and apply before maxDepth and maxResults. | `sourceFile`, `maxResults`, `maxDepth`, `kindFilter`, `nameFilter`, `accessibilityFilter`, `namespaceFilter`, `staticFilter`, `abstractFilter` |
+| `roslyn_query_symbols` | Return the solution's symbols that match a SymbolPredicate, evaluated in one pass. Fields set on one predicate object combine with AND; nameMatches takes a glob, /regex/ or substring. | `predicate`, `maxResults` |
 
-### Extract
+### Analysis
 
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `extract_method` | Extract selected code into a new method. Automatically detects parameters and return values. | `sourceFile`, `startLine`, `startColumn`, `endLine`, `endColumn`, `methodName`, `visibility` |
-| `extract_variable` | Extract an expression to a local variable. | `sourceFile`, `startLine`, `startColumn`, `endLine`, `endColumn`, `variableName`, `useVar`, `replaceAll` |
-| `extract_constant` | Extract a literal value to a named constant. | `sourceFile`, `startLine`, `startColumn`, `endLine`, `endColumn`, `constantName`, `visibility`, `replaceAll` |
-| `extract_interface` | Extract an interface from a class's public members. | `sourceFile`, `typeName`, `interfaceName`, `members`, `targetFile`, `separateFile` |
-| `extract_base_class` | Extract members to a new base class. | `sourceFile`, `typeName`, `baseClassName`, `members`, `targetFile`, `separateFile`, `makeAbstract` |
-| `pull_members_up` | Move selected members from a derived type onto an existing base class or interface. | `sourceFile`, `typeName`, `members`, `targetBaseType`, `makeAbstract` |
-| `push_members_down` | Move selected members from a base type down onto derived types. | `sourceFile`, `typeName`, `members`, `targetDerivedTypes`, `leaveAbstract` |
-| `use_base_type` | Replace derived-type references with a compatible base type or interface. | `sourceFile`, `typeName`, `targetBaseType` |
-| `introduce_field` | Turn a selected local variable or expression into a class field, optionally initializing it in a constructor. | `sourceFile`, `startLine`, `startColumn`, `endLine`, `endColumn`, `fieldName`, `isReadonly`, `isStatic`, `initializeInConstructor`, `replaceAll` |
-| `safe_delete` | Delete a selected symbol only when it has no remaining references. If usages exist, reject with their locations. | `sourceFile`, `startLine`, `startColumn`, `endLine`, `endColumn`, `symbolName` |
-| `make_static` | Make a selected instance method static when it does not use instance state. Adds the static modifier and updates call sites and method-group conversions to the containing type name. | `sourceFile`, `startLine`, `startColumn`, `endLine`, `endColumn`, `symbolName` |
-| `make_non_static` | Make a selected static method an instance method when a valid instance receiver exists. Removes the static modifier and updates type-name call sites and method-group conversions to an instance receiver (or `this` in the same type). | `sourceFile`, `startLine`, `startColumn`, `endLine`, `endColumn`, `symbolName` |
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `get_diagnostics` | Compiler diagnostics for the solution, one project or one file. The site filters (namespace, accessibility, kind, name, static) judge each diagnostic's site: the member it is attached to, else the enclosing member or type, looking through lambdas and local functions; namespace-level diagnostics and those with no source location never match them. All filters combine with AND and apply before maxResults; when truncated, note gives the next offset. summary returns per-ID counts instead of rows: a summary entry per diagnostic ID (count, fileCount, most severe severity, first message and location; most frequent first) and severityCounts, over every match (offset and maxResults do not apply). | `sourceFile`, `severityFilter`, `maxResults`, `offset`, `diagnosticIds`, `excludeDiagnosticIds`, `projectPath`, `namespaceFilter`, `accessibilityFilter`, `messageFilter`, `kindFilter`, `nameFilter`, `staticFilter`, `summary` |
+| `get_code_metrics` | Calculate cyclomatic complexity, lines of code, maintainability index, class coupling and inheritance depth for a C# type, method or whole file. With no symbolName or line, measures the file; column counts only with line. | `sourceFile`, `symbolName`, `line`, `column` |
+| `analyze_flow` | Analyze a region of C# code. kind control: reachability, returns, exit points (break, continue, goto, throw) and entry points. kind data: variables read, written, captured, and flowing in and out. The region is whole lines unless startColumn/endColumn trim it. | `sourceFile`, `kind`, `startLine`, `endLine`, `startColumn`, `endColumn` |
+| `diagnose` | Check the Roslyn MCP server's environment and workspace health. | `verbose` |
 
-### Inline
+### Using directives and formatting
 
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `inline_method` | Inline a method by replacing call sites with the method body. Optionally remove the method. | `sourceFile`, `methodName`, `line`, `column`, `callSiteLocation`, `removeMethod` |
-| `inline_variable` | Inline a local variable by replacing all usages with its initializer value. | `sourceFile`, `variableName`, `line` |
-| `inline_constant` | Inline a const field by replacing references with a formatted literal. Optionally remove the constant. | `sourceFile`, `constantName`, `typeName`, `removeConstant` |
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `organize_usings` | Organize using directives: add missing, remove unused, then sort (each step on by default). In preview, each step is computed against the current file. | `sourceFile`, `allFiles`, `add`, `removeUnused`, `sort`, `systemFirst`, `preview` |
+| `format_document` | Format a C# file with Roslyn's formatter, or with allFiles every C# file in the solution (sourceFile optional then). | `sourceFile`, `allFiles`, `preview` |
 
-### Signature and Encapsulation
+### Rename and move
 
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `change_signature` | Add, remove, or reorder method parameters and update all call sites. | `sourceFile`, `methodName`, `parameters` (array of changes), `line` |
-| `add_parameter` | Add a named parameter to a method and update call sites, overrides, and interface implementations. | `sourceFile`, `methodName`, `parameterName`, `parameterType`, `defaultValue`, `position`, `line`, `column`, `updateOverrides`, `updateImplementations` |
-| `remove_parameter` | Remove a named parameter from a method and drop matching call-site arguments, updating overrides and interface implementations. | `sourceFile`, `methodName`, `parameterName`, `line`, `column`, `force`, `updateOverrides`, `updateImplementations` |
-| `reorder_parameters` | Reorder a method's parameters by a 0-based permutation and update positional call-site arguments, updating overrides and interface implementations. | `sourceFile`, `methodName`, `newOrder`, `line`, `column`, `updateOverrides`, `updateImplementations` |
-| `change_return_type` | Change a method's return type and update return statements when the conversion is safe, updating overrides and interface implementations. | `sourceFile`, `methodName`, `newReturnType`, `line`, `column`, `updateOverrides`, `updateImplementations`, `convertReturnStatements` |
-| `encapsulate_field` | Convert a field to a property with backing field. | `sourceFile`, `fieldName`, `propertyName`, `readOnly` |
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `rename_symbol` | Rename a C# symbol and update every reference in the solution. Single-site needs sourceFile. allFiles applies to every eligible declaration named symbolName and excludes line and column. | `sourceFile`, `allFiles`, `symbolName`, `newName`, `line`, `column`, `renameOverloads`, `renameImplementations`, `renameFile`, `renameInComments`, `renameInStrings`, `preview`, `tidy` |
+| `rename_namespace` | Rename a C# namespace: declarations, usings and qualified references. Single-site needs sourceFile and namespaceName; line with column picks the smallest namespace covering that column. allFiles applies to every eligible top-level namespace declaration and excludes namespaceName, line and column. renameInComments and renameInStrings apply only to last-segment renames. | `sourceFile`, `allFiles`, `namespaceName`, `newName`, `line`, `column`, `updateFolders`, `renameInComments`, `renameInStrings`, `preview`, `tidy` |
+| `rename_file_to_match_type` | Rename a source file to match the primary type it declares; the type is not renamed. Single-site needs sourceFile; typeName, or line with column (smallest type covering it), picks among several types. allFiles applies to every unambiguous mismatched single-type file and excludes typeName, line and column. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `preview` |
+| `move_type_to_file` | Move a C# type declaration to another file and update references. Single-site needs sourceFile, symbolName and targetFile; several same-named top-level types without a picking line (declaration or identifier line, plus column) fail as ambiguous. allFiles moves every eligible top-level type to {directory}/{TypeName}.cs and excludes symbolName, targetFile, line and column. | `sourceFile`, `allFiles`, `symbolName`, `line`, `column`, `targetFile`, `createTargetFile`, `preview`, `tidy` |
+| `move_type_to_namespace` | Move a C# type to another namespace and update usings and qualified references. Single-site needs sourceFile and symbolName; several same-named top-level types without a picking line (declaration or identifier line, plus column) fail as ambiguous. allFiles moves every eligible top-level type and excludes symbolName, line and column. | `sourceFile`, `allFiles`, `symbolName`, `line`, `column`, `targetNamespace`, `updateFileLocation`, `preview`, `tidy` |
+
+### Extract and introduce
+
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `extract_method` | Extract a selection into a new method; parameters and return values are detected. Single-site needs sourceFile, the selection range and methodName. allFiles applies to every eligible run of 2+ statements (naming each method from its text) and excludes the range and methodName; sites that cannot honor visibility or makeStatic are skipped. | `sourceFile`, `allFiles`, `startLine`, `startColumn`, `endLine`, `endColumn`, `methodName`, `visibility`, `makeStatic`, `preview`, `tidy` |
+| `extract_variable` | Extract an expression into a local variable. Single-site needs sourceFile, the expression range and variableName. allFiles applies to every eligible outermost non-trivial expression (naming each variable from its text) and excludes the range and variableName; sites that cannot honor useVar or replaceAll are skipped. | `sourceFile`, `allFiles`, `startLine`, `startColumn`, `endLine`, `endColumn`, `variableName`, `useVar`, `replaceAll`, `preview`, `tidy` |
+| `extract_constant` | Extract a literal into a named constant. Single-site needs sourceFile, the literal range and constantName. allFiles applies to every eligible compile-time literal (naming each constant from its value) and excludes the range and constantName; sites that cannot honor visibility or replaceAll are skipped. | `sourceFile`, `allFiles`, `startLine`, `startColumn`, `endLine`, `endColumn`, `constantName`, `visibility`, `replaceAll`, `preview`, `tidy` |
+| `extract_interface` | Extract an interface from a type's public members, indexers included. Single-site needs sourceFile, typeName and interfaceName; line and column pick among same-named types. allFiles writes I{TypeName} to a sibling I{TypeName}.cs for every eligible non-static type and excludes typeName, line, column, interfaceName, members and targetFile. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `interfaceName`, `members`, `targetFile`, `separateFile`, `addInterfaceToType`, `preview`, `tidy` |
+| `extract_base_class` | Move members, indexers included, into a new base class. Single-site needs sourceFile, typeName, baseClassName and members; line and column pick among same-named types. allFiles writes {TypeName}Base to a sibling {TypeName}Base.cs for every eligible non-static class and excludes typeName, line, column, baseClassName, members and targetFile. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `baseClassName`, `members`, `targetFile`, `separateFile`, `makeAbstract`, `preview`, `tidy` |
+| `introduce_field` | Turn a selected local or expression into a field of its class. Single-site needs sourceFile, the selection range and fieldName. allFiles promotes every eligible local (naming each field from it) and excludes the range and fieldName; sites that cannot honor the options are skipped. | `sourceFile`, `allFiles`, `startLine`, `startColumn`, `endLine`, `endColumn`, `fieldName`, `isReadonly`, `isStatic`, `initializeInConstructor`, `replaceAll`, `preview`, `tidy` |
+| `introduce_parameter` | Promote a local variable to a parameter of its method and update every call site. Single-site needs sourceFile and line; variableName or column picks the local, and with column the line may be a continuation line. allFiles promotes every eligible local and excludes variableName, line and column. | `sourceFile`, `allFiles`, `variableName`, `line`, `column`, `preview`, `tidy` |
+
+### Inline and delete
+
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `inline_symbol` | Inline a local variable (its initializer), a method (its body at call sites) or a const field (its value) by kind. | `sourceFile`, `kind`, `name`, `typeName`, `line`, `column`, `callSiteLocation`, `removeDeclaration`, `allFiles`, `preview`, `tidy` |
+| `safe_delete` | Delete a selected symbol only if nothing references it; otherwise fail with the usage locations. Single-site needs sourceFile and the symbol's range. allFiles applies to every unused private or local declaration and excludes the range and symbolName. | `sourceFile`, `allFiles`, `startLine`, `startColumn`, `endLine`, `endColumn`, `symbolName`, `preview`, `tidy` |
+
+### Signatures
+
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `change_signature` | Add, remove or reorder a method's parameters and update all call sites. Without allFiles, sourceFile is required; allFiles applies the same parameters to every eligible method and excludes methodName, line and column. | `sourceFile`, `allFiles`, `methodName`, `line`, `column`, `parameters`, `preview`, `tidy` |
+| `add_parameter` | Add a parameter to a method and update call sites, overrides and interface implementations. Without allFiles, give sourceFile and methodName; allFiles adds the same parameter to every eligible method and excludes methodName, line and column. | `sourceFile`, `allFiles`, `methodName`, `parameterName`, `parameterType`, `defaultValue`, `position`, `line`, `column`, `updateOverrides`, `updateImplementations`, `preview`, `tidy` |
+| `remove_parameter` | Remove a parameter from a method and update call sites, overrides and interface implementations. Without allFiles, give sourceFile and methodName; allFiles removes parameterName from every eligible method and excludes methodName, line and column. | `sourceFile`, `allFiles`, `methodName`, `parameterName`, `line`, `column`, `force`, `updateOverrides`, `updateImplementations`, `preview`, `tidy` |
+| `reorder_parameters` | Reorder a method's parameters and update call sites, overrides and interface implementations. Without allFiles, give sourceFile and methodName; allFiles applies the same newOrder to every eligible method and excludes methodName, line and column. | `sourceFile`, `allFiles`, `methodName`, `newOrder`, `line`, `column`, `updateOverrides`, `updateImplementations`, `preview`, `tidy` |
+| `change_return_type` | Change a method's return type and update return statements, overrides and interface implementations. Without allFiles, sourceFile is required; allFiles changes every eligible method whose return type can safely become newReturnType and excludes methodName, line and column. | `sourceFile`, `allFiles`, `methodName`, `newReturnType`, `line`, `column`, `updateOverrides`, `updateImplementations`, `convertReturnStatements`, `preview`, `tidy` |
+| `set_static` | Make a method static (isStatic true; it must not use instance state) or an instance method (false; needs an instance receiver), and update call sites and method groups. | `sourceFile`, `isStatic`, `startLine`, `startColumn`, `endLine`, `endColumn`, `symbolName`, `allFiles`, `preview`, `tidy` |
+
+### Types and hierarchy
+
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `encapsulate_field` | Wrap a field in a property, keeping the field as its private backing field; references in the same class stay on the field. Without allFiles, sourceFile is required; allFiles encapsulates every eligible field and excludes fieldName, line, column and propertyName. | `sourceFile`, `allFiles`, `fieldName`, `line`, `column`, `propertyName`, `readOnly`, `updateReferences`, `preview`, `tidy` |
+| `pull_members_up` | Move members from a derived type onto an existing base class or interface. Without allFiles, give sourceFile, typeName and members; allFiles pulls every pullable member of each eligible type onto its nearest class base (or its single interface) and excludes typeName, line, column, members and targetBaseType. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `members`, `targetBaseType`, `makeAbstract`, `preview`, `tidy` |
+| `push_members_down` | Move members from a base type down onto its derived types. Without allFiles, give sourceFile, typeName and members; allFiles pushes every pushable member of each eligible base type onto all its direct derived types and excludes typeName, line, column, members and targetDerivedTypes. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `members`, `targetDerivedTypes`, `leaveAbstract`, `preview`, `tidy` |
+| `use_base_type` | Replace references to a type with a compatible base type or interface. Without allFiles, give sourceFile and typeName; allFiles rewrites eligible references of every type and excludes typeName, line and column. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `targetBaseType`, `preview`, `tidy` |
+| `implement_members` | Generate stubs on a type for the members of an interface it declares (kind interface) or for inherited abstract members (kind abstract). | `sourceFile`, `kind`, `typeName`, `interfaceName`, `members`, `explicitImplementation`, `throwNotImplemented`, `replaceExisting`, `line`, `column`, `allFiles`, `preview`, `tidy` |
 
 ### Generate
 
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `generate_constructor` | Generate a constructor that initializes fields and/or properties of a type (`includeProperties`: default true includes settable properties, false uses instance fields only unless `members` names a property; `includeInheritedMembers`: default false keeps this-type-only collection, true also collects accessible instance fields and, when `includeProperties` is true, settable properties declared on base types; `replaceExisting`: replace an existing constructor with the exact same signature instead of failing — optional-parameter / required-parameter ambiguity still fails; `visibility`: default public, also `private` / `protected` / `internal` / `protected internal` / `private protected`; structs/record structs reject the three protected forms; unsealed-record copy constructors must be public or protected (CS8878); `copyConstructor`: default false keeps today's one-parameter-per-member constructor, true generates a single same-type copy constructor that assigns each selected member from that parameter — derived records whose base is also a record include `: base(other)`; `classBaseCopy`: default false keeps today's class copy-constructor shape, true (requires `copyConstructor`) emits `: base((Base)other)` on an ordinary class when the immediate base has an accessible `Base(Base)` copy constructor and does not reassign inherited members; `callBase`: default false keeps today's non-copy shape (no `: base(...)`), true emits `: base(...)` on an ordinary class or record class when an accessible immediate-base constructor's parameter types are a prefix of the generated constructor — conflicts with `copyConstructor`; record structs / structs ignore `callBase`). | `sourceFile`, `typeName`, `members`, `includeProperties`, `includeInheritedMembers`, `addNullChecks`, `replaceExisting`, `visibility`, `copyConstructor`, `classBaseCopy`, `callBase` |
-| `generate_property` | Generate a property on a type: auto-property `{ get; set; }`, init-only `{ get; init; }`, or a backing-field form when a field is the target (`replaceExisting`: default false keeps today's fail-on-clash; true removes the existing property of that name — including across partials — and inserts a freshly generated one; fields and methods of the same name are never removed; two same-named properties with no single target fail with `NameCollision`). | `sourceFile`, `typeName`, `propertyName`, `propertyType`, `fieldName`, `visibility`, `initOnly`, `replaceExisting` |
-| `generate_method_stub` | Generate a method from an undefined call site, inferring the signature from usage (`throwNotImplemented`: default true emits `throw new NotImplementedException();`; false uses default-return / empty void bodies via `SyntaxGenerationHelper.CreateDefaultReturnBody`; async `Task` / `Task<T>` unwrap so the body compiles; `ref` / `ref readonly` returns still throw; `replaceExisting`: default false keeps today's fail-on-clash; true removes a compatible ordinary method — same name, type-parameter arity, parameter count, parameter types in order, and `RefKind` — including across partials, then inserts a freshly generated stub; constructors, operators, local functions, explicit interface implementations, and accessors are never replaced; two compatible ordinary methods with no single target fail with `NameCollision`). | `sourceFile`, `line`, `column`, `methodName`, `returnType`, `visibility`, `generateAsync`, `throwNotImplemented`, `replaceExisting` |
-| `generate_overrides` | Generate override methods for base class virtual/abstract members (`callBase`: default true emits `base.M(...)` for non-abstract virtual methods and `return base.Prop;` / `base.Prop = value;` for non-abstract virtual properties and indexers (`return base[i];` / `base[i] = value;`); abstract members still throw; false uses default-return / empty bodies; `replaceExisting`: default false skips members this type already overrides; true also replaces those existing overrides — match methods by name + parameter types + `RefKind`, properties by name; two same-name existing overrides with no exact signature match fail with `OverrideExists`; `new` hiders / explicit interface implementations / non-override methods are never replaced). | `sourceFile`, `typeName`, `members`, `callBase`, `replaceExisting` |
-| `implement_interface` | Generate interface member implementations for a type (indexers emit `this[...]` indexer declarations via `CreateIndexerStub`; ordinary properties stay on `CreatePropertyStub`). | `sourceFile`, `typeName`, `interfaceName`, `explicitImplementation`, `members` |
-| `implement_abstract` | Generate implementation stubs for unimplemented abstract members inherited by a selected class (`throwNotImplemented`: default true emits `throw new NotImplementedException();`; false uses default-return / empty setter bodies; `ref` / `ref readonly` methods and getters still throw). | `sourceFile`, `typeName`, `members`, `throwNotImplemented` |
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `generate_constructor` | Generate a constructor that initializes a type's fields and/or properties. Without allFiles, sourceFile is required; allFiles generates one for every eligible type and excludes typeName, members, line and column. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `members`, `includeProperties`, `includeInheritedMembers`, `addNullChecks`, `replaceExisting`, `visibility`, `copyConstructor`, `classBaseCopy`, `callBase`, `preview`, `tidy` |
+| `generate_overrides` | Generate overrides (methods, properties, indexers, events) for a type's virtual and abstract base members; abstract ones throw and events get empty add/remove. Without allFiles, sourceFile is required; allFiles generates missing overrides for every eligible type and excludes typeName, members, line and column. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `members`, `callBase`, `replaceExisting`, `preview`, `tidy` |
+| `generate_equals_hashcode` | Generate Equals and GetHashCode overrides for a type from its fields and properties. Without allFiles, give sourceFile and typeName; line/column pick among same-named types. allFiles applies to every eligible type and excludes typeName, fields, line and column. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `fields`, `includeProperties`, `implementIEquatable`, `generateOperators`, `replaceExisting`, `useHashCodeCombine`, `callSuper`, `includeInheritedMembers`, `preview`, `tidy` |
+| `generate_tostring` | Generate a ToString override for a type that formats its fields and properties. Without allFiles, give sourceFile and typeName; line/column pick among same-named types. allFiles applies to every eligible type and excludes typeName, fields, line and column. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `fields`, `includeProperties`, `format`, `includeInheritedMembers`, `replaceExisting`, `callSuper`, `preview`, `tidy` |
+| `generate_property` | Generate an auto-property, or with fieldName a property wrapping that field. Give propertyName and propertyType unless fieldName is set. Without allFiles, give sourceFile and typeName; line/column pick among same-named types. allFiles applies to every eligible type and excludes typeName, line and column. | `sourceFile`, `allFiles`, `typeName`, `line`, `column`, `propertyName`, `propertyType`, `fieldName`, `visibility`, `initOnly`, `replaceExisting`, `preview`, `tidy` |
+| `generate_method_stub` | Generate a method for an undefined call, inferring its signature from the call. Without allFiles, give sourceFile, line and column of the call. allFiles applies to every distinct undefined call and excludes line, column and methodName. | `sourceFile`, `allFiles`, `line`, `column`, `methodName`, `returnType`, `visibility`, `generateAsync`, `throwNotImplemented`, `replaceExisting`, `preview`, `tidy` |
+| `add_null_checks` | Add null checks for the non-nullable reference-type parameters of a method or constructor. Without allFiles, give sourceFile and methodName; line/column pick among overloads. allFiles applies to every block-bodied method and constructor and excludes methodName, line and column. | `sourceFile`, `allFiles`, `methodName`, `line`, `column`, `style`, `preview`, `tidy` |
 
-### Convert
+### Convert and rewrite
 
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `convert_to_async` | Convert a synchronous method to async/await pattern. | `sourceFile`, `methodName`, `line`, `renameToAsync` |
-| `convert_expression_body` | Toggle between expression body (`=> expr;`) and block body (`{ return expr; }`). | `sourceFile`, `direction`, `memberName`, `line` |
-| `convert_to_block_body` | Convert a selected expression-bodied member (`=> expr`) to a block body. Methods become `{ return expr; }` or `{ expr; }` as appropriate; properties and accessors that are expression-bodied are converted too. | `sourceFile`, `memberName`, `line` |
-| `convert_property` | Convert between auto-property and full property with backing field. | `sourceFile`, `direction`, `propertyName`, `line` |
-| `convert_foreach_linq` | Convert foreach loops with Add patterns to LINQ Select/Where expressions. | `sourceFile`, `line` |
-| `convert_anonymous_to_class` | Convert an anonymous type (`new { ... }`) to a named class or record, replacing same-shape anonymous creations in the solution. | `sourceFile`, `line`, `newTypeName`, `column`, `asRecord` |
-| `convert_tuple_to_struct` | Convert a tuple (`(int X, int Y)` / `(1, 2)` / `ValueTuple`) to a named struct, replacing same-shape tuple creations in the solution. | `sourceFile`, `line`, `newTypeName`, `column` |
-| `convert_to_pattern_matching` | Convert if/is chains and switch statements to switch expressions. | `sourceFile`, `line` |
-| `convert_to_interpolated_string` | Convert string.Format() calls and concatenation to interpolated strings. | `sourceFile`, `line` |
-| `introduce_parameter` | Promote a local variable to a method parameter, updating all call sites. | `sourceFile`, `variableName`, `line` |
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `convert_to_async` | Convert a synchronous method to async/await. Without allFiles, give sourceFile and methodName; line/column pick among same-named methods. allFiles applies to every distinct eligible sync method and excludes methodName, line and column. | `sourceFile`, `allFiles`, `methodName`, `line`, `column`, `renameToAsync`, `updateCallers`, `preview`, `tidy` |
+| `convert_expression_body` | Convert a member between expression body (=>) and block body. Without allFiles, give sourceFile and memberName or line; column picks among members on that line. allFiles applies to every eligible member and excludes memberName, line and column. | `sourceFile`, `allFiles`, `direction`, `memberName`, `line`, `column`, `preview`, `tidy` |
+| `convert_to_block_body` | Convert an expression-bodied member (=> expr), property or accessor to a block body. Without allFiles, give sourceFile and memberName or line; column picks among members on that line. allFiles applies to every expression-bodied member and excludes memberName, line and column. | `sourceFile`, `allFiles`, `memberName`, `line`, `column`, `preview`, `tidy` |
+| `convert_property` | Convert a property between auto-property and full property with a backing field. Without allFiles, give sourceFile and propertyName or line; line/column pick among matches. allFiles applies to every distinct eligible property and excludes propertyName, line and column. | `sourceFile`, `allFiles`, `direction`, `propertyName`, `line`, `column`, `preview`, `tidy` |
+| `convert_to_named_type` | Convert the anonymous type (to a class) or tuple (to a struct) at line into a named type, and replace same-shape creations in the solution. | `sourceFile`, `from`, `line`, `column`, `newTypeName`, `asRecord`, `preview`, `tidy` |
+| `convert_statement` | Rewrite the statement at line, preserving semantics. kind foreach_to_linq: Add/accumulate foreach loops to LINQ. interpolated_string: string.Format or concatenation to $"...". pattern_matching: if/is chains and switch statements to switch expressions. invert_if: negate the condition and swap branches. | `sourceFile`, `kind`, `line`, `column`, `preferQuerySyntax`, `allFiles`, `preview`, `tidy` |
+| `edit_braces` | Add or remove braces around single-statement bodies of if, else, for, foreach, while and using, preserving semantics. | `sourceFile`, `action`, `scope`, `line`, `column`, `typeName`, `allFiles`, `preview`, `tidy` |
+| `simplify_name` | Remove redundant namespace qualifications where the short name binds to the same symbol; names that would bind differently are skipped and reported. Without allFiles, give sourceFile. allFiles applies to every eligible name and excludes scope location. | `sourceFile`, `allFiles`, `line`, `column`, `scope`, `preview`, `tidy` |
 
-### Using Directives
+### Transactions
 
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `add_missing_usings` | Add missing using directives required to resolve unbound type references. Process a single file or all files in the solution. | `sourceFile`, `allFiles` |
-| `remove_unused_usings` | Remove unused using directives. Process a single file or all files in the solution. | `sourceFile`, `allFiles` |
-| `sort_usings` | Sort using directives alphabetically in a C# file. | `sourceFile`, `systemFirst` |
-
-### Diagnostics
-
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `diagnose` | Check the health of the Roslyn MCP server environment and workspace status. | `solutionPath` (optional), `verbose` |
-
-### Code Navigation
-
-These read-only tools let you explore and understand your codebase without making changes. Use them to discover symbols, trace references, and inspect type information before refactoring.
-
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `find_references` | Find all references to a symbol across the entire solution. Returns file locations, context snippets, and write/definition indicators. | `sourceFile`, `symbolName`, `line`, `column`, `maxResults` |
-| `go_to_definition` | Navigate to the source definition of a symbol. Supports partial classes with multiple definition locations. | `sourceFile`, `symbolName`, `line`, `column` |
-| `get_symbol_info` | Get detailed metadata for any symbol: kind, accessibility, modifiers, base types, interfaces, members, parameters, return type, and XML documentation. | `sourceFile`, `symbolName`, `line`, `column` |
-| `find_implementations` | Find all implementations of an interface or overrides of an abstract/virtual member. | `sourceFile`, `symbolName`, `line`, `column`, `maxResults` |
-| `search_symbols` | Search for symbols by name pattern across the entire workspace. Filter by kind (class, method, property, etc.). | `query`, `kindFilter`, `maxResults` |
-
-### Analysis & Metrics
-
-These tools analyze your code without making changes. Use them to understand code quality, data flow, and control flow.
-
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `get_diagnostics` | Retrieve compiler diagnostics (errors, warnings, info) filtered by severity and optionally by file. | `sourceFile`, `severityFilter` |
-| `get_code_metrics` | Calculate code metrics: cyclomatic complexity, lines of code, maintainability index, class coupling, depth of inheritance. | `sourceFile`, `symbolName`, `line` |
-| `analyze_control_flow` | Analyze control flow for a code region: start/end point reachability, return statements, and exit points. | `sourceFile`, `startLine`, `endLine` |
-| `analyze_data_flow` | Analyze data flow for a code region: variables read/written inside, data flowing in/out, captured variables. | `sourceFile`, `startLine`, `endLine` |
-| `find_callers` | Find all callers of a symbol across the entire solution. | `sourceFile`, `symbolName`, `line`, `column`, `maxResults` |
-| `get_type_hierarchy` | Retrieve the type hierarchy (base types and/or derived types) for a given type. | `sourceFile`, `symbolName`, `line`, `column`, `direction` |
-| `get_document_outline` | Get a hierarchical outline of all symbols in a file (namespaces, types, members). | `sourceFile` |
-
-### Code Generation
-
-These tools generate new code members for existing types.
-
-| Tool | Description | Key Parameters |
-|------|-------------|----------------|
-| `generate_equals_hashcode` | Generate Equals() and GetHashCode() overrides for a type based on its fields/properties (`implementIEquatable`: also add IEquatable&lt;T&gt; and typed Equals; `generateOperators`: also add `==` / `!=`; `replaceExisting`: replace existing equality members instead of failing; `useHashCodeCombine`: default true uses HashCode.Combine / builder, false uses unchecked prime-multiply; `includeProperties`: default true includes readable properties, false uses instance fields only unless `fields` names a property; `callSuper`: default false keeps member-only Equals/GetHashCode, true folds the immediate base type's equality into both methods; `includeInheritedMembers`: default false keeps this-type-only collection, true also collects accessible instance fields/properties declared on base types). | `sourceFile`, `typeName`, `fields`, `includeProperties`, `implementIEquatable`, `generateOperators`, `replaceExisting`, `useHashCodeCombine`, `callSuper`, `includeInheritedMembers` |
-| `generate_tostring` | Generate a ToString() override for a type (`format`: interpolated or stringbuilder; `includeProperties`: default true includes readable properties, false uses instance fields only unless `fields` names a property; `includeInheritedMembers`: default false keeps this-type-only collection, true also collects accessible instance fields/properties declared on base types; `replaceExisting`: replace an existing parameterless ToString instead of failing; `callSuper`: default false keeps member-only ToString, true folds the immediate base type's ToString into the generated override). | `sourceFile`, `typeName`, `fields`, `includeProperties`, `format`, `includeInheritedMembers`, `replaceExisting`, `callSuper` |
-| `format_document` | Format a C# file using Roslyn's built-in formatter. | `sourceFile` |
-| `add_null_checks` | Add null-check statements (ArgumentNullException.ThrowIfNull or guard clauses) for method parameters. | `sourceFile`, `methodName`, `line`, `style` |
-
----
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `roslyn_transaction` | Apply ordered refactoring, code-generation and rewrite operations to the solution as one atomic transaction. Each step sees the previous steps' result; a new compiler error rolls back the whole transaction unless rollbackOnCompilationErrors is false. | `operations`, `previewDiffOnly`, `rollbackOnCompilationErrors` |
 
 ## Preview Mode
 

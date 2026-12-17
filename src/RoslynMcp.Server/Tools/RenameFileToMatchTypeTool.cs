@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Rename;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,48 +34,22 @@ public sealed class RenameFileToMatchTypeTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Rename a source file so its name matches the primary type declared in it, without renaming the type or its references.";
+        "Rename a source file to match the primary type it declares; the type is not renamed. Single-site needs sourceFile; typeName, or line with column (smallest type covering it), picks among several types. allFiles applies to every unambiguous mismatched single-type file and excludes typeName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file to rename"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Type name used to disambiguate when the file declares more than one type"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number used to select a type when the file declares more than one",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number used with line when multiple types share a line",
-                minimum = 1
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to match, when the file declares several"),
+            line = Line,
+            column = Column,
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -103,6 +78,7 @@ public sealed class RenameFileToMatchTypeTool : IToolHandler
             var @params = new RenameFileToMatchTypeParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
                 Line = args.Line,
                 Column = args.Column,
@@ -134,7 +110,8 @@ public sealed class RenameFileToMatchTypeTool : IToolHandler
     private sealed class RenameFileToMatchTypeArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
         public string? TypeName { get; init; }
         public int? Line { get; init; }
         public int? Column { get; init; }

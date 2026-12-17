@@ -4,6 +4,7 @@ using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class FindImplementationsTool : IToolHandler
     public string Name => "find_implementations";
 
     /// <inheritdoc />
-    public string Description => "Find all implementations of a C# interface, abstract class, or virtual/abstract member across the solution.";
+    public string Description => "Find the source implementations of a C# interface or interface member across the solution; class targets and overridden class members return nothing. Filters judge each implementation itself (for a member target, the implementing member), combine with AND and apply before maxResults. Metadata implementers are not listed but count toward totalCount.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,39 +42,21 @@ public sealed class FindImplementationsTool : IToolHandler
         required = new[] { "solutionPath", "sourceFile" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the interface or abstract symbol"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Name of the interface, abstract class, or virtual member"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for position-based symbol resolution",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number for position-based symbol resolution",
-                minimum = 1
-            },
-            maxResults = new
-            {
-                type = "integer",
-                description = "Maximum number of implementations to return",
-                minimum = 1
-            }
+            solutionPath = SolutionPath,
+            sourceFile = Str("Absolute .cs path containing the target symbol"),
+            symbolName = Str("Target interface or member name; or give line/column"),
+            line = LineOf("the target symbol"),
+            column = ColumnOf("the target symbol"),
+            maxResults = MaxResults,
+            implementationFile = Str("Absolute .cs path; only implementations declared in it"),
+            projectPath = ProjectPath,
+            transitive = BoolFilter("Interface targets only; false lists direct implementers only (default true)"),
+            namespaceFilter = NamespaceFilter,
+            accessibilityFilter = AccessibilityFilter,
+            kindFilter = KindFilter,
+            nameFilter = NameFilter,
+            staticFilter = StaticFilter,
+            abstractFilter = AbstractFilter
         },
         additionalProperties = false
     };
@@ -99,7 +82,16 @@ public sealed class FindImplementationsTool : IToolHandler
                 SymbolName = args.SymbolName,
                 Line = args.Line,
                 Column = args.Column,
-                MaxResults = args.MaxResults
+                MaxResults = args.MaxResults,
+                ImplementationFile = args.ImplementationFile,
+                ProjectPath = args.ProjectPath,
+                Transitive = args.Transitive,
+                NamespaceFilter = args.NamespaceFilter,
+                AccessibilityFilter = args.AccessibilityFilter,
+                KindFilter = args.KindFilter,
+                NameFilter = args.NameFilter,
+                StaticFilter = args.StaticFilter,
+                AbstractFilter = args.AbstractFilter
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -131,5 +123,14 @@ public sealed class FindImplementationsTool : IToolHandler
         public int? Line { get; init; }
         public int? Column { get; init; }
         public int? MaxResults { get; init; }
+        public string? ImplementationFile { get; init; }
+        public string? ProjectPath { get; init; }
+        public bool? Transitive { get; init; }
+        public string? NamespaceFilter { get; init; }
+        public string? AccessibilityFilter { get; init; }
+        public string? KindFilter { get; init; }
+        public string? NameFilter { get; init; }
+        public bool? StaticFilter { get; init; }
+        public bool? AbstractFilter { get; init; }
     }
 }

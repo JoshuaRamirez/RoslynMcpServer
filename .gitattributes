@@ -1,0 +1,15 @@
+# Store text files with LF line endings in the repository.
+#
+# The working tree still follows each machine's Git settings: Windows runners
+# (publish.yml, the nightly Windows leg and the Windows leg of release PRs)
+# check out with CRLF. Tests must therefore not depend on the checkout's line
+# endings; compare text with ignoreLineEndingDifferences or normalize both sides.
+* text=auto
+
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.snk binary
+*.nupkg binary
+*.zip binary

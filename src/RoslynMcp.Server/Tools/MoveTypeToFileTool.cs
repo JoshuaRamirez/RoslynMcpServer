@@ -3,6 +3,7 @@ using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -31,53 +32,25 @@ public sealed class MoveTypeToFileTool : IToolHandler
     public string Name => "move_type_to_file";
 
     /// <inheritdoc />
-    public string Description => "Move a C# type declaration to a different file within the solution. Updates all references automatically.";
+    public string Description =>
+        "Move a C# type declaration to another file and update references. Single-site needs sourceFile, symbolName and targetFile; several same-named top-level types without a picking line (declaration or identifier line, plus column) fail as ambiguous. allFiles moves every eligible top-level type to {directory}/{TypeName}.cs and excludes symbolName, targetFile, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "symbolName", "targetFile" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Name of the type to move (simple or fully qualified)"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation if multiple types match",
-                minimum = 1
-            },
-            targetFile = new
-            {
-                type = "string",
-                description = "Absolute path to the target file"
-            },
-            createTargetFile = new
-            {
-                type = "boolean",
-                description = "Create target file if it does not exist",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            symbolName = Str("Type to move, simple or fully qualified"),
+            line = Line,
+            column = Column,
+            targetFile = Str("Absolute destination .cs path"),
+            createTargetFile = Bool(true, "Create the target file if missing; when false, a missing one skips"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -108,8 +81,10 @@ public sealed class MoveTypeToFileTool : IToolHandler
             var @params = new MoveTypeToFileParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 SymbolName = args.SymbolName,
                 Line = args.Line,
+                Column = args.Column,
                 TargetFile = args.TargetFile,
                 CreateTargetFile = args.CreateTargetFile ?? true,
                 Preview = args.Preview ?? false
@@ -140,10 +115,12 @@ public sealed class MoveTypeToFileTool : IToolHandler
     private sealed class MoveTypeToFileArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string SymbolName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? SymbolName { get; init; }
         public int? Line { get; init; }
-        public string TargetFile { get; init; } = "";
+        public int? Column { get; init; }
+        public string? TargetFile { get; init; }
         public bool? CreateTargetFile { get; init; }
         public bool? Preview { get; init; }
     }

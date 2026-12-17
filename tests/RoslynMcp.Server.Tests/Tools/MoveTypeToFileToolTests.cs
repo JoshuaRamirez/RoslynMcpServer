@@ -33,6 +33,7 @@ public class MoveTypeToFileToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
+        Assert.Contains("ambiguous", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -67,9 +68,10 @@ public class MoveTypeToFileToolTests
 
         // Assert
         Assert.Contains("solutionPath", requiredFields);
-        Assert.Contains("sourceFile", requiredFields);
-        Assert.Contains("symbolName", requiredFields);
-        Assert.Contains("targetFile", requiredFields);
+        Assert.DoesNotContain("sourceFile", requiredFields);
+        Assert.DoesNotContain("symbolName", requiredFields);
+        Assert.DoesNotContain("targetFile", requiredFields);
+        Assert.DoesNotContain("allFiles", requiredFields);
     }
 
     [Fact]
@@ -86,11 +88,45 @@ public class MoveTypeToFileToolTests
         Assert.True(properties.TryGetProperty("sourceFile", out _));
         Assert.True(properties.TryGetProperty("symbolName", out _));
         Assert.True(properties.TryGetProperty("targetFile", out _));
+        Assert.True(properties.TryGetProperty("allFiles", out _));
 
         // Assert - Optional properties
         Assert.True(properties.TryGetProperty("line", out _));
+        Assert.True(properties.TryGetProperty("column", out _));
         Assert.True(properties.TryGetProperty("createTargetFile", out _));
         Assert.True(properties.TryGetProperty("preview", out _));
+        Assert.False(RequiredFieldsContains(doc, "line"));
+        Assert.False(RequiredFieldsContains(doc, "column"));
+        Assert.False(RequiredFieldsContains(doc, "allFiles"));
+    }
+
+    [Fact]
+    public void GetDefinition_AllFilesProperty_DefaultsToFalse()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
+
+        Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
+        Assert.False(allFiles.GetProperty("default").GetBoolean());
+    }
+
+    [Fact]
+    public void GetDefinition_DescriptionMentionsAllFiles()
+    {
+        Assert.Contains("excludes symbolName, targetFile, line and column", _tool.Description, StringComparison.Ordinal);
+        Assert.Contains("Single-site needs sourceFile, symbolName and targetFile", _tool.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GetDefinition_Schema_AdditionalPropertiesFalse()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+
+        Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
     }
 
     [Fact]
@@ -119,6 +155,34 @@ public class MoveTypeToFileToolTests
         // Assert
         Assert.Equal("integer", line.GetProperty("type").GetString());
         Assert.Equal(1, line.GetProperty("minimum").GetInt32());
+    }
+
+    [Fact]
+    public void GetDefinition_HasOptionalColumn()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var properties = doc.RootElement.GetProperty("properties");
+        var required = doc.RootElement.GetProperty("required");
+
+        var requiredFields = new List<string>();
+        foreach (var item in required.EnumerateArray())
+            requiredFields.Add(item.GetString()!);
+
+        Assert.True(properties.TryGetProperty("column", out var column));
+        Assert.Equal("integer", column.GetProperty("type").GetString());
+        Assert.Equal(1, column.GetProperty("minimum").GetInt32());
+        Assert.DoesNotContain("column", requiredFields);
+        var description = column.GetProperty("description").GetString();
+        Assert.Contains("1-based", description);
+        Assert.Contains("column", description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void GetDefinition_Description_MentionsColumn()
+    {
+        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     #endregion
@@ -159,6 +223,24 @@ public class MoveTypeToFileToolTests
         Assert.True(result.IsError);
     }
 
+    [Fact]
+    public async Task ExecuteAsync_AllFilesTrueWithoutSourceFile_AcceptsArgs()
+    {
+        var args = JsonDocument.Parse("""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "allFiles": true
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        // ThrowingWorkspaceProvider rejects workspace creation; args including allFiles parsed.
+        Assert.True(result.IsError);
+        Assert.DoesNotContain("Failed to parse arguments", GetResultText(result));
+        Assert.DoesNotContain("Arguments required", GetResultText(result));
+    }
+
     #endregion
 
     #region Helper Methods
@@ -166,6 +248,17 @@ public class MoveTypeToFileToolTests
     private static string GetResultText(ToolResult result)
     {
         return result.Content.FirstOrDefault()?.Text ?? string.Empty;
+    }
+
+    private static bool RequiredFieldsContains(JsonDocument doc, string name)
+    {
+        foreach (var item in doc.RootElement.GetProperty("required").EnumerateArray())
+        {
+            if (item.GetString() == name)
+                return true;
+        }
+
+        return false;
     }
 
     #endregion

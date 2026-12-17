@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Signature;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,63 +33,64 @@ public sealed class ReorderParametersTool : IToolHandler
     public string Name => "reorder_parameters";
 
     /// <inheritdoc />
-    public string Description => "Reorder a method's parameters by a 0-based permutation and update call sites, overrides, and interface implementations.";
+    public string Description =>
+        "Reorder a method's parameters and update call sites, overrides and interface implementations. Without allFiles, give sourceFile and methodName; allFiles applies the same newOrder to every eligible method and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "methodName", "newOrder" },
+        required = new[] { "solutionPath", "newOrder" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the method"
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method to modify"
-            },
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method to change"),
             newOrder = new
             {
                 type = "array",
                 items = new { type = "integer" },
-                description = "New parameter order as a 0-based permutation of 0..n-1"
+                description = "New order as a 0-based permutation of 0..n-1"
             },
-            line = new
+            line = Line,
+            column = Column,
+            updateOverrides = Bool(true, "Also update the virtual/override chain"),
+            updateImplementations = Bool(true, "Also update interface declarations and implementations"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "integer",
-                description = "Line number for disambiguation if multiple methods have the same name (1-based)"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "methodName", "newOrder" }
             },
-            column = new
+            new
             {
-                type = "integer",
-                description = "Column number for disambiguation (1-based)"
-            },
-            updateOverrides = new
-            {
-                type = "boolean",
-                description = "Update the virtual/override chain together",
-                @default = true
-            },
-            updateImplementations = new
-            {
-                type = "boolean",
-                description = "Update interface declarations and implementations together",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles", "newOrder" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "methodName" } },
+                        new { required = new[] { "line" } },
+                        new { required = new[] { "column" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -118,6 +120,7 @@ public sealed class ReorderParametersTool : IToolHandler
             var @params = new ReorderParametersParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 MethodName = args.MethodName,
                 NewOrder = args.NewOrder ?? Array.Empty<int>(),
                 Line = args.Line,
@@ -152,8 +155,9 @@ public sealed class ReorderParametersTool : IToolHandler
     private sealed class ReorderParametersArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string MethodName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? MethodName { get; init; }
         public int[]? NewOrder { get; init; }
         public int? Line { get; init; }
         public int? Column { get; init; }

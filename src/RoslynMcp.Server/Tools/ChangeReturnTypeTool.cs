@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Signature;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,69 +33,26 @@ public sealed class ChangeReturnTypeTool : IToolHandler
     public string Name => "change_return_type";
 
     /// <inheritdoc />
-    public string Description => "Change a method's return type and update return statements, overrides, and interface implementations.";
+    public string Description => "Change a method's return type and update return statements, overrides and interface implementations. Without allFiles, sourceFile is required; allFiles changes every eligible method whose return type can safely become newReturnType and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "methodName", "newReturnType" },
+        required = new[] { "solutionPath", "newReturnType" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the method"
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method to modify"
-            },
-            newReturnType = new
-            {
-                type = "string",
-                description = "New return type (C# type syntax)"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number for disambiguation if multiple methods have the same name (1-based)"
-            },
-            column = new
-            {
-                type = "integer",
-                description = "Column number for disambiguation (1-based)"
-            },
-            updateOverrides = new
-            {
-                type = "boolean",
-                description = "Update the virtual/override chain together",
-                @default = true
-            },
-            updateImplementations = new
-            {
-                type = "boolean",
-                description = "Update interface declarations and implementations together",
-                @default = true
-            },
-            convertReturnStatements = new
-            {
-                type = "boolean",
-                description = "Attempt to convert return statements to the new type",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method to change"),
+            newReturnType = Str("New return type, in C# syntax"),
+            line = Line,
+            column = Column,
+            updateOverrides = Bool(true, "Also update the virtual/override chain"),
+            updateImplementations = Bool(true, "Also update interface declarations and implementations"),
+            convertReturnStatements = Bool(true, "Try to convert return statements to the new type"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -123,6 +81,7 @@ public sealed class ChangeReturnTypeTool : IToolHandler
             var @params = new ChangeReturnTypeParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 MethodName = args.MethodName,
                 NewReturnType = args.NewReturnType,
                 Line = args.Line,
@@ -158,8 +117,9 @@ public sealed class ChangeReturnTypeTool : IToolHandler
     private sealed class ChangeReturnTypeArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string MethodName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? MethodName { get; init; }
         public string NewReturnType { get; init; } = "";
         public int? Line { get; init; }
         public int? Column { get; init; }

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,55 +33,60 @@ public sealed class SafeDeleteTool : IToolHandler
     public string Name => "safe_delete";
 
     /// <inheritdoc />
-    public string Description => "Delete a selected symbol only when it has no remaining references. If usages exist, reject with their locations.";
+    public string Description =>
+        "Delete a selected symbol only if nothing references it; otherwise fail with the usage locations. Single-site needs sourceFile and the symbol's range. allFiles applies to every unused private or local declaration and excludes the range and symbolName.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "startLine", "startColumn", "endLine", "endColumn" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            startLine = LineOf("symbol start"),
+            startColumn = ColumnOf("symbol start"),
+            endLine = LineOf("symbol end"),
+            endColumn = ColumnOf("symbol end"),
+            symbolName = Str("Name that must match the selection"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "startLine", "startColumn", "endLine", "endColumn" }
             },
-            sourceFile = new
+            new
             {
-                type = "string",
-                description = "Absolute path to the source file"
-            },
-            startLine = new
-            {
-                type = "integer",
-                description = "Start line of the selected symbol (1-based)"
-            },
-            startColumn = new
-            {
-                type = "integer",
-                description = "Start column of the selected symbol (1-based)"
-            },
-            endLine = new
-            {
-                type = "integer",
-                description = "End line of the selected symbol (1-based)"
-            },
-            endColumn = new
-            {
-                type = "integer",
-                description = "End column of the selected symbol (1-based)"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Optional symbol name used to confirm the selection"
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "startLine" } },
+                        new { required = new[] { "startColumn" } },
+                        new { required = new[] { "endLine" } },
+                        new { required = new[] { "endColumn" } },
+                        new { required = new[] { "symbolName" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -110,6 +116,7 @@ public sealed class SafeDeleteTool : IToolHandler
             var @params = new SafeDeleteParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 StartLine = args.StartLine,
                 StartColumn = args.StartColumn,
                 EndLine = args.EndLine,
@@ -143,11 +150,12 @@ public sealed class SafeDeleteTool : IToolHandler
     private sealed class SafeDeleteArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public int StartLine { get; init; }
-        public int StartColumn { get; init; }
-        public int EndLine { get; init; }
-        public int EndColumn { get; init; }
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public int? StartLine { get; init; }
+        public int? StartColumn { get; init; }
+        public int? EndLine { get; init; }
+        public int? EndColumn { get; init; }
         public string? SymbolName { get; init; }
         public bool? Preview { get; init; }
     }

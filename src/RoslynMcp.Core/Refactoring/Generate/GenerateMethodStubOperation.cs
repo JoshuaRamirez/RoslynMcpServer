@@ -26,14 +26,14 @@ namespace RoslynMcp.Core.Refactoring.Generate;
 /// stubs unwrap the task type so the body stays compilable.
 /// Honors <c>replaceExisting</c> to remove a compatible ordinary method
 /// (including across partials) before inserting a freshly generated stub.
+/// Honors optional <c>allFiles</c> to walk every C# document (or the
+/// optional single <c>sourceFile</c>) and generate stubs for distinct
+/// eligible undefined call sites (same document filter as sibling Generate
+/// allFiles ops). When <c>allFiles</c> is true, cannot be combined with
+/// <c>line</c>, <c>column</c>, or <c>methodName</c>.
 /// </summary>
 public sealed class GenerateMethodStubOperation : RefactoringOperationBase<GenerateMethodStubParams>
 {
-    private static readonly HashSet<string> ValidVisibilities = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "public", "private", "protected", "internal", "protected internal", "private protected"
-    };
-
     /// <summary>
     /// Creates a new generate method stub operation.
     /// </summary>
@@ -51,59 +51,60 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
     /// </summary>
     internal static void Validate(GenerateMethodStubParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (@params.Line.HasValue ||
+                @params.Column.HasValue ||
+                !string.IsNullOrWhiteSpace(@params.MethodName))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with line, column, or methodName.");
+            }
+
+            ValidateSharedShape(@params);
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        if (!@params.Line.HasValue)
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "line is required.");
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        if (!@params.Column.HasValue)
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "column is required.");
 
-        if (@params.Line < 1)
+        var sourceFile = @params.SourceFile!;
+
+        SourceFilePathHelpers.ValidateSourceFilePath(sourceFile);
+
+        if (@params.Line.Value < 1)
             throw new RefactoringException(ErrorCodes.InvalidLineNumber, "line must be >= 1.");
 
-        if (@params.Column < 1)
+        if (@params.Column.Value < 1)
             throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
 
-        if (@params.MethodName != null && !IsValidIdentifier(@params.MethodName))
+        ValidateSharedShape(@params);
+
+        if (!File.Exists(sourceFile))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
+    }
+
+    /// <summary>
+    /// Shared shape / visibility / return-type rules stay valid with
+    /// <c>allFiles</c> and keep today's reject-before-write rules.
+    /// </summary>
+    private static void ValidateSharedShape(GenerateMethodStubParams @params)
+    {
+        if (@params.MethodName != null && !SyntaxIdentifierValidation.IsValidIdentifier(@params.MethodName))
             throw new RefactoringException(ErrorCodes.InvalidSymbolName, $"Invalid method name: {@params.MethodName}");
 
         if (!string.IsNullOrWhiteSpace(@params.ReturnType) && !IsValidTypeName(@params.ReturnType))
             throw new RefactoringException(ErrorCodes.InvalidReturnType, $"Invalid return type: {@params.ReturnType}");
 
-        if (!string.IsNullOrWhiteSpace(@params.Visibility) && !ValidVisibilities.Contains(@params.Visibility.Trim()))
+        if (!string.IsNullOrWhiteSpace(@params.Visibility) && !VisibilityTokenHelpers.IsValidVisibility(@params.Visibility.Trim()))
             throw new RefactoringException(ErrorCodes.InvalidVisibility, $"Invalid visibility: {@params.Visibility}");
-
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
-    }
-
-    /// <summary>
-    /// Rejects documents that cannot receive source edits.
-    /// </summary>
-    internal static void ValidateDocumentIsEditable(Document document, Microsoft.CodeAnalysis.Workspace workspace)
-    {
-        if (document is SourceGeneratedDocument)
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (source-generated).");
-        }
-
-        if (string.IsNullOrWhiteSpace(document.FilePath) || !File.Exists(document.FilePath))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable.");
-        }
-
-        if (!workspace.CanApplyChange(ApplyChangesKind.ChangeDocument))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (workspace cannot apply changes).");
-        }
     }
 
     /// <inheritdoc />
@@ -112,23 +113,376 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
         GenerateMethodStubParams @params,
         CancellationToken cancellationToken)
     {
-        var callSiteDocument = GetDocumentOrThrow(@params.SourceFile);
-        ValidateDocumentIsEditable(callSiteDocument, Context.Workspace);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var callSiteDocument = GetDocumentOrThrow(@params.SourceFile!);
+        DocumentEditableHelpers.ValidateDocumentIsEditable(callSiteDocument, Context.Workspace);
 
         var root = await callSiteDocument.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await callSiteDocument.GetSemanticModelAsync(cancellationToken);
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var position = SymbolResolver.GetPosition(root, @params.Line, @params.Column);
+        var line = @params.Line!.Value;
+        var column = @params.Column!.Value;
+        var position = SymbolResolver.GetPosition(root, line, column);
         var invocation = FindInvocationAtPosition(root, position);
         if (invocation == null)
         {
             throw new RefactoringException(
                 ErrorCodes.MethodNotFound,
-                $"No method invocation found at line {@params.Line}, column {@params.Column}.");
+                $"No method invocation found at line {line}, column {column}.");
         }
 
+        var plan = await BuildStubPlanAsync(
+            callSiteDocument,
+            root,
+            semanticModel,
+            invocation,
+            @params,
+            cancellationToken);
+
+        if (@params.Preview)
+        {
+            return await CreatePreviewResultAsync(
+                operationId,
+                callSiteDocument,
+                plan.TargetDocument,
+                plan.Target.Type.Name,
+                plan.MethodName,
+                plan.Method,
+                plan.RewriteCallSite,
+                plan.InvokedName,
+                @params.ThrowNotImplemented,
+                plan.ExistingMethod,
+                cancellationToken);
+        }
+
+        var newSolution = await ApplyChangesAsync(
+            callSiteDocument,
+            root,
+            plan.TargetDocument,
+            plan.TargetDeclaration,
+            plan.Method,
+            plan.RewriteCallSite ? plan.InvokedName : null,
+            plan.MethodName,
+            plan.ExistingMethod,
+            plan.Target.Type,
+            cancellationToken);
+
+        var commitResult = await CommitChangesAsync(newSolution, cancellationToken);
+
+        return RefactoringResult.Succeeded(
+            operationId,
+            new FileChanges
+            {
+                FilesModified = commitResult.FilesModified,
+                FilesCreated = commitResult.FilesCreated,
+                FilesDeleted = commitResult.FilesDeleted
+            },
+            new Contracts.Models.SymbolInfo
+            {
+                Name = plan.MethodName,
+                FullyQualifiedName = $"{plan.Target.Type.ToDisplayString()}.{plan.MethodName}",
+                Kind = Contracts.Enums.SymbolKind.Method
+            },
+            0,
+            0);
+    }
+
+    /// <summary>
+    /// Walks every C# document in the solution (same <c>.cs</c>
+    /// document filter as <c>GeneratePropertyOperation.ExecuteAllFilesAsync</c>
+    /// / <c>GenerateConstructorOperation.ExecuteAllFilesAsync</c>) and
+    /// generates stubs for distinct eligible undefined call sites. Optional
+    /// <see cref="GenerateMethodStubParams.SourceFile"/> limits via
+    /// <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Ineligible / already-resolved /
+    /// uneditable / uninferable sites are skipped rather than failing the
+    /// walk. Dedupes by target type + signature so the same stub is not
+    /// double-generated. When every site is a no-op, succeeds with empty
+    /// changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        GenerateMethodStubParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var generatedCountByDoc = new Dictionary<DocumentId, int>();
+        var processedSignatures = new HashSet<string>(StringComparer.Ordinal);
+        var skippedSpans = new HashSet<(DocumentId DocumentId, int SpanStart)>();
+
+        var progress = true;
+        while (progress)
+        {
+            progress = false;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Scan every remaining eligible site, then generate the best one.
+            // Prefer call sites that constrain a non-void return type so a
+            // later statement-form call to the same signature does not lock
+            // in void and leave typed usages uncompilable (Codex P1).
+            Document? bestCallSiteDocument = null;
+            SyntaxNode? bestRoot = null;
+            InvocationExpressionSyntax? bestInvocation = null;
+            StubPlan? bestPlan = null;
+            string? bestSignatureKey = null;
+            var bestPriority = int.MaxValue;
+            DocumentId? bestGeneratedDocId = null;
+
+            foreach (var document in allDocuments)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var currentDocument = currentSolution.GetDocument(document.Id);
+                if (currentDocument == null || !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    continue;
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    continue;
+
+                foreach (var invocation in root.DescendantNodes()
+                    .OfType<InvocationExpressionSyntax>()
+                    .OrderBy(i => i.SpanStart))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var spanKey = (currentDocument.Id, invocation.SpanStart);
+                    if (skippedSpans.Contains(spanKey))
+                        continue;
+
+                    if (GetInvokedName(invocation) == null)
+                    {
+                        skippedSpans.Add(spanKey);
+                        continue;
+                    }
+
+                    // Already-resolved calls are not eligible for bulk stubbing.
+                    // replaceExisting still applies when an unresolved site's
+                    // inferred signature collides with an existing ordinary
+                    // method (ResolveMethodToReplace). Walking resolved calls
+                    // would rewrite every invoked method.
+                    if (semanticModel.GetSymbolInfo(invocation, cancellationToken).Symbol != null)
+                        continue;
+
+                    StubPlan? plan = null;
+                    string? signatureKey = null;
+                    try
+                    {
+                        plan = await BuildStubPlanAsync(
+                            currentDocument,
+                            root,
+                            semanticModel,
+                            invocation,
+                            @params,
+                            cancellationToken);
+                        signatureKey = BuildStubSignatureKey(
+                            currentDocument.Project.Id,
+                            plan.Target.Type,
+                            plan.MethodName,
+                            plan.TypeParameters.Count,
+                            plan.Parameters);
+
+                        if (processedSignatures.Contains(signatureKey))
+                        {
+                            skippedSpans.Add(spanKey);
+                            continue;
+                        }
+                    }
+                    catch (RefactoringException)
+                    {
+                        skippedSpans.Add(spanKey);
+                        continue;
+                    }
+
+                    var priority = GetAllFilesStubPriority(plan!);
+                    if (priority > bestPriority)
+                        continue;
+                    if (priority == bestPriority
+                        && bestInvocation != null
+                        && (currentDocument.Id != bestCallSiteDocument!.Id
+                            || invocation.SpanStart >= bestInvocation.SpanStart))
+                    {
+                        continue;
+                    }
+
+                    bestPriority = priority;
+                    bestCallSiteDocument = currentDocument;
+                    bestRoot = root;
+                    bestInvocation = invocation;
+                    bestPlan = plan;
+                    bestSignatureKey = signatureKey;
+                    bestGeneratedDocId = document.Id;
+                }
+            }
+
+            if (bestPlan == null
+                || bestCallSiteDocument == null
+                || bestRoot == null
+                || bestInvocation == null
+                || bestSignatureKey == null
+                || bestGeneratedDocId == null)
+            {
+                break;
+            }
+
+            var spanToSkip = (bestCallSiteDocument.Id, bestInvocation.SpanStart);
+            try
+            {
+                if (!processedSignatures.Add(bestSignatureKey))
+                {
+                    skippedSpans.Add(spanToSkip);
+                    continue;
+                }
+
+                var updated = await ApplyChangesAsync(
+                    bestCallSiteDocument,
+                    bestRoot,
+                    bestPlan.TargetDocument,
+                    bestPlan.TargetDeclaration,
+                    bestPlan.Method,
+                    bestPlan.RewriteCallSite ? bestPlan.InvokedName : null,
+                    bestPlan.MethodName,
+                    bestPlan.ExistingMethod,
+                    bestPlan.Target.Type,
+                    cancellationToken);
+
+                currentSolution = updated;
+                generatedCountByDoc[bestGeneratedDocId] =
+                    generatedCountByDoc.GetValueOrDefault(bestGeneratedDocId) + 1;
+                progress = true;
+            }
+            catch (RefactoringException)
+            {
+                skippedSpans.Add(spanToSkip);
+                processedSignatures.Add(bestSignatureKey);
+            }
+        }
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var generatedCount = generatedCountByDoc.GetValueOrDefault(document.Id);
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = generatedCount > 0
+                        ? BuildAllFilesDescription(generatedCount)
+                        : "Update method stubs generated in other files",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that generated
+    /// <paramref name="generatedCount"/> method stubs.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int generatedCount) =>
+        generatedCount == 1
+            ? "Generate method stub"
+            : $"Generate {generatedCount} method stubs";
+
+    /// <summary>
+    /// Lower is better. Prefer stubs whose inferred return type is not
+    /// <c>void</c> so statement-form siblings of the same signature do not
+    /// win the walk and leave typed call sites broken.
+    /// </summary>
+    private static int GetAllFilesStubPriority(StubPlan plan)
+    {
+        var returnType = plan.Method.ReturnType.ToString().Trim();
+        if (returnType.Equals("void", StringComparison.Ordinal))
+            return 1;
+        return 0;
+    }
+
+    /// <summary>
+    /// De-dupes stubs by target type + name + type-parameter arity +
+    /// ordered parameter types / ref kinds within one project.
+    /// </summary>
+    internal static string BuildStubSignatureKey(
+        ProjectId projectId,
+        INamedTypeSymbol targetType,
+        string methodName,
+        int typeParameterCount,
+        IReadOnlyList<InferredParameter> parameters)
+    {
+        var typeKey = TypeWalkKeyHelpers.TypeWalkKey(projectId, targetType);
+        var paramPart = string.Join(
+            ",",
+            parameters.Select(p => $"{(int)p.RefKind}:{p.TypeName}"));
+        return $"{typeKey}\0{methodName}\0{typeParameterCount}\0{paramPart}";
+    }
+
+    private async Task<StubPlan> BuildStubPlanAsync(
+        Document callSiteDocument,
+        SyntaxNode root,
+        SemanticModel semanticModel,
+        InvocationExpressionSyntax invocation,
+        GenerateMethodStubParams @params,
+        CancellationToken cancellationToken)
+    {
         var invokedName = GetInvokedName(invocation);
         var methodName = ResolveMethodName(@params, invokedName);
         var typeParameters = InferTypeParameters(invokedName);
@@ -138,13 +492,14 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
         ValidateTypeCanHostMethod(target.Type);
 
         var targetDeclaration = await GetEditableTypeDeclarationAsync(target.Type, cancellationToken);
-        var targetDocument = Context.Solution.GetDocument(targetDeclaration.SyntaxTree)
+        var targetDocument = callSiteDocument.Project.Solution.GetDocument(targetDeclaration.SyntaxTree)
+            ?? GetDocumentForTree(callSiteDocument.Project.Solution, targetDeclaration.SyntaxTree)
             ?? throw new RefactoringException(
                 ErrorCodes.DocumentNotEditable,
                 $"Target type '{target.Type.Name}' is not part of the workspace.");
-        ValidateDocumentIsEditable(targetDocument, Context.Workspace);
+        DocumentEditableHelpers.ValidateDocumentIsEditable(targetDocument, Context.Workspace);
 
-        var parameters = InferParameters(invocation, semanticModel);
+        var parameters = InferParameters(invocation, semanticModel, typeParameters);
         var existingMethod = ResolveMethodToReplace(
             target.Type, methodName, parameters, typeParameters.Count, @params.ReplaceExisting);
         // A resolved call is the common replaceExisting case only when it
@@ -160,6 +515,8 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
 
         var isStatic = ShouldBeStatic(target, invocation, semanticModel, cancellationToken);
         var visibility = ResolveVisibility(@params, target.SameTypeAsCaller);
+        var position = invokedName?.Span.Start
+            ?? invocation.Span.Start;
         var resolvedReturnType = TryResolveReturnType(semanticModel, returnType, position);
         var method = CreateMethodStub(
             methodName,
@@ -173,53 +530,30 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
             resolvedReturnType,
             semanticModel.Compilation);
 
-        if (@params.Preview)
-        {
-            return await CreatePreviewResultAsync(
-                operationId,
-                callSiteDocument,
-                targetDocument,
-                target.Type.Name,
-                methodName,
-                method,
-                rewriteCallSite,
-                invokedName,
-                @params.ThrowNotImplemented,
-                existingMethod,
-                cancellationToken);
-        }
-
-        var newSolution = await ApplyChangesAsync(
-            callSiteDocument,
-            root,
-            targetDocument,
-            targetDeclaration,
-            method,
-            rewriteCallSite ? invokedName : null,
+        return new StubPlan(
             methodName,
+            typeParameters,
+            parameters,
+            rewriteCallSite,
+            invokedName,
+            target,
+            targetDeclaration,
+            targetDocument,
             existingMethod,
-            target.Type,
-            cancellationToken);
-
-        var commitResult = await CommitChangesAsync(newSolution, cancellationToken);
-
-        return RefactoringResult.Succeeded(
-            operationId,
-            new FileChanges
-            {
-                FilesModified = commitResult.FilesModified,
-                FilesCreated = commitResult.FilesCreated,
-                FilesDeleted = commitResult.FilesDeleted
-            },
-            new Contracts.Models.SymbolInfo
-            {
-                Name = methodName,
-                FullyQualifiedName = $"{target.Type.ToDisplayString()}.{methodName}",
-                Kind = Contracts.Enums.SymbolKind.Method
-            },
-            0,
-            0);
+            method);
     }
+
+    private sealed record StubPlan(
+        string MethodName,
+        IReadOnlyList<string> TypeParameters,
+        IReadOnlyList<InferredParameter> Parameters,
+        bool RewriteCallSite,
+        SimpleNameSyntax? InvokedName,
+        TargetResolution Target,
+        TypeDeclarationSyntax TargetDeclaration,
+        Document TargetDocument,
+        IMethodSymbol? ExistingMethod,
+        MethodDeclarationSyntax Method);
 
     internal static InvocationExpressionSyntax? FindInvocationAtPosition(SyntaxNode root, int position)
     {
@@ -458,11 +792,17 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
         return syntax;
     }
 
+    /// <summary>
+    /// Infers the stub's parameters from the call-site arguments. Names in <paramref name="reservedTypeParameterNames"/>
+    /// (the method type parameters the stub will declare, <c>T</c>, <c>T2</c>, ...) are treated as taken, because an
+    /// inferred parameter that reuses one of them (<c>Go&lt;T&gt;(int T)</c>) fails to compile with CS0412 (#2686).
+    /// </summary>
     internal static IReadOnlyList<InferredParameter> InferParameters(
         InvocationExpressionSyntax invocation,
-        SemanticModel semanticModel)
+        SemanticModel semanticModel,
+        IReadOnlyList<string>? reservedTypeParameterNames = null)
     {
-        var usedNames = new HashSet<string>(StringComparer.Ordinal);
+        var usedNames = new HashSet<string>(reservedTypeParameterNames ?? Array.Empty<string>(), StringComparer.Ordinal);
         var parameters = new List<InferredParameter>();
         var index = 0;
 
@@ -521,13 +861,13 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
             candidate = argument.NameColon.Name.Identifier.ValueText;
         }
         else if (Unwrap(argument.Expression) is IdentifierNameSyntax identifier
-                 && IsValidIdentifier(identifier.Identifier.ValueText))
+                 && SyntaxIdentifierValidation.IsValidIdentifier(identifier.Identifier.ValueText))
         {
             candidate = identifier.Identifier.ValueText;
         }
         else if (Unwrap(argument.Expression) is DeclarationExpressionSyntax declaration
                  && declaration.Designation is SingleVariableDesignationSyntax single
-                 && IsValidIdentifier(single.Identifier.ValueText))
+                 && SyntaxIdentifierValidation.IsValidIdentifier(single.Identifier.ValueText))
         {
             candidate = single.Identifier.ValueText;
         }
@@ -686,22 +1026,14 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
         ResolveMethodToReplace(typeSymbol, methodName, parameters, typeParameterCount, replaceExisting: false);
     }
 
-    internal static bool ParameterTypeMatches(string requestedType, ITypeSymbol existingType)
-    {
-        requestedType = requestedType.Trim();
-        var candidates = new HashSet<string>(StringComparer.Ordinal)
-        {
-            existingType.ToDisplayString(),
-            existingType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
-                .Replace("global::", "", StringComparison.Ordinal),
-            existingType.Name
-        };
-
-        if (TryGetSpecialTypeAlias(existingType.SpecialType, out var alias))
-            candidates.Add(alias);
-
-        return candidates.Contains(requestedType);
-    }
+    /// <summary>
+    /// True when <paramref name="requestedType"/> matches
+    /// <paramref name="existingType"/> via display string / FQN / name / special-type
+    /// keyword alias. Delegates to
+    /// <see cref="SpecialTypeAliasHelpers.MatchesRequestedType"/>.
+    /// </summary>
+    internal static bool ParameterTypeMatches(string requestedType, ITypeSymbol existingType) =>
+        SpecialTypeAliasHelpers.MatchesRequestedType(requestedType, existingType);
 
     internal static string InferReturnType(
         InvocationExpressionSyntax invocation,
@@ -737,6 +1069,16 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
             case AssignmentExpressionSyntax assignment:
                 {
                     var leftType = semanticModel.GetTypeInfo(assignment.Left, cancellationToken).Type;
+                    // An implicitly typed deconstruction (var (a, b) = M() / (var a, int b) = M())
+                    // types its targets from M's result, so the left side is a tuple whose 'var'
+                    // elements are error types. Never paste that tuple as the stub's return type.
+                    if (leftType != null && ContainsErrorType(leftType))
+                    {
+                        throw new RefactoringException(
+                            ErrorCodes.CannotInferReturnType,
+                            "Cannot infer return type; provide explicit returnType.");
+                    }
+
                     if (IsUsableType(leftType))
                         return leftType!.ToDisplayString();
                     break;
@@ -813,7 +1155,11 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
                     return method.Modifiers.Any(SyntaxKind.StaticKeyword)
                         || semanticModel.GetDeclaredSymbol(method, cancellationToken)?.IsStatic == true;
                 case LocalFunctionStatementSyntax local:
-                    return local.Modifiers.Any(SyntaxKind.StaticKeyword);
+                    // A static local function has no 'this'. A non-static one
+                    // inherits the enclosing member's static-ness (#2950).
+                    if (local.Modifiers.Any(SyntaxKind.StaticKeyword))
+                        return true;
+                    continue;
                 case ConstructorDeclarationSyntax constructor:
                     return constructor.Modifiers.Any(SyntaxKind.StaticKeyword);
                 case PropertyDeclarationSyntax property:
@@ -873,18 +1219,22 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
         var parameterList = SyntaxFactory.ParameterList(
             SyntaxFactory.SeparatedList(parameters.Select(CreateParameter)));
 
-        var modifiers = new List<SyntaxToken>(ParseVisibilityTokens(visibility));
+        var modifiers = new List<SyntaxToken>(
+            VisibilityTokenHelpers.ParseVisibilityTokens(
+                visibility,
+                SyntaxKind.PrivateKeyword,
+                trailingSpace: true));
         if (isStatic)
             modifiers.Add(SyntaxFactory.Token(SyntaxKind.StaticKeyword).WithTrailingTrivia(SyntaxFactory.Space));
         if (isAsync)
             modifiers.Add(SyntaxFactory.Token(SyntaxKind.AsyncKeyword).WithTrailingTrivia(SyntaxFactory.Space));
 
         var body = RequiresThrowBody(returnType, throwNotImplemented)
-            ? CreateThrowNotImplementedBody()
+            ? ThrowNotImplementedBodyHelpers.CreateThrowNotImplementedBody()
             : CreateNonThrowingBody(returnType, isAsync, resolvedReturnType, typeParameters, compilation);
 
         var method = SyntaxFactory.MethodDeclaration(
-                SyntaxFactory.ParseTypeName(returnType).WithTrailingTrivia(SyntaxFactory.Space),
+                ParseReturnTypeSyntax(returnType).WithTrailingTrivia(SyntaxFactory.Space),
                 name)
             .WithModifiers(SyntaxFactory.TokenList(modifiers))
             .WithParameterList(parameterList)
@@ -1096,15 +1446,6 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
 
         return syntax.WithModifiers(SyntaxFactory.TokenList(
             SyntaxFactory.Token(refKeyword).WithTrailingTrivia(SyntaxFactory.Space)));
-    }
-
-    internal static BlockSyntax CreateThrowNotImplementedBody()
-    {
-        return SyntaxFactory.Block(
-            SyntaxFactory.ThrowStatement(
-                SyntaxFactory.ObjectCreationExpression(
-                    SyntaxFactory.ParseTypeName("global::System.NotImplementedException"))
-                .WithArgumentList(SyntaxFactory.ArgumentList())));
     }
 
     private static TypeDeclarationSyntax InsertMethod(
@@ -1459,86 +1800,42 @@ public sealed class GenerateMethodStubOperation : RefactoringOperationBase<Gener
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
     }
 
-    private static IEnumerable<SyntaxToken> ParseVisibilityTokens(string visibility)
-    {
-        var tokens = visibility
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(ParseVisibilityKeyword)
-            .ToList();
-
-        if (tokens.Count == 0)
-            tokens.Add(SyntaxFactory.Token(SyntaxKind.PrivateKeyword));
-
-        return tokens.Select(t => t.WithTrailingTrivia(SyntaxFactory.Space));
-    }
-
-    private static SyntaxToken ParseVisibilityKeyword(string keyword) => keyword.ToLowerInvariant() switch
-    {
-        "public" => SyntaxFactory.Token(SyntaxKind.PublicKeyword),
-        "private" => SyntaxFactory.Token(SyntaxKind.PrivateKeyword),
-        "protected" => SyntaxFactory.Token(SyntaxKind.ProtectedKeyword),
-        "internal" => SyntaxFactory.Token(SyntaxKind.InternalKeyword),
-        _ => SyntaxFactory.Token(SyntaxKind.PrivateKeyword)
-    };
-
-    internal static bool IsValidIdentifier(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-            return false;
-
-        if (name.StartsWith('@') && name.Length > 1)
-        {
-            var bare = name[1..];
-            return SyntaxFacts.IsValidIdentifier(bare) ||
-                   SyntaxFacts.GetKeywordKind(bare) != SyntaxKind.None;
-        }
-
-        if (!SyntaxFacts.IsValidIdentifier(name))
-            return false;
-
-        var keywordKind = SyntaxFacts.GetKeywordKind(name);
-        return keywordKind == SyntaxKind.None || !SyntaxFacts.IsReservedKeyword(keywordKind);
-    }
-
     internal static bool IsValidTypeName(string typeName)
     {
         if (string.IsNullOrWhiteSpace(typeName))
             return false;
+
+        // ParseTypeName flags a bare `void` as an error because it is not a
+        // general-purpose type, but it is the most common method return type
+        // and the only answer when inference refuses for a discarded call.
+        if (typeName.Trim().Equals("void", StringComparison.Ordinal))
+            return true;
 
         var parsed = SyntaxFactory.ParseTypeName(typeName.Trim());
         return parsed is not IdentifierNameSyntax { IsMissing: true }
                && !parsed.ContainsDiagnostics;
     }
 
-    private static bool TryGetSpecialTypeAlias(SpecialType specialType, out string alias)
-    {
-        alias = specialType switch
-        {
-            SpecialType.System_Boolean => "bool",
-            SpecialType.System_Byte => "byte",
-            SpecialType.System_SByte => "sbyte",
-            SpecialType.System_Int16 => "short",
-            SpecialType.System_UInt16 => "ushort",
-            SpecialType.System_Int32 => "int",
-            SpecialType.System_UInt32 => "uint",
-            SpecialType.System_Int64 => "long",
-            SpecialType.System_UInt64 => "ulong",
-            SpecialType.System_Single => "float",
-            SpecialType.System_Double => "double",
-            SpecialType.System_Decimal => "decimal",
-            SpecialType.System_Char => "char",
-            SpecialType.System_IntPtr => "nint",
-            SpecialType.System_UIntPtr => "nuint",
-            SpecialType.System_String => "string",
-            SpecialType.System_Object => "object",
-            SpecialType.System_Void => "void",
-            _ => ""
-        };
-        return alias.Length > 0;
-    }
+    private static TypeSyntax ParseReturnTypeSyntax(string returnType) =>
+        returnType.Trim().Equals("void", StringComparison.Ordinal)
+            ? SyntaxFactory.PredefinedType(SyntaxFactory.Token(SyntaxKind.VoidKeyword))
+            : SyntaxFactory.ParseTypeName(returnType);
 
     private static bool IsUsableType(ITypeSymbol? type) =>
         type != null && type.TypeKind != TypeKind.Error && type.SpecialType != SpecialType.System_Void;
+
+    /// <summary>
+    /// True when <paramref name="type"/> is an error type or is built from one
+    /// (tuple elements, generic type arguments, array or pointer element types).
+    /// </summary>
+    internal static bool ContainsErrorType(ITypeSymbol type) => type switch
+    {
+        { TypeKind: TypeKind.Error } => true,
+        IArrayTypeSymbol array => ContainsErrorType(array.ElementType),
+        IPointerTypeSymbol pointer => ContainsErrorType(pointer.PointedAtType),
+        INamedTypeSymbol named => named.TypeArguments.Any(ContainsErrorType),
+        _ => false
+    };
 
     private static bool IsSameType(INamedTypeSymbol left, INamedTypeSymbol right) =>
         SymbolEqualityComparer.Default.Equals(left.OriginalDefinition, right.OriginalDefinition);

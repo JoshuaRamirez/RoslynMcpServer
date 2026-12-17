@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Hierarchy;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,41 +33,24 @@ public sealed class UseBaseTypeTool : IToolHandler
     public string Name => "use_base_type";
 
     /// <inheritdoc />
-    public string Description => "Replace derived-type references with a compatible base type or interface.";
+    public string Description =>
+        "Replace references to a type with a compatible base type or interface. Without allFiles, give sourceFile and typeName; allFiles rewrites eligible references of every type and excludes typeName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "typeName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the derived type"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the derived class, struct, or interface"
-            },
-            targetBaseType = new
-            {
-                type = "string",
-                description = "Target base class or interface name. Uses the nearest base if omitted."
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Derived class, struct or interface; simple or fully qualified"),
+            line = Line,
+            column = Column,
+            targetBaseType = Str("Base class or interface; omitted = nearest. allFiles skips types without it"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -95,7 +79,10 @@ public sealed class UseBaseTypeTool : IToolHandler
             var @params = new UseBaseTypeParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
+                Line = args.Line,
+                Column = args.Column,
                 TargetBaseType = args.TargetBaseType,
                 Preview = args.Preview ?? false
             };
@@ -125,8 +112,11 @@ public sealed class UseBaseTypeTool : IToolHandler
     private sealed class UseBaseTypeArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string TypeName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? TypeName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
         public string? TargetBaseType { get; init; }
         public bool? Preview { get; init; }
     }

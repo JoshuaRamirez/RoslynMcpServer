@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Signature;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,78 +33,67 @@ public sealed class AddParameterTool : IToolHandler
     public string Name => "add_parameter";
 
     /// <inheritdoc />
-    public string Description => "Add a named parameter to a method and update call sites, overrides, and interface implementations.";
+    public string Description =>
+        "Add a parameter to a method and update call sites, overrides and interface implementations. Without allFiles, give sourceFile and methodName; allFiles adds the same parameter to every eligible method and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "methodName", "parameterName", "parameterType" },
+        required = new[] { "solutionPath", "parameterName", "parameterType" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the method"
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method to modify"
-            },
-            parameterName = new
-            {
-                type = "string",
-                description = "Name for the new parameter"
-            },
-            parameterType = new
-            {
-                type = "string",
-                description = "C# type of the new parameter"
-            },
-            defaultValue = new
-            {
-                type = "string",
-                description = "Default value for existing call sites"
-            },
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method to change"),
+            parameterName = Str("New parameter's name"),
+            parameterType = Str("New parameter's C# type"),
+            defaultValue = Str("Value passed at existing call sites"),
             position = new
             {
                 type = "integer",
-                description = "0-based insertion position; -1 inserts at the end of required parameters",
+                description = "0-based insertion index; -1 = after the required parameters",
                 @default = -1
             },
-            line = new
+            line = Line,
+            column = Column,
+            updateOverrides = Bool(true, "Also update the virtual/override chain"),
+            updateImplementations = Bool(true, "Also update interface declarations and implementations"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "integer",
-                description = "Line number for disambiguation if multiple methods have the same name (1-based)"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "methodName", "parameterName", "parameterType" }
             },
-            column = new
+            new
             {
-                type = "integer",
-                description = "Column number for disambiguation (1-based)"
-            },
-            updateOverrides = new
-            {
-                type = "boolean",
-                description = "Update the virtual/override chain together",
-                @default = true
-            },
-            updateImplementations = new
-            {
-                type = "boolean",
-                description = "Update interface declarations and implementations together",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles", "parameterName", "parameterType" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "methodName" } },
+                        new { required = new[] { "line" } },
+                        new { required = new[] { "column" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -133,6 +123,7 @@ public sealed class AddParameterTool : IToolHandler
             var @params = new AddParameterParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 MethodName = args.MethodName,
                 ParameterName = args.ParameterName,
                 ParameterType = args.ParameterType,
@@ -170,8 +161,9 @@ public sealed class AddParameterTool : IToolHandler
     private sealed class AddParameterArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string MethodName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? MethodName { get; init; }
         public string ParameterName { get; init; } = "";
         public string ParameterType { get; init; } = "";
         public string? DefaultValue { get; init; }

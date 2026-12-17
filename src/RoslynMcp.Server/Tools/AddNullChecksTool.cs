@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,48 +33,24 @@ public sealed class AddNullChecksTool : IToolHandler
     public string Name => "add_null_checks";
 
     /// <inheritdoc />
-    public string Description => "Add null-check statements to method or constructor parameters for non-nullable reference types.";
+    public string Description =>
+        "Add null checks for the non-nullable reference-type parameters of a method or constructor. Without allFiles, give sourceFile and methodName; line/column pick among overloads. allFiles applies to every block-bodied method and constructor and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "methodName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the method"
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method or constructor to add null checks to"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation when multiple overloads exist",
-                minimum = 1
-            },
-            style = new
-            {
-                type = "string",
-                description = "Null-check style: \"throw\" (ArgumentNullException.ThrowIfNull) or \"guard\" (if-throw)",
-                @enum = new[] { "throw", "guard" }
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method or constructor to add checks to"),
+            line = Line,
+            column = new { type = "integer", description = "1-based column on line, to pick among matches" },
+            style = Enum("throw: ArgumentNullException.ThrowIfNull; guard: if-throw", "throw", "guard"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -104,8 +81,10 @@ public sealed class AddNullChecksTool : IToolHandler
             var @params = new AddNullChecksParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 MethodName = args.MethodName,
                 Line = args.Line,
+                Column = args.Column,
                 Style = args.Style,
                 Preview = args.Preview ?? false
             };
@@ -135,9 +114,11 @@ public sealed class AddNullChecksTool : IToolHandler
     private sealed class AddNullChecksArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string MethodName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? MethodName { get; init; }
         public int? Line { get; init; }
+        public int? Column { get; init; }
         public string? Style { get; init; }
         public bool? Preview { get; init; }
     }

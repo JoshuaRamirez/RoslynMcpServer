@@ -8,6 +8,8 @@ using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Refactoring.Signature;
@@ -15,6 +17,9 @@ namespace RoslynMcp.Core.Refactoring.Signature;
 /// <summary>
 /// Adds a named parameter to a method and updates call sites, overrides,
 /// and interface implementations.
+/// Optional <c>allFiles</c> walks every C# document (or the optional single
+/// <c>sourceFile</c>) and adds the same parameter to every eligible method,
+/// skipping ineligible methods rather than throwing.
 /// </summary>
 public sealed class AddParameterOperation : RefactoringOperationBase<AddParameterParams>
 {
@@ -34,29 +39,24 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
     /// </summary>
     internal static void Validate(AddParameterParams @params)
     {
-        if (string.IsNullOrWhiteSpace(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
-
-        if (string.IsNullOrWhiteSpace(@params.MethodName))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "methodName is required.");
-
         if (string.IsNullOrWhiteSpace(@params.ParameterName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "parameterName is required.");
 
         if (string.IsNullOrWhiteSpace(@params.ParameterType))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "parameterType is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
-
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
-
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
-
-        if (!IsValidIdentifier(@params.ParameterName))
+        if (!SyntaxIdentifierValidation.IsValidIdentifier(@params.ParameterName))
             throw new RefactoringException(ErrorCodes.InvalidSymbolName, $"'{@params.ParameterName}' is not a valid parameter name.");
+
+        // "_" is a legal identifier, but a parameter named "_" captures every discard in the
+        // method body (_ = Log(7) / out _ bind to the parameter: CS0029 / CS1503, or a silent
+        // write to the parameter when the types match) (#3298).
+        if (@params.ParameterName is "_" or "@_")
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSymbolName,
+                "'_' is not a valid parameter name: existing discards (_ = ... / out _) in the method would bind to the new parameter.");
+        }
 
         if (!IsValidParameterType(@params.ParameterType))
             throw new RefactoringException(ErrorCodes.InvalidParameterType, $"'{@params.ParameterType}' is not a valid C# parameter type.");
@@ -64,42 +64,46 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         if (@params.Position < -1)
             throw new RefactoringException(ErrorCodes.InvalidParameterPosition, "position must be -1 (end) or a 0-based index.");
 
+        if (@params.DefaultValue != null && !IsValidDefaultValueExpression(@params.DefaultValue))
+            throw new RefactoringException(ErrorCodes.InvalidDefaultValue, $"'{@params.DefaultValue}' is not a valid default value expression.");
+
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.MethodName) ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with methodName, line, or column.");
+            }
+
+            // Optional sourceFile still must be an absolute .cs path when set
+            // (ChangeSignature / ChangeReturnType allFiles / Copilot).
+            if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+                SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(@params.SourceFile))
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
+
+        if (string.IsNullOrWhiteSpace(@params.MethodName))
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "methodName is required.");
+
+        SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+        if (!File.Exists(@params.SourceFile!))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+
         if (@params.Line.HasValue && @params.Line.Value < 1)
             throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
 
         if (@params.Column.HasValue && @params.Column.Value < 1)
             throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "Column number must be >= 1.");
-
-        if (@params.DefaultValue != null && !IsValidDefaultValueExpression(@params.DefaultValue))
-            throw new RefactoringException(ErrorCodes.InvalidDefaultValue, $"'{@params.DefaultValue}' is not a valid default value expression.");
     }
 
-    /// <summary>
-    /// Rejects documents that cannot receive source edits.
-    /// </summary>
-    internal static void ValidateDocumentIsEditable(Document document, Microsoft.CodeAnalysis.Workspace workspace)
-    {
-        if (document is SourceGeneratedDocument)
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (source-generated).");
-        }
-
-        if (string.IsNullOrWhiteSpace(document.FilePath) || !File.Exists(document.FilePath))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable.");
-        }
-
-        if (!workspace.CanApplyChange(ApplyChangesKind.ChangeDocument))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (workspace cannot apply changes).");
-        }
-    }
 
     /// <inheritdoc />
     protected override async Task<RefactoringResult> ExecuteCoreAsync(
@@ -107,23 +111,29 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         AddParameterParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
-        ValidateDocumentIsEditable(document, Context.Workspace);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var sourceFile = @params.SourceFile!;
+        var methodName = @params.MethodName!;
+
+        var document = GetDocumentOrThrow(sourceFile);
+        DocumentEditableHelpers.ValidateDocumentIsEditable(document, Context.Workspace);
 
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var methodDecl = FindMethodDeclaration(root, @params);
+        var methodDecl = FindMethodHelpers.FindMethodDeclaration(root, methodName, @params.Line, @params.Column);
         var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken)
             ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve method symbol.");
 
-        if (methodSymbol.Parameters.Any(p => p.Name == NormalizeIdentifier(@params.ParameterName)))
+        if (methodSymbol.Parameters.Any(p => p.Name == SyntaxIdentifierValidation.NormalizeIdentifier(@params.ParameterName)))
         {
             throw new RefactoringException(
                 ErrorCodes.ParameterAlreadyExists,
-                $"Parameter '{@params.ParameterName}' already exists in method '{@params.MethodName}'.");
+                $"Parameter '{@params.ParameterName}' already exists in method '{methodName}'.");
         }
 
         var insertIndex = ComputeInsertionIndex(methodDecl.ParameterList, @params.Position);
@@ -135,25 +145,29 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
             ValidateDefaultValue(
                 semanticModel,
                 @params.ParameterType,
-                @params.DefaultValue);
+                @params.DefaultValue,
+                methodDecl);
         }
 
-        var relatedMethods = await GetRelatedMethodsAsync(
+        var solution = document.Project.Solution;
+
+        var relatedMethods = await SignatureOverrideHelpers.GetRelatedMethodsAsync(
             methodSymbol,
             @params.UpdateOverrides,
             @params.UpdateImplementations,
+            solution,
             cancellationToken);
 
-        var declarationTargets = await CollectDeclarationTargetsAsync(relatedMethods, cancellationToken);
+        var declarationTargets = await CollectDeclarationTargetsAsync(relatedMethods, solution, cancellationToken);
         foreach (var target in declarationTargets)
-            ValidateDocumentIsEditable(target.Document, Context.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(target.Document, Context.Workspace);
 
-        var callSites = await CollectCallSitesAsync(relatedMethods, cancellationToken);
+        var callSites = await CollectCallSitesAsync(relatedMethods, solution, cancellationToken);
         foreach (var callSite in callSites)
-            ValidateDocumentIsEditable(callSite.Document, Context.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(callSite.Document, Context.Workspace);
 
         var declarationDefault = attachDefaultToDeclaration ? @params.DefaultValue : null;
-        var newParameter = CreateParameter(NormalizeIdentifier(@params.ParameterName), @params.ParameterType, declarationDefault);
+        var newParameter = CreateParameter(SyntaxIdentifierValidation.NormalizeIdentifier(@params.ParameterName), @params.ParameterType, declarationDefault);
         var appending = insertIndex >= methodSymbol.Parameters.Length;
 
         var newSolution = await ApplyChangesAsync(
@@ -192,7 +206,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.MethodName,
+                Name = methodName,
                 FullyQualifiedName = methodSymbol.ToDisplayString(),
                 Kind = Contracts.Enums.SymbolKind.Method
             },
@@ -200,55 +214,363 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
             0);
     }
 
-    internal static MethodDeclarationSyntax FindMethodDeclaration(SyntaxNode root, AddParameterParams @params)
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>ChangeSignatureOperation.ExecuteAllFilesAsync</c>
+    /// / <c>ChangeReturnTypeOperation.ExecuteAllFilesAsync</c>) and adds
+    /// <paramref name="params"/>.ParameterName / ParameterType to every eligible
+    /// <see cref="MethodDeclarationSyntax"/>. Optional <c>sourceFile</c> limits
+    /// via <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Linked multi-project views of
+    /// the same path are skipped rather than coalescing (same contract as
+    /// <c>SafeDeleteOperation.ExecuteAllFilesAsync</c> / hierarchy allFiles);
+    /// a candidate is also skipped when any related declaration or call site
+    /// lives on a multi-view path (so Coalesce cannot overwrite siblings).
+    /// Methods that already have the parameter, fail existing single-site
+    /// validation, uneditable / source-generated docs, and otherwise inapplicable
+    /// methods are skipped rather than failing the walk. Deterministic
+    /// <c>SpanStart</c> order within a file. When every file is a no-op, succeeds
+    /// with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        AddParameterParams @params,
+        CancellationToken cancellationToken)
     {
-        var methods = root.DescendantNodes()
-            .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == @params.MethodName)
-            .ToList();
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+        // Full-solution linked-view counts (independent of optional sourceFile filter)
+        // so related declaration / call-site rewrites cannot touch a multi-view path
+        // and then get coalesced onto divergent siblings (Copilot / push_members_down).
+        var linkedPathCounts = AllFilesDocumentHelpers.BuildLinkedPathCounts(originalSolution);
 
-        if (methods.Count == 0)
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var documentGroups = AllFilesDocumentHelpers.GroupByLinkedPath(allDocuments);
+
+        var changedCountByDoc = new Dictionary<DocumentId, int>();
+
+        foreach (var linkedDocuments in documentGroups)
         {
-            throw new RefactoringException(
-                ErrorCodes.MethodNotFound,
-                $"Method '{@params.MethodName}' not found.");
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Linked multi-project views of the same path can diverge under
+            // preprocessor symbols / references; skip rather than coalescing
+            // a rewrite that only one compilation can honor (safe_delete /
+            // pull_members_up / push_members_down / extract_base_class allFiles).
+            if (linkedDocuments.Count > 1)
+                continue;
+
+            var primary = linkedDocuments.FirstOrDefault(d =>
+                d is not SourceGeneratedDocument &&
+                DocumentEditableHelpers.IsDocumentEditable(d, Context.Workspace));
+            if (primary == null)
+                continue;
+
+            while (true)
+            {
+                var currentDocument = currentSolution.GetDocument(primary.Id);
+                if (currentDocument == null ||
+                    currentDocument is SourceGeneratedDocument ||
+                    !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                {
+                    break;
+                }
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    break;
+
+                Solution? updated = null;
+                foreach (var methodDecl in FindMethodHelpers.CollectMethods(root))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    try
+                    {
+                        updated = await TryAddOneAsync(
+                            currentDocument,
+                            semanticModel,
+                            methodDecl,
+                            @params,
+                            linkedPathCounts,
+                            cancellationToken);
+                    }
+                    catch (RefactoringException)
+                    {
+                        // Skip ineligible methods rather than failing the walk.
+                        updated = null;
+                    }
+
+                    if (updated != null)
+                        break;
+                }
+
+                if (updated == null)
+                    break;
+
+                var beforeSolution = currentSolution;
+                currentSolution = await AllFilesDocumentHelpers.CoalesceLinkedDocumentTextAsync(
+                    beforeSolution,
+                    updated,
+                    Context.Workspace,
+                    cancellationToken);
+
+                changedCountByDoc[primary.Id] =
+                    changedCountByDoc.GetValueOrDefault(primary.Id) + 1;
+            }
         }
 
-        if (methods.Count == 1 && !@params.Line.HasValue && !@params.Column.HasValue)
-            return methods[0];
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
 
-        IEnumerable<MethodDeclarationSyntax> filtered = methods;
-        if (@params.Line.HasValue)
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+        var previewedPaths = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in documentsToCompare)
         {
-            filtered = filtered.Where(m =>
-                m.GetLocation().GetLineSpan().StartLinePosition.Line + 1 == @params.Line.Value);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var pathKey = PathResolver.GetPathComparisonKey(originalDocument.FilePath!);
+                if (!previewedPaths.Add(pathKey))
+                    continue;
+
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var changedCount = changedCountByDoc.GetValueOrDefault(document.Id);
+                if (changedCount == 0)
+                {
+                    foreach (var linkedId in documentsToCompare
+                        .Where(d => d.FilePath != null &&
+                                    PathResolver.GetPathComparisonKey(d.FilePath!) == pathKey)
+                        .Select(d => d.Id))
+                    {
+                        changedCount = Math.Max(changedCount, changedCountByDoc.GetValueOrDefault(linkedId));
+                    }
+                }
+
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = changedCount > 0
+                        ? BuildAllFilesDescription(changedCount)
+                        : "Update related declarations and call sites",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
         }
 
-        if (@params.Column.HasValue)
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
         {
-            filtered = filtered.Where(m =>
-                m.GetLocation().GetLineSpan().StartLinePosition.Character + 1 == @params.Column.Value);
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
         }
 
-        var matches = filtered.ToList();
-        if (matches.Count == 1)
-            return matches[0];
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
 
-        if (matches.Count == 0)
+    /// <summary>
+    /// Preview description for a file that added
+    /// <paramref name="changedCount"/> parameters.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int changedCount) =>
+        changedCount == 1
+            ? "Add parameter"
+            : $"Add {changedCount} parameters";
+
+    /// <summary>
+    /// True when inserting <paramref name="parameterType"/> at
+    /// <paramref name="insertIndex"/> would collide with another method of
+    /// the same name in the containing type (same arity + bound types)
+    /// (ChangeSignature / Codex). Thin wrapper over
+    /// <see cref="SiblingOverloadCollisionHelpers.WouldCollideWithSiblingAfterInsert"/>.
+    /// </summary>
+    internal static bool WouldCollideWithSibling(
+        IMethodSymbol method,
+        MethodDeclarationSyntax methodDecl,
+        SemanticModel semanticModel,
+        string parameterType,
+        int insertIndex) =>
+        SiblingOverloadCollisionHelpers.WouldCollideWithSiblingAfterInsert(
+            method,
+            methodDecl,
+            semanticModel,
+            parameterType,
+            insertIndex);
+
+    private async Task<Solution?> TryAddOneAsync(
+        Document document,
+        SemanticModel semanticModel,
+        MethodDeclarationSyntax methodDecl,
+        AddParameterParams @params,
+        IReadOnlyDictionary<string, int> linkedPathCounts,
+        CancellationToken cancellationToken)
+    {
+        var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken);
+        if (methodSymbol == null)
+            return null;
+
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        if (!AllFilesMethodEligibilityHelpers.IsEligibleForAllFiles(methodSymbol, methodDecl))
+            return null;
+
+        var normalizedName = SyntaxIdentifierValidation.NormalizeIdentifier(@params.ParameterName);
+        if (methodSymbol.Parameters.Any(p => p.Name == normalizedName))
+            return null;
+
+        var insertIndex = ComputeInsertionIndex(methodDecl.ParameterList, @params.Position);
+        var attachDefaultToDeclaration = CanAttachDefaultToDeclaration(methodDecl.ParameterList, insertIndex);
+        ValidateResultingSignature(methodDecl.ParameterList, insertIndex, @params, attachDefaultToDeclaration);
+
+        if (!string.IsNullOrEmpty(@params.DefaultValue))
         {
-            throw new RefactoringException(
-                ErrorCodes.MethodNotFound,
-                @params.Line.HasValue
-                    ? $"Method '{@params.MethodName}' not found at line {@params.Line}."
-                    : $"Method '{@params.MethodName}' not found.");
+            ValidateDefaultValue(
+                semanticModel,
+                @params.ParameterType,
+                @params.DefaultValue,
+                methodDecl);
         }
 
-        var lines = matches
-            .Select(m => m.GetLocation().GetLineSpan().StartLinePosition.Line + 1)
-            .ToList();
-        throw new RefactoringException(
-            ErrorCodes.SymbolAmbiguous,
-            $"Multiple methods named '{@params.MethodName}' found. Provide line number. Options: {string.Join(", ", lines)}");
+        // Use the document's solution (allFiles currentSolution), not Context.Solution,
+        // so DeclaringSyntaxReferences resolve after prior bulk rewrites (ChangeSignature peer).
+        var solution = document.Project.Solution;
+
+        // Base virtual/abstract still eligible under IsOverride==false, but
+        // rewriting it while derived overrides keep the old signature breaks
+        // the hierarchy when bulk does not cascade (ChangeSignature / Codex).
+        var overrides = await SymbolFinder.FindOverridesAsync(
+            methodSymbol, solution, cancellationToken: cancellationToken);
+        if (overrides.Any())
+            return null;
+
+        if (WouldCollideWithSibling(
+            methodSymbol,
+            methodDecl,
+            semanticModel,
+            @params.ParameterType,
+            insertIndex))
+        {
+            return null;
+        }
+
+        var relatedMethods = await SignatureOverrideHelpers.GetRelatedMethodsAsync(
+            methodSymbol,
+            @params.UpdateOverrides,
+            @params.UpdateImplementations,
+            solution,
+            cancellationToken);
+
+        var declarationTargets = await CollectDeclarationTargetsAsync(relatedMethods, solution, cancellationToken);
+        foreach (var target in declarationTargets)
+        {
+            if (!DocumentEditableHelpers.IsDocumentEditable(target.Document, Context.Workspace))
+                return null;
+            // Related declarations on a linked multi-view path must not be rewritten —
+            // CoalesceLinkedDocumentTextAsync would copy onto divergent siblings (Copilot).
+            if (AllFilesDocumentHelpers.DocumentPathHasLinkedMultiView(target.Document, linkedPathCounts))
+                return null;
+        }
+
+        var callSites = await CollectCallSitesAsync(relatedMethods, solution, cancellationToken);
+        foreach (var callSite in callSites)
+        {
+            if (!DocumentEditableHelpers.IsDocumentEditable(callSite.Document, Context.Workspace))
+                return null;
+            if (AllFilesDocumentHelpers.DocumentPathHasLinkedMultiView(callSite.Document, linkedPathCounts))
+                return null;
+        }
+
+        var declarationDefault = attachDefaultToDeclaration ? @params.DefaultValue : null;
+        var newParameter = CreateParameter(normalizedName, @params.ParameterType, declarationDefault);
+        var appending = insertIndex >= methodSymbol.Parameters.Length;
+
+        var beforeText = await document.GetTextAsync(cancellationToken);
+        var newSolution = await ApplyChangesAsync(
+            document,
+            declarationTargets,
+            callSites,
+            methodSymbol.Parameters.ToList(),
+            insertIndex,
+            newParameter,
+            @params.ParameterName,
+            @params.DefaultValue,
+            appending,
+            cancellationToken);
+
+        var afterDocument = newSolution.GetDocument(document.Id);
+        if (afterDocument == null)
+            return null;
+
+        var afterText = await afterDocument.GetTextAsync(cancellationToken);
+        if (beforeText.ContentEquals(afterText))
+        {
+            // Declaring file unchanged but related declarations / call sites may
+            // have changed — keep the solution if any document differs.
+            var anyDiff = false;
+            foreach (var project in newSolution.Projects)
+            {
+                foreach (var doc in project.Documents)
+                {
+                    var originalDoc = document.Project.Solution.GetDocument(doc.Id);
+                    if (originalDoc == null)
+                        continue;
+                    var before = await originalDoc.GetTextAsync(cancellationToken);
+                    var after = await doc.GetTextAsync(cancellationToken);
+                    if (!before.ContentEquals(after))
+                    {
+                        anyDiff = true;
+                        break;
+                    }
+                }
+
+                if (anyDiff)
+                    break;
+            }
+
+            if (!anyDiff)
+                return null;
+        }
+
+        return newSolution;
     }
 
     internal static int ComputeInsertionIndex(ParameterListSyntax list, int position)
@@ -258,7 +580,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         {
             for (var i = 0; i < count; i++)
             {
-                if (IsParams(list.Parameters[i]) || IsOptional(list.Parameters[i]))
+                if (ParameterSyntaxHelpers.IsParams(list.Parameters[i]) || ParameterSyntaxHelpers.IsOptional(list.Parameters[i]))
                     return i;
             }
 
@@ -279,7 +601,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
     {
         for (var i = insertIndex; i < original.Parameters.Count; i++)
         {
-            if (!IsOptional(original.Parameters[i]) && !IsParams(original.Parameters[i]))
+            if (!ParameterSyntaxHelpers.IsOptional(original.Parameters[i]) && !ParameterSyntaxHelpers.IsParams(original.Parameters[i]))
                 return false;
         }
 
@@ -294,7 +616,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
     {
         var hypothetical = original.Parameters.ToList();
         hypothetical.Insert(insertIndex, CreateParameter(
-            NormalizeIdentifier(@params.ParameterName),
+            SyntaxIdentifierValidation.NormalizeIdentifier(@params.ParameterName),
             @params.ParameterType,
             attachDefaultToDeclaration ? @params.DefaultValue : null));
 
@@ -302,8 +624,8 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         for (var i = 0; i < hypothetical.Count; i++)
         {
             var parameter = hypothetical[i];
-            var isParams = IsParams(parameter);
-            var isOptional = IsOptional(parameter);
+            var isParams = ParameterSyntaxHelpers.IsParams(parameter);
+            var isOptional = ParameterSyntaxHelpers.IsOptional(parameter);
 
             if (isParams && i != hypothetical.Count - 1)
             {
@@ -343,73 +665,10 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         return paramSyntax;
     }
 
-    private async Task<List<IMethodSymbol>> GetRelatedMethodsAsync(
-        IMethodSymbol method,
-        bool updateOverrides,
-        bool updateImplementations,
-        CancellationToken cancellationToken)
-    {
-        var results = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default) { method };
-
-        if (updateOverrides)
-        {
-            var current = method;
-            while (current.OverriddenMethod != null)
-            {
-                results.Add(current.OverriddenMethod);
-                current = current.OverriddenMethod;
-            }
-
-            foreach (var symbol in results.ToList())
-            {
-                var overrides = await SymbolFinder.FindOverridesAsync(
-                    symbol, Context.Solution, cancellationToken: cancellationToken);
-                foreach (var ov in overrides.OfType<IMethodSymbol>())
-                    results.Add(ov);
-            }
-        }
-
-        if (updateImplementations)
-        {
-            foreach (var candidate in results.ToList())
-            {
-                if (candidate.ContainingType.TypeKind == TypeKind.Interface)
-                {
-                    var implementations = await SymbolFinder.FindImplementationsAsync(
-                        candidate, Context.Solution, cancellationToken: cancellationToken);
-                    foreach (var impl in implementations.OfType<IMethodSymbol>())
-                        results.Add(impl);
-                    continue;
-                }
-
-                foreach (var iface in candidate.ContainingType.AllInterfaces)
-                {
-                    foreach (var ifaceMethod in iface.GetMembers(candidate.Name).OfType<IMethodSymbol>())
-                    {
-                        var impl = candidate.ContainingType.FindImplementationForInterfaceMember(ifaceMethod);
-                        if (impl is not IMethodSymbol implMethod ||
-                            !ShareOverrideRoot(implMethod, candidate))
-                        {
-                            continue;
-                        }
-
-                        results.Add(ifaceMethod);
-                        var otherImpls = await SymbolFinder.FindImplementationsAsync(
-                            ifaceMethod,
-                            Context.Solution,
-                            cancellationToken: cancellationToken);
-                        foreach (var other in otherImpls.OfType<IMethodSymbol>())
-                            results.Add(other);
-                    }
-                }
-            }
-        }
-
-        return results.Where(HasSourceDeclaration).ToList();
-    }
 
     private async Task<List<DeclarationTarget>> CollectDeclarationTargetsAsync(
         IReadOnlyList<IMethodSymbol> methods,
+        Solution solution,
         CancellationToken cancellationToken)
     {
         var targets = new List<DeclarationTarget>();
@@ -425,7 +684,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
                         $"Method '{method.Name}' is an unsupported target for add_parameter.");
                 }
 
-                var document = Context.Solution.GetDocument(syntaxRef.SyntaxTree)
+                var document = solution.GetDocument(syntaxRef.SyntaxTree)
                     ?? throw new RefactoringException(
                         ErrorCodes.DocumentNotEditable,
                         $"Could not locate the document for method '{method.Name}'.");
@@ -446,6 +705,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
 
     private async Task<List<CallSite>> CollectCallSitesAsync(
         IReadOnlyList<IMethodSymbol> methods,
+        Solution solution,
         CancellationToken cancellationToken)
     {
         var callSites = new List<CallSite>();
@@ -453,7 +713,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
 
         foreach (var method in methods)
         {
-            var references = await SymbolFinder.FindReferencesAsync(method, Context.Solution, cancellationToken);
+            var references = await SymbolFinder.FindReferencesAsync(method, solution, cancellationToken);
             foreach (var referenced in references)
             {
                 foreach (var location in referenced.Locations)
@@ -467,11 +727,11 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
                         continue;
 
                     var node = root.FindNode(location.Location.SourceSpan, getInnermostNodeForTie: true);
-                    if (IsDeclarationName(node, location.Location.SourceSpan))
+                    if (SignatureReferenceHelpers.IsDeclarationName(node, location.Location.SourceSpan))
                         continue;
 
                     var invocation = node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().FirstOrDefault();
-                    if (invocation != null && IsInvokedMethodName(invocation, location.Location.SourceSpan))
+                    if (invocation != null && SignatureReferenceHelpers.IsInvokedMethodName(invocation, location.Location.SourceSpan))
                     {
                         if (!seen.Add((document.Id, invocation.Span)))
                             continue;
@@ -480,7 +740,10 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
                         continue;
                     }
 
-                    if (IsNameOfArgument(node))
+                    if (SignatureReferenceHelpers.IsSuppressionTargetLiteral(node))
+                        continue;
+
+                    if (SignatureReferenceHelpers.IsNameOfArgument(node))
                         continue;
 
                     throw new RefactoringException(
@@ -568,7 +831,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         if (useNamedInsertion && newArg.NameColon == null)
         {
             newArg = newArg.WithNameColon(
-                SyntaxFactory.NameColon(SyntaxFactory.IdentifierName(NormalizeIdentifier(parameterName))));
+                SyntaxFactory.NameColon(SyntaxFactory.IdentifierName(SyntaxIdentifierValidation.NormalizeIdentifier(parameterName))));
         }
 
         var namedOriginal = new Dictionary<string, ArgumentSyntax>();
@@ -677,7 +940,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         {
             pendingChanges.Add(new PendingChange
             {
-                File = @params.SourceFile,
+                File = @params.SourceFile!,
                 ChangeType = ChangeKind.Modify,
                 Description = $"Add parameter '{@params.ParameterName}' to '{@params.MethodName}'",
                 BeforeSnippet = null,
@@ -686,25 +949,6 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         }
 
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
-    }
-
-    internal static bool IsValidIdentifier(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-            return false;
-
-        if (name.StartsWith('@') && name.Length > 1)
-        {
-            var bare = name[1..];
-            return SyntaxFacts.IsValidIdentifier(bare) ||
-                   SyntaxFacts.GetKeywordKind(bare) != SyntaxKind.None;
-        }
-
-        if (!SyntaxFacts.IsValidIdentifier(name))
-            return false;
-
-        var keywordKind = SyntaxFacts.GetKeywordKind(name);
-        return keywordKind == SyntaxKind.None || !SyntaxFacts.IsReservedKeyword(keywordKind);
     }
 
     internal static bool IsValidParameterType(string type)
@@ -740,7 +984,8 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
     internal static void ValidateDefaultValue(
         SemanticModel semanticModel,
         string parameterType,
-        string defaultValue)
+        string defaultValue,
+        SyntaxNode? scope = null)
     {
         var expression = SyntaxFactory.ParseExpression(defaultValue);
         if (expression.IsMissing || expression.ContainsDiagnostics)
@@ -751,18 +996,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         }
 
         var parseOptions = (CSharpParseOptions)semanticModel.SyntaxTree.Options;
-        var probeTree = CSharpSyntaxTree.ParseText($$"""
-            namespace __RoslynMcpProbe
-            {
-                static class Probe
-                {
-                    static void M()
-                    {
-                        {{parameterType}} __v = {{defaultValue}};
-                    }
-                }
-            }
-            """, parseOptions);
+        var probeTree = CSharpSyntaxTree.ParseText(BuildProbeSource(parameterType, defaultValue, scope), parseOptions);
 
         var probeCompilation = semanticModel.Compilation.AddSyntaxTrees(probeTree);
         var probeModel = probeCompilation.GetSemanticModel(probeTree);
@@ -791,7 +1025,7 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
                 $"'{defaultValue}' is not implicitly convertible to '{parameterType}'.");
         }
 
-        if (IsDefaultValueExpression(initializer))
+        if (ParameterSyntaxHelpers.IsDefaultValueExpression(initializer))
             return;
 
         if (!probeModel.GetConstantValue(initializer).HasValue)
@@ -802,67 +1036,31 @@ public sealed class AddParameterOperation : RefactoringOperationBase<AddParamete
         }
     }
 
-    private static bool IsDefaultValueExpression(ExpressionSyntax expression) =>
-        expression.IsKind(SyntaxKind.DefaultLiteralExpression) ||
-        expression is DefaultExpressionSyntax;
-
-    private static bool IsDeclarationName(SyntaxNode node, TextSpan referenceSpan)
+    /// <summary>
+    /// The probe binds the type and default as the target file would: with its file-level and namespace-level
+    /// usings and inside the target's namespace, so CancellationToken (via using System.Threading;) or an enum
+    /// declared in the same namespace is not rejected as an invalid type (#3150).
+    /// </summary>
+    private static string BuildProbeSource(string parameterType, string defaultValue, SyntaxNode? scope)
     {
-        return node.AncestorsAndSelf().OfType<MethodDeclarationSyntax>()
-            .Any(m => m.Identifier.Span.IntersectsWith(referenceSpan));
+        var probe = $"static class __RoslynMcpProbe {{ static void M() {{ {parameterType} __v = {defaultValue}; }} }}";
+        if (scope == null)
+            return $"namespace __RoslynMcpProbe {{ {probe} }}";
+
+        var fileUsings = scope.SyntaxTree.GetCompilationUnitRoot().Usings
+            .Where(u => u.GlobalKeyword.IsKind(SyntaxKind.None))
+            .Select(u => u.WithoutTrivia().ToString());
+        var namespaces = scope.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Reverse().ToList();
+        if (namespaces.Count == 0)
+            return string.Join("\n", fileUsings.Append(probe));
+
+        var namespaceUsings = namespaces
+            .SelectMany(ns => ns.Usings)
+            .Select(u => u.WithoutTrivia().ToString());
+        var namespaceName = string.Join(".", namespaces.Select(ns => ns.Name.ToString()));
+        return string.Join("\n", fileUsings) +
+            $"\nnamespace {namespaceName}\n{{\n{string.Join("\n", namespaceUsings)}\n{probe}\n}}\n";
     }
-
-    private static bool IsInvokedMethodName(InvocationExpressionSyntax invocation, TextSpan referenceSpan)
-    {
-        if (invocation.ArgumentList.Span.Contains(referenceSpan))
-            return false;
-
-        return invocation.Expression switch
-        {
-            IdentifierNameSyntax identifier => identifier.Span.IntersectsWith(referenceSpan),
-            MemberAccessExpressionSyntax member => member.Name.Span.IntersectsWith(referenceSpan),
-            MemberBindingExpressionSyntax binding => binding.Name.Span.IntersectsWith(referenceSpan),
-            _ => invocation.Expression.Span.IntersectsWith(referenceSpan)
-        };
-    }
-
-    private static bool IsNameOfArgument(SyntaxNode node)
-    {
-        foreach (var invocation in node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>())
-        {
-            if (invocation.Expression is IdentifierNameSyntax identifier &&
-                identifier.Identifier.Text == "nameof")
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsParams(ParameterSyntax parameter) =>
-        parameter.Modifiers.Any(m => m.IsKind(SyntaxKind.ParamsKeyword));
-
-    private static bool IsOptional(ParameterSyntax parameter) =>
-        parameter.Default != null;
-
-    private static bool HasSourceDeclaration(IMethodSymbol method) =>
-        method.DeclaringSyntaxReferences.Length > 0 &&
-        method.Locations.Any(l => l.IsInSource);
-
-    private static bool ShareOverrideRoot(IMethodSymbol left, IMethodSymbol right) =>
-        SymbolEqualityComparer.Default.Equals(GetOverrideRoot(left), GetOverrideRoot(right));
-
-    private static IMethodSymbol GetOverrideRoot(IMethodSymbol method)
-    {
-        var current = method;
-        while (current.OverriddenMethod != null)
-            current = current.OverriddenMethod;
-        return current;
-    }
-
-    private static string NormalizeIdentifier(string name) =>
-        name.StartsWith('@') && name.Length > 1 ? name[1..] : name;
 
     private static SeparatedSyntaxList<T> SeparatedWithSpaces<T>(IReadOnlyList<T> nodes)
         where T : SyntaxNode

@@ -7,16 +7,16 @@ using Xunit;
 namespace RoslynMcp.Server.Tests.Tools;
 
 /// <summary>
-/// Unit tests for ImplementAbstractTool.
+/// Unit tests for implement_members with kind abstract (backed by ImplementAbstractTool).
 /// Tests tool definition and argument validation.
 /// </summary>
 public class ImplementAbstractToolTests
 {
-    private readonly ImplementAbstractTool _tool;
+    private readonly IToolHandler _tool;
 
     public ImplementAbstractToolTests()
     {
-        _tool = new ImplementAbstractTool(new ThrowingWorkspaceProvider());
+        _tool = new ModeArgs(ConsolidatedTools.ImplementMembers(new ThrowingWorkspaceProvider()), "kind", "abstract");
     }
 
     #region GetDefinition Tests
@@ -24,7 +24,7 @@ public class ImplementAbstractToolTests
     [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
-        Assert.Equal("implement_abstract", _tool.Name);
+        Assert.Equal("implement_members", _tool.Name);
     }
 
     [Fact]
@@ -62,8 +62,10 @@ public class ImplementAbstractToolTests
         }
 
         Assert.Contains("solutionPath", requiredFields);
-        Assert.Contains("sourceFile", requiredFields);
-        Assert.Contains("typeName", requiredFields);
+        Assert.Contains("kind", requiredFields);
+        Assert.DoesNotContain("sourceFile", requiredFields);
+        Assert.DoesNotContain("typeName", requiredFields);
+        Assert.DoesNotContain("allFiles", requiredFields);
     }
 
     [Fact]
@@ -75,11 +77,82 @@ public class ImplementAbstractToolTests
         var properties = doc.RootElement.GetProperty("properties");
 
         Assert.True(properties.TryGetProperty("solutionPath", out _));
+        Assert.True(properties.TryGetProperty("kind", out _));
         Assert.True(properties.TryGetProperty("sourceFile", out _));
+        Assert.True(properties.TryGetProperty("allFiles", out _));
         Assert.True(properties.TryGetProperty("typeName", out _));
+        Assert.True(properties.TryGetProperty("line", out _));
+        Assert.True(properties.TryGetProperty("column", out _));
         Assert.True(properties.TryGetProperty("members", out _));
         Assert.True(properties.TryGetProperty("throwNotImplemented", out _));
+        Assert.True(properties.TryGetProperty("replaceExisting", out _));
         Assert.True(properties.TryGetProperty("preview", out _));
+        Assert.False(doc.RootElement.GetProperty("additionalProperties").GetBoolean());
+    }
+
+    [Fact]
+    public void GetDefinition_AllFilesProperty_DefaultsToFalse()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
+
+        Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
+        Assert.False(allFiles.GetProperty("default").GetBoolean());
+        var description = allFiles.GetProperty("description").GetString();
+        Assert.Contains("every eligible site", description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void GetDefinition_DescriptionNamesAbstractKind()
+    {
+        Assert.Contains("kind abstract", _tool.Description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void GetDefinition_HasOptionalLine()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var properties = doc.RootElement.GetProperty("properties");
+        var required = doc.RootElement.GetProperty("required");
+
+        var requiredFields = new List<string>();
+        foreach (var item in required.EnumerateArray())
+            requiredFields.Add(item.GetString()!);
+
+        Assert.True(properties.TryGetProperty("line", out var line));
+        Assert.Equal("integer", line.GetProperty("type").GetString());
+        Assert.Equal(1, line.GetProperty("minimum").GetInt32());
+        Assert.DoesNotContain("line", requiredFields);
+        Assert.DoesNotContain("column", requiredFields);
+        var description = line.GetProperty("description").GetString();
+        Assert.Contains("1-based", description);
+        Assert.Contains("pick among matches", description);
+    }
+
+    [Fact]
+    public void GetDefinition_HasOptionalColumn()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var properties = doc.RootElement.GetProperty("properties");
+        var required = doc.RootElement.GetProperty("required");
+
+        var requiredFields = new List<string>();
+        foreach (var item in required.EnumerateArray())
+            requiredFields.Add(item.GetString()!);
+
+        Assert.True(properties.TryGetProperty("column", out var column));
+        Assert.Equal("integer", column.GetProperty("type").GetString());
+        Assert.Equal(1, column.GetProperty("minimum").GetInt32());
+        Assert.DoesNotContain("column", requiredFields);
+        var description = column.GetProperty("description").GetString();
+        Assert.Contains("1-based", description);
+        Assert.Contains("pick among matches", description);
     }
 
     [Fact]
@@ -93,6 +166,26 @@ public class ImplementAbstractToolTests
         Assert.Equal("boolean", throwNotImplemented.GetProperty("type").GetString());
         Assert.True(throwNotImplemented.GetProperty("default").GetBoolean());
         Assert.Contains("NotImplementedException", throwNotImplemented.GetProperty("description").GetString());
+    }
+
+    [Fact]
+    public void GetDefinition_ReplaceExistingProperty_DefaultsToFalse()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var replaceExisting = doc.RootElement.GetProperty("properties").GetProperty("replaceExisting");
+        var required = doc.RootElement.GetProperty("required");
+
+        var requiredFields = new List<string>();
+        foreach (var item in required.EnumerateArray())
+            requiredFields.Add(item.GetString()!);
+
+        Assert.Equal("boolean", replaceExisting.GetProperty("type").GetString());
+        Assert.False(replaceExisting.GetProperty("default").GetBoolean());
+        Assert.DoesNotContain("replaceExisting", requiredFields);
+        var description = replaceExisting.GetProperty("description").GetString();
+        Assert.Contains("already implemented", description);
     }
 
     #endregion
@@ -116,6 +209,44 @@ public class ImplementAbstractToolTests
         var result = await _tool.ExecuteAsync(args);
 
         Assert.True(result.IsError);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_AllFilesTrueWithoutSourceFile_AcceptsArgs()
+    {
+        var args = JsonDocument.Parse("""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "allFiles": true
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        // ThrowingWorkspaceProvider rejects workspace creation; args including allFiles parsed.
+        Assert.True(result.IsError);
+        Assert.DoesNotContain("Failed to parse arguments", GetResultText(result));
+        Assert.DoesNotContain("Arguments required", GetResultText(result));
+    }
+
+    [Theory]
+    [InlineData("interfaceName", "\"IFoo\"")]
+    [InlineData("explicitImplementation", "true")]
+    public async Task ExecuteAsync_InterfaceOnlyArgument_ReturnsError(string argument, string value)
+    {
+        var args = JsonDocument.Parse($$"""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Test.cs",
+                "typeName": "MyClass",
+                "{{argument}}": {{value}}
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        Assert.True(result.IsError);
+        Assert.Contains($"{argument} does not apply when kind is abstract.", GetResultText(result));
     }
 
     #endregion

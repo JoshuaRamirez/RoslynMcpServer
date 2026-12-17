@@ -1,9 +1,10 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
+using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
-using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
 using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Workspace;
@@ -12,13 +13,18 @@ namespace RoslynMcp.Core.Refactoring.Generate;
 
 /// <summary>
 /// Generates Equals() and GetHashCode() overrides for a type.
+/// Honors optional <c>line</c> / <c>column</c> to disambiguate same-named
+/// types in one file (identifier preferred, then smallest containing type).
 /// Optionally implements <c>IEquatable&lt;T&gt;</c> with a typed Equals when requested,
 /// optionally generates <c>operator ==</c> / <c>operator !=</c>,
 /// optionally replaces existing equality members when <c>replaceExisting</c> is true,
 /// honors <c>useHashCodeCombine</c> for the GetHashCode body shape,
 /// honors <c>includeProperties</c> when collecting equality members,
 /// honors <c>includeInheritedMembers</c> to append accessible base-type members,
-/// and honors <c>callSuper</c> to fold the immediate base type's equality into Equals/GetHashCode.
+/// honors <c>callSuper</c> to fold the immediate base type's equality into Equals/GetHashCode,
+/// and honors optional <c>allFiles</c> to walk every C# document (or the
+/// optional single <c>sourceFile</c>) and generate Equals/GetHashCode on
+/// every eligible <see cref="TypeDeclarationSyntax"/>.
 /// </summary>
 public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<GenerateEqualsHashCodeParams>
 {
@@ -28,22 +34,47 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
     }
 
     /// <inheritdoc />
-    protected override void ValidateParams(GenerateEqualsHashCodeParams @params)
+    protected override void ValidateParams(GenerateEqualsHashCodeParams @params) => Validate(@params);
+
+    /// <summary>
+    /// Validates generate-equals-hashcode parameters. Internal so tests can
+    /// exercise input rules without loading a workspace.
+    /// </summary>
+    internal static void Validate(GenerateEqualsHashCodeParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.TypeName) ||
+                @params.Fields != null ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with typeName, fields, line, or column.");
+            }
+
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
         if (string.IsNullOrWhiteSpace(@params.TypeName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "typeName is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        var sourceFile = @params.SourceFile!;
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        SourceFilePathHelpers.ValidateSourceFilePath(sourceFile);
 
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
+
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
+
+        if (!File.Exists(sourceFile))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
     }
 
     /// <inheritdoc />
@@ -52,24 +83,29 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
         GenerateEqualsHashCodeParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var sourceFile = @params.SourceFile!;
+        var typeName = @params.TypeName!;
+        var document = GetDocumentOrThrow(sourceFile);
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
 
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var typeDecl = root.DescendantNodes().OfType<TypeDeclarationSyntax>()
-            .FirstOrDefault(t => t.Identifier.Text == @params.TypeName);
+        // Find the type declaration (optional line/column disambiguates same-named types)
+        var typeDecl = TypeDeclarationHelpers.FindTypeDeclaration(root, typeName, @params.Line, @params.Column);
 
         if (typeDecl == null)
-            throw new RefactoringException(ErrorCodes.TypeNotFound, $"Type '{@params.TypeName}' not found.");
+            throw new RefactoringException(ErrorCodes.TypeNotFound, $"Type '{typeName}' not found.");
 
         var typeSymbol = semanticModel.GetDeclaredSymbol(typeDecl, cancellationToken) as INamedTypeSymbol;
         if (typeSymbol == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve type symbol.");
 
-        if (@params.CallSuper && IsObjectOrValueTypeBase(typeSymbol))
+        if (@params.CallSuper && NamedTypeHelpers.IsObjectOrValueTypeBase(typeSymbol))
         {
             throw new RefactoringException(
                 ErrorCodes.CallSuperOnObjectBase,
@@ -90,14 +126,14 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
             {
                 throw new RefactoringException(
                     ErrorCodes.AlreadyImplementsIEquatable,
-                    $"Type '{@params.TypeName}' already implements IEquatable<T> or already has a compatible typed Equals.");
+                    $"Type '{typeName}' already implements IEquatable<T> or already has a compatible typed Equals.");
             }
 
             if (@params.GenerateOperators && HasExistingEqualityOperators(typeSymbol))
             {
                 throw new RefactoringException(
                     ErrorCodes.AlreadyHasEqualityOperators,
-                    $"Type '{@params.TypeName}' already declares operator == or operator !=.");
+                    $"Type '{typeName}' already declares operator == or operator !=.");
             }
 
             // Check for existing overrides (Equals(object) or any 1-arg Equals when not adding IEquatable)
@@ -110,7 +146,7 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
         if (members.Count == 0 && !@params.CallSuper)
             throw new RefactoringException(ErrorCodes.NoMembersToGenerate, "No fields or properties available for equality generation.");
 
-        var selfTypeName = GetSelfTypeName(typeDecl);
+        var selfTypeName = TypeDeclarationHelpers.GetSelfTypeName(typeDecl);
         var isValueType = typeSymbol.IsValueType;
         MethodDeclarationSyntax? typedEquals = null;
         MethodDeclarationSyntax objectEquals;
@@ -144,7 +180,7 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
                 equalityOperator,
                 inequalityOperator);
             var description = BuildDescription(
-                @params.TypeName,
+                typeName,
                 selfTypeName,
                 @params.ImplementIEquatable,
                 @params.GenerateOperators,
@@ -157,39 +193,372 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
             {
                 new()
                 {
-                    File = @params.SourceFile,
-                    ChangeType = Contracts.Enums.ChangeKind.Modify,
+                    File = sourceFile,
+                    ChangeType = ChangeKind.Modify,
                     Description = description,
                     BeforeSnippet = @params.ReplaceExisting
-                        ? $"// Type '{@params.TypeName}' (replacing existing equality members)"
-                        : $"// Type '{@params.TypeName}' (no Equals/GetHashCode)",
+                        ? $"// Type '{typeName}' (replacing existing equality members)"
+                        : $"// Type '{typeName}' (no Equals/GetHashCode)",
                     AfterSnippet = code
                 }
             };
             return RefactoringResult.PreviewResult(operationId, pendingChanges);
         }
 
-        var solution = document.Project.Solution;
-        if (@params.ReplaceExisting)
+        var solution = await ApplyEqualsHashCodeToSolutionAsync(
+            document.Project.Solution,
+            document,
+            typeDecl,
+            typeSymbol,
+            selfTypeName,
+            typedEquals,
+            objectEquals,
+            hashCodeMethod,
+            equalityOperator,
+            inequalityOperator,
+            @params.ImplementIEquatable,
+            @params.GenerateOperators,
+            @params.ReplaceExisting,
+            typeName,
+            cancellationToken);
+        var commitResult = await CommitChangesAsync(solution, cancellationToken);
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = commitResult.FilesModified, FilesCreated = commitResult.FilesCreated, FilesDeleted = commitResult.FilesDeleted },
+            new Contracts.Models.SymbolInfo { Name = typeName, FullyQualifiedName = typeName, Kind = Contracts.Enums.SymbolKind.Class },
+            0, 0);
+    }
+
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>FormatDocumentOperation.ExecuteAllFilesAsync</c>
+    /// / <c>ImplementAbstractOperation.ExecuteAllFilesAsync</c> /
+    /// <c>GenerateConstructorOperation.ExecuteAllFilesAsync</c> /
+    /// <c>InlineConstantOperation.ExecuteAllFilesAsync</c> /
+    /// <c>MakeStaticOperation.ExecuteAllFilesAsync</c> /
+    /// <c>MakeNonStaticOperation.ExecuteAllFilesAsync</c> /
+    /// <c>EncapsulateFieldOperation.ExecuteAllFilesAsync</c>) and generates
+    /// Equals/GetHashCode on every eligible
+    /// <see cref="TypeDeclarationSyntax"/> (class / struct / record /
+    /// record struct / interface, including nested — same node kind as
+    /// today's <see cref="TypeDeclarationHelpers.FindTypeDeclaration"/>). Optional
+    /// <see cref="GenerateEqualsHashCodeParams.SourceFile"/> limits via
+    /// <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Interface,
+    /// no-members when <c>callSuper</c> is false, existing-equality
+    /// collisions when <c>replaceExisting</c> is false,
+    /// <c>CallSuperOnObjectBase</c> / <c>CallSuperOnAbstractBase</c>,
+    /// uneditable, parse/symbol failures, and otherwise ineligible types
+    /// are skipped rather than failing the walk. When a later rewrite
+    /// conflicts with an earlier one, the later claim is skipped. When
+    /// every type is a no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        GenerateEqualsHashCodeParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var generatedCountByDoc = new Dictionary<DocumentId, int>();
+        var processedTypes = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in allDocuments)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+                continue;
+
+            while (true)
+            {
+                var currentDocument = currentSolution.GetDocument(document.Id);
+                if (currentDocument == null || !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    break;
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    break;
+
+                Solution? updated = null;
+                foreach (var typeDeclaration in TypeDeclarationHelpers.CollectTypeDeclarations(root))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var typeSymbol = semanticModel.GetDeclaredSymbol(typeDeclaration, cancellationToken) as INamedTypeSymbol;
+                    if (typeSymbol == null)
+                        continue;
+
+                    var typeKey = TypeWalkKeyHelpers.TypeWalkKey(currentDocument.Project.Id, typeSymbol);
+                    if (!processedTypes.Add(typeKey))
+                        continue;
+
+                    try
+                    {
+                        updated = await TryGenerateOneAsync(
+                            currentDocument,
+                            typeDeclaration,
+                            typeSymbol,
+                            @params,
+                            cancellationToken);
+                    }
+                    catch (RefactoringException)
+                    {
+                        // Skip interface / no-members / already-has-override
+                        // / AlreadyImplementsIEquatable /
+                        // AlreadyHasEqualityOperators / CallSuperOnObjectBase
+                        // / CallSuperOnAbstractBase / uneditable /
+                        // parse/symbol failures rather than failing the walk.
+                        updated = null;
+                    }
+
+                    if (updated != null)
+                        break;
+                }
+
+                if (updated == null)
+                    break;
+
+                currentSolution = updated;
+                generatedCountByDoc[document.Id] =
+                    generatedCountByDoc.GetValueOrDefault(document.Id) + 1;
+            }
+        }
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var generatedCount = generatedCountByDoc.GetValueOrDefault(document.Id);
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = generatedCount > 0
+                        ? BuildAllFilesDescription(generatedCount)
+                        : "Update Equals/GetHashCode generated in other files",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that generated Equals/GetHashCode
+    /// on <paramref name="generatedCount"/> types.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int generatedCount) =>
+        generatedCount == 1
+            ? "Generate Equals/GetHashCode"
+            : $"Generate Equals/GetHashCode on {generatedCount} types";
+
+    private async Task<Solution?> TryGenerateOneAsync(
+        Document document,
+        TypeDeclarationSyntax typeDecl,
+        INamedTypeSymbol typeSymbol,
+        GenerateEqualsHashCodeParams @params,
+        CancellationToken cancellationToken)
+    {
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        if (typeSymbol.TypeKind == TypeKind.Interface || typeDecl is InterfaceDeclarationSyntax)
+            return null;
+
+        if (@params.CallSuper && NamedTypeHelpers.IsObjectOrValueTypeBase(typeSymbol))
+            return null;
+
+        if (@params.CallSuper && HasAbstractBaseEquality(typeSymbol))
+            return null;
+
+        if (!@params.ReplaceExisting)
+        {
+            if (@params.ImplementIEquatable &&
+                (ImplementsIEquatable(typeSymbol) || HasCompatibleTypedEquals(typeSymbol)))
+            {
+                return null;
+            }
+
+            if (@params.GenerateOperators && HasExistingEqualityOperators(typeSymbol))
+                return null;
+
+            if (HasExistingEqualsOverride(typeSymbol))
+                return null;
+        }
+
+        List<ISymbol> members;
+        try
+        {
+            members = EqualityMemberCollector.CollectMembers(
+                typeSymbol, requestedFields: null, @params.IncludeProperties, @params.IncludeInheritedMembers);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        if (members.Count == 0 && !@params.CallSuper)
+            return null;
+
+        var selfTypeName = TypeDeclarationHelpers.GetSelfTypeName(typeDecl);
+        var isValueType = typeSymbol.IsValueType;
+        MethodDeclarationSyntax? typedEquals = null;
+        MethodDeclarationSyntax objectEquals;
+        if (@params.ImplementIEquatable)
+        {
+            typedEquals = GenerateTypedEquals(selfTypeName, isValueType, members, @params.CallSuper);
+            objectEquals = GenerateDelegatingObjectEquals(selfTypeName);
+        }
+        else
+        {
+            objectEquals = GenerateEquals(selfTypeName, members, @params.CallSuper);
+        }
+
+        var hashCodeMethod = GenerateGetHashCode(members, @params.UseHashCodeCombine, @params.CallSuper);
+        OperatorDeclarationSyntax? equalityOperator = null;
+        OperatorDeclarationSyntax? inequalityOperator = null;
+        if (@params.GenerateOperators)
+        {
+            equalityOperator = GenerateEqualityOperator(selfTypeName, isValueType);
+            inequalityOperator = GenerateInequalityOperator(selfTypeName, isValueType);
+        }
+
+        try
+        {
+            return await ApplyEqualsHashCodeToSolutionAsync(
+                document.Project.Solution,
+                document,
+                typeDecl,
+                typeSymbol,
+                selfTypeName,
+                typedEquals,
+                objectEquals,
+                hashCodeMethod,
+                equalityOperator,
+                inequalityOperator,
+                @params.ImplementIEquatable,
+                @params.GenerateOperators,
+                @params.ReplaceExisting,
+                typeSymbol.Name,
+                cancellationToken);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<Solution> ApplyEqualsHashCodeToSolutionAsync(
+        Solution solution,
+        Document document,
+        TypeDeclarationSyntax typeDecl,
+        INamedTypeSymbol typeSymbol,
+        string selfTypeName,
+        MethodDeclarationSyntax? typedEquals,
+        MethodDeclarationSyntax objectEquals,
+        MethodDeclarationSyntax hashCodeMethod,
+        OperatorDeclarationSyntax? equalityOperator,
+        OperatorDeclarationSyntax? inequalityOperator,
+        bool implementIEquatable,
+        bool generateOperators,
+        bool replaceExisting,
+        string typeName,
+        CancellationToken cancellationToken)
+    {
+        var root = await document.GetSyntaxRootAsync(cancellationToken)
+            ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+        // Fresh instance per execution. A static annotation is shared
+        // across operations; after CommitChanges the in-memory solution
+        // can still carry it, so a later replaceExisting on another type
+        // would recover the stale node via FirstOrDefault.
+        SyntaxAnnotation? targetTypeAnnotation = null;
+        if (replaceExisting)
+        {
+            // Annotate before the rewrite. Removing a member from an
+            // earlier same-file partial shifts both SpanStart and the
+            // physical line of a later selected partial — do not re-find
+            // with those stale values.
+            targetTypeAnnotation = new SyntaxAnnotation("generate-equals-hashcode-target-type");
+            root = root.ReplaceNode(
+                typeDecl,
+                typeDecl.WithAdditionalAnnotations(targetTypeAnnotation));
+            document = document.WithSyntaxRoot(root);
+            solution = document.Project.Solution;
+
             solution = await RemoveExistingEqualityMembersAcrossPartialsAsync(
                 solution,
                 typeSymbol,
-                @params.ImplementIEquatable,
-                @params.GenerateOperators,
+                implementIEquatable,
+                generateOperators,
                 cancellationToken);
             document = solution.GetDocument(document.Id)
                 ?? throw new RefactoringException(
                     ErrorCodes.DocumentNotEditable,
-                    $"Could not locate the document for type '{@params.TypeName}'.");
+                    $"Could not locate the document for type '{typeName}'.");
             root = await document.GetSyntaxRootAsync(cancellationToken)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
-            typeDecl = FindTypeDeclaration(root, @params.TypeName, typeDecl.SpanStart)
-                ?? throw new RefactoringException(ErrorCodes.TypeNotFound, $"Type '{@params.TypeName}' not found.");
+            typeDecl = root.GetAnnotatedNodes(targetTypeAnnotation)
+                .OfType<TypeDeclarationSyntax>()
+                .FirstOrDefault()
+                ?? throw new RefactoringException(ErrorCodes.TypeNotFound, $"Type '{typeName}' not found.");
         }
 
         var newTypeDecl = typeDecl;
-        if (@params.ImplementIEquatable)
+        if (implementIEquatable)
             newTypeDecl = AddIEquatableInterface(newTypeDecl, selfTypeName);
 
         var membersToAdd = new List<MemberDeclarationSyntax>();
@@ -216,15 +585,13 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
         }
 
         newTypeDecl = newTypeDecl.AddMembers(membersToAdd.ToArray());
+        // Strip the per-execution annotation so it does not linger in the
+        // workspace after commit.
+        if (targetTypeAnnotation != null)
+            newTypeDecl = (TypeDeclarationSyntax)newTypeDecl.WithoutAnnotations(targetTypeAnnotation);
 
         var newRoot = root.ReplaceNode(typeDecl, newTypeDecl);
-        var newDocument = document.WithSyntaxRoot(newRoot);
-        var commitResult = await CommitChangesAsync(newDocument.Project.Solution, cancellationToken);
-
-        return RefactoringResult.Succeeded(operationId,
-            new FileChanges { FilesModified = commitResult.FilesModified, FilesCreated = commitResult.FilesCreated, FilesDeleted = commitResult.FilesDeleted },
-            new Contracts.Models.SymbolInfo { Name = @params.TypeName, FullyQualifiedName = @params.TypeName, Kind = Contracts.Enums.SymbolKind.Class },
-            0, 0);
+        return document.WithSyntaxRoot(newRoot).Project.Solution;
     }
 
     private static bool ImplementsIEquatable(INamedTypeSymbol typeSymbol)
@@ -243,7 +610,7 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
             if (member.IsImplicitlyDeclared || member.Parameters.Length != 1)
                 continue;
 
-            var paramType = UnwrapNullable(member.Parameters[0].Type);
+            var paramType = NullableTypeHelpers.UnwrapNullable(member.Parameters[0].Type);
             if (SymbolEqualityComparer.Default.Equals(paramType, typeSymbol))
                 return true;
         }
@@ -259,10 +626,20 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
 
     private static bool HasExistingEqualityOperators(INamedTypeSymbol typeSymbol)
     {
-        return typeSymbol.GetMembers().OfType<IMethodSymbol>().Any(m =>
-            m.MethodKind == MethodKind.UserDefinedOperator &&
-            (m.Name == "op_Equality" || m.Name == "op_Inequality"));
+        return typeSymbol.GetMembers().OfType<IMethodSymbol>().Any(m => IsSelfEqualityOperator(m, typeSymbol));
     }
+
+    /// <summary>
+    /// True for <c>operator ==</c> / <c>operator !=</c> taking two operands of the type itself (nullable
+    /// allowed): the pair this tool generates. Mixed-operand overloads such as <c>==(Point, int)</c> are
+    /// unrelated and must be neither replaced nor treated as existing equality operators (#3392).
+    /// </summary>
+    private static bool IsSelfEqualityOperator(IMethodSymbol method, INamedTypeSymbol typeSymbol) =>
+        method.MethodKind == MethodKind.UserDefinedOperator &&
+        method.Name is ("op_Equality" or "op_Inequality") &&
+        method.Parameters.Length == 2 &&
+        method.Parameters.All(p =>
+            SymbolEqualityComparer.Default.Equals(NullableTypeHelpers.UnwrapNullable(p.Type), typeSymbol));
 
     private static async Task<Solution> RemoveExistingEqualityMembersAcrossPartialsAsync(
         Solution solution,
@@ -308,10 +685,7 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
 
         foreach (var tree in treesToEdit)
         {
-            var document = solution.GetDocument(tree)
-                ?? throw new RefactoringException(
-                    ErrorCodes.DocumentNotEditable,
-                    $"Could not locate a declaring document for type '{typeSymbol.Name}'.");
+            var document = DocumentForTreeHelpers.GetDocumentForTree(solution, tree, typeSymbol.Name);
             var root = await document.GetSyntaxRootAsync(cancellationToken)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
             var semanticModel = implementIEquatable
@@ -321,9 +695,16 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
             var replacements = new Dictionary<TypeDeclarationSyntax, TypeDeclarationSyntax>();
             foreach (var reference in typeSymbol.DeclaringSyntaxReferences)
             {
-                if (reference.SyntaxTree != tree)
+                if (!TypePartRematch.SameSyntaxTree(reference.SyntaxTree, tree))
                     continue;
-                if (await reference.GetSyntaxAsync(cancellationToken) is not TypeDeclarationSyntax part)
+                if (await reference.GetSyntaxAsync(cancellationToken) is not TypeDeclarationSyntax originalPart)
+                    continue;
+                // The solution root may already carry a target-type
+                // annotation (new tree). Rematch by span — annotation does
+                // not change SpanStart — so ReplaceNodes sees nodes from
+                // this root and keeps the annotation on the selected type.
+                var part = TypePartRematch.RematchTypeDeclaration(root, originalPart);
+                if (part == null)
                     continue;
 
                 var updated = part;
@@ -338,7 +719,15 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
                 }
 
                 if (implementIEquatable && semanticModel != null)
-                    updated = StripIEquatableInterface(part, updated, typeSymbol, semanticModel, cancellationToken);
+                {
+                    // Resolve from this document's model. After the
+                    // per-execution annotation rewrite, typeSymbol is from
+                    // the pre-annotation compilation and
+                    // SymbolEqualityComparer will not match IEquatable<T>.
+                    var currentType = semanticModel.GetDeclaredSymbol(part, cancellationToken) as INamedTypeSymbol
+                        ?? typeSymbol;
+                    updated = StripIEquatableInterface(part, updated, currentType, semanticModel, cancellationToken);
+                }
 
                 if (!ReferenceEquals(updated, part))
                     replacements[part] = updated;
@@ -364,7 +753,7 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
             if (method.IsImplicitlyDeclared || method.Parameters.Length != 1)
                 continue;
 
-            var paramType = UnwrapNullable(method.Parameters[0].Type);
+            var paramType = NullableTypeHelpers.UnwrapNullable(method.Parameters[0].Type);
             var isObjectEquals = paramType.SpecialType == SpecialType.System_Object;
             var isTypedEquals = implementIEquatable &&
                 SymbolEqualityComparer.Default.Equals(paramType, typeSymbol);
@@ -385,21 +774,11 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
 
         foreach (var method in typeSymbol.GetMembers().OfType<IMethodSymbol>())
         {
-            if (method.MethodKind != MethodKind.UserDefinedOperator)
-                continue;
-            if (method.Name is not ("op_Equality" or "op_Inequality"))
+            if (!IsSelfEqualityOperator(method, typeSymbol))
                 continue;
 
             yield return method;
         }
-    }
-
-    private static TypeDeclarationSyntax? FindTypeDeclaration(SyntaxNode root, string typeName, int preferredSpanStart)
-    {
-        var matches = root.DescendantNodes().OfType<TypeDeclarationSyntax>()
-            .Where(t => t.Identifier.Text == typeName)
-            .ToList();
-        return matches.FirstOrDefault(t => t.SpanStart == preferredSpanStart) ?? matches.FirstOrDefault();
     }
 
     private static TypeDeclarationSyntax StripIEquatableInterface(
@@ -450,32 +829,6 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
             && SymbolEqualityComparer.Default.Equals(symbol.TypeArguments[0], selfType);
     }
 
-    private static ITypeSymbol UnwrapNullable(ITypeSymbol type)
-    {
-        if (type is INamedTypeSymbol named &&
-            named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T &&
-            named.TypeArguments.Length == 1)
-        {
-            return named.TypeArguments[0];
-        }
-
-        return type;
-    }
-
-    /// <summary>
-    /// Identifier plus type parameters from the declaration (e.g. <c>Person</c>, <c>Box&lt;T&gt;</c>, <c>Pair&lt;T, U&gt;</c>).
-    /// Lookup uses the bare identifier; generated IEquatable/Equals must keep the type arguments.
-    /// </summary>
-    private static string GetSelfTypeName(TypeDeclarationSyntax typeDecl)
-    {
-        var identifier = typeDecl.Identifier.Text;
-        if (typeDecl.TypeParameterList == null || typeDecl.TypeParameterList.Parameters.Count == 0)
-            return identifier;
-
-        var arguments = string.Join(", ", typeDecl.TypeParameterList.Parameters.Select(p => p.Identifier.Text));
-        return $"{identifier}<{arguments}>";
-    }
-
     private static TypeSyntax SelfTypeSyntax(string selfTypeName) =>
         SyntaxFactory.ParseTypeName(selfTypeName);
 
@@ -491,13 +844,6 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
         }
 
         return typeDecl.WithBaseList(typeDecl.BaseList.AddTypes(interfaceType));
-    }
-
-    private static bool IsObjectOrValueTypeBase(INamedTypeSymbol typeSymbol)
-    {
-        var baseType = typeSymbol.BaseType;
-        return baseType == null
-            || baseType.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType;
     }
 
     private static bool HasAbstractBaseEquality(INamedTypeSymbol typeSymbol)
@@ -520,7 +866,7 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
                 if (method.IsStatic || method.Parameters.Length != 1)
                     continue;
 
-                var paramType = UnwrapNullable(method.Parameters[0].Type);
+                var paramType = NullableTypeHelpers.UnwrapNullable(method.Parameters[0].Type);
                 if (paramType.SpecialType == SpecialType.System_Object)
                     return method;
             }
@@ -671,35 +1017,32 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
         ExpressionSyntax? comparison = null;
         foreach (var member in members)
         {
-            var left = SyntaxFactory.IdentifierName(member.Name);
+            var left = SyntaxGenerationHelper.CreateEscapedIdentifierName(member.Name);
             var right = SyntaxFactory.MemberAccessExpression(
                 SyntaxKind.SimpleMemberAccessExpression,
                 SyntaxFactory.IdentifierName("other"),
-                SyntaxFactory.IdentifierName(member.Name));
+                SyntaxGenerationHelper.CreateEscapedIdentifierName(member.Name));
 
             var memberType = EqualityMemberCollector.GetMemberType(member);
             ExpressionSyntax eq;
 
-            if (memberType.IsReferenceType)
+            if (memberType.TypeKind == TypeKind.Dynamic)
+            {
+                // EqualityComparer<dynamic> binds dynamically and makes the
+                // && chain dynamic, so later uses of the pattern local other
+                // are unassigned (CS0165) or possibly-null (CS8602) (#3374).
+                eq = BuildEqualityComparerEquals(
+                    SyntaxFactory.PredefinedType(SyntaxFactory.Token(SyntaxKind.ObjectKeyword)),
+                    CastToObject(left),
+                    CastToObject(right));
+            }
+            else if (memberType.IsReferenceType)
             {
                 // EqualityComparer<T>.Default.Equals(field, other.field)
-                eq = SyntaxFactory.InvocationExpression(
-                    SyntaxFactory.MemberAccessExpression(
-                        SyntaxKind.SimpleMemberAccessExpression,
-                        SyntaxFactory.MemberAccessExpression(
-                            SyntaxKind.SimpleMemberAccessExpression,
-                            SyntaxFactory.GenericName("EqualityComparer")
-                                .WithTypeArgumentList(SyntaxFactory.TypeArgumentList(
-                                    SyntaxFactory.SingletonSeparatedList<TypeSyntax>(
-                                        SyntaxFactory.ParseTypeName(memberType.ToDisplayString())))),
-                            SyntaxFactory.IdentifierName("Default")),
-                        SyntaxFactory.IdentifierName("Equals")))
-                    .WithArgumentList(SyntaxFactory.ArgumentList(
-                        SyntaxFactory.SeparatedList(new[]
-                        {
-                            SyntaxFactory.Argument(left),
-                            SyntaxFactory.Argument(right)
-                        })));
+                eq = BuildEqualityComparerEquals(
+                    SyntaxFactory.ParseTypeName(memberType.ToDisplayString()),
+                    left,
+                    right);
             }
             else
             {
@@ -713,6 +1056,34 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
 
         return comparison;
     }
+
+    private static InvocationExpressionSyntax BuildEqualityComparerEquals(
+        TypeSyntax typeArgument,
+        ExpressionSyntax left,
+        ExpressionSyntax right)
+    {
+        return SyntaxFactory.InvocationExpression(
+            SyntaxFactory.MemberAccessExpression(
+                SyntaxKind.SimpleMemberAccessExpression,
+                SyntaxFactory.MemberAccessExpression(
+                    SyntaxKind.SimpleMemberAccessExpression,
+                    SyntaxFactory.GenericName("EqualityComparer")
+                        .WithTypeArgumentList(SyntaxFactory.TypeArgumentList(
+                            SyntaxFactory.SingletonSeparatedList(typeArgument))),
+                    SyntaxFactory.IdentifierName("Default")),
+                SyntaxFactory.IdentifierName("Equals")))
+            .WithArgumentList(SyntaxFactory.ArgumentList(
+                SyntaxFactory.SeparatedList(new[]
+                {
+                    SyntaxFactory.Argument(left),
+                    SyntaxFactory.Argument(right)
+                })));
+    }
+
+    private static ExpressionSyntax CastToObject(ExpressionSyntax expression) =>
+        SyntaxFactory.CastExpression(
+            SyntaxFactory.PredefinedType(SyntaxFactory.Token(SyntaxKind.ObjectKeyword)),
+            expression);
 
     private static ExpressionSyntax AndAlso(params ExpressionSyntax?[] parts)
     {
@@ -857,7 +1228,7 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
         var arguments = new List<ArgumentSyntax>();
         if (callSuper)
             arguments.Add(SyntaxFactory.Argument(BaseGetHashCodeCall()));
-        arguments.AddRange(members.Select(m => SyntaxFactory.Argument(InstanceMemberAccess(m.Name))));
+        arguments.AddRange(members.Select(m => SyntaxFactory.Argument(SyntaxGenerationHelper.ThisMemberAccess(m.Name))));
 
         if (arguments.Count <= 8) // HashCode.Combine supports up to 8 args
         {
@@ -906,7 +1277,7 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
                         SyntaxFactory.IdentifierName("Add")))
                     .WithArgumentList(SyntaxFactory.ArgumentList(
                         SyntaxFactory.SingletonSeparatedList(
-                            SyntaxFactory.Argument(InstanceMemberAccess(member.Name)))))));
+                            SyntaxFactory.Argument(SyntaxGenerationHelper.ThisMemberAccess(member.Name)))))));
         }
 
         statements.Add(SyntaxFactory.ReturnStatement(
@@ -965,17 +1336,11 @@ public sealed class GenerateEqualsHashCodeOperation : RefactoringOperationBase<G
         return GetHashCodeMethod(SyntaxFactory.Block(uncheckedBlock));
     }
 
-    private static ExpressionSyntax InstanceMemberAccess(string memberName) =>
-        SyntaxFactory.MemberAccessExpression(
-            SyntaxKind.SimpleMemberAccessExpression,
-            SyntaxFactory.ThisExpression(),
-            SyntaxFactory.IdentifierName(memberName));
-
     private static ExpressionSyntax BuildMemberHashExpression(ISymbol member)
     {
         var memberType = EqualityMemberCollector.GetMemberType(member);
         // Qualify with this. so a member named hash is not shadowed by the local.
-        var memberAccess = InstanceMemberAccess(member.Name);
+        var memberAccess = SyntaxGenerationHelper.ThisMemberAccess(member.Name);
 
         if (!NeedsNullSafeHash(memberType))
         {

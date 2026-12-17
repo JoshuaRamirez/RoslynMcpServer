@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using RoslynMcp.Core.Refactoring.Utilities;
 
 namespace RoslynMcp.Core.Resolution;
 
@@ -45,16 +46,18 @@ public static class MemberAnalyzer
     }
 
     /// <summary>
-    /// Gets abstract methods, properties, and indexers inherited from base types
-    /// that the selected type has not yet implemented.
+    /// Gets abstract methods, properties, indexers, and events inherited from
+    /// base types that the selected type has not yet implemented.
     /// </summary>
     /// <param name="type">The type to analyze.</param>
-    /// <returns>Unimplemented inherited abstract members (methods, properties, and indexers).</returns>
+    /// <returns>Unimplemented inherited abstract members (methods, properties, indexers, and events).</returns>
     public static IEnumerable<ISymbol> GetUnimplementedAbstractMembers(INamedTypeSymbol type)
     {
         var declared = new HashSet<string>(
             type.GetMembers()
-                .Where(m => m is IMethodSymbol { MethodKind: MethodKind.Ordinary } or IPropertySymbol)
+                .Where(m => m is IMethodSymbol { MethodKind: MethodKind.Ordinary }
+                    or IPropertySymbol
+                    or IEventSymbol { ExplicitInterfaceImplementations.Length: 0 })
                 .Select(GetMemberSignature));
 
         var current = type.BaseType;
@@ -81,6 +84,11 @@ public static class MemberAnalyzer
                         isAbstract = property.IsAbstract;
                         isConcreteOverride = property.IsOverride && !property.IsAbstract;
                         break;
+                    case IEventSymbol evt:
+                        signature = GetMemberSignature(evt);
+                        isAbstract = evt.IsAbstract;
+                        isConcreteOverride = evt.IsOverride && !evt.IsAbstract;
+                        break;
                 }
 
                 if (signature == null || declared.Contains(signature))
@@ -93,7 +101,15 @@ public static class MemberAnalyzer
                 }
 
                 if (!isAbstract)
+                {
+                    // Intermediate event hiders (new / new virtual / ordinary
+                    // same-name) occupy this signature. An override emitted
+                    // for the ancestor abstract event would bind the hider's
+                    // slot and leave the abstract slot unimplemented.
+                    if (member is IEventSymbol)
+                        declared.Add(signature);
                     continue;
+                }
 
                 declared.Add(signature);
                 yield return member;
@@ -104,24 +120,72 @@ public static class MemberAnalyzer
     }
 
     /// <summary>
-    /// Gets virtual/abstract members from base classes that can be overridden.
+    /// Gets virtual/abstract/override (non-sealed) members from base classes
+    /// that can be overridden — ordinary methods, properties/indexers, and
+    /// events. Members this type already overrides are skipped. Intermediate
+    /// concrete event overrides and same-name event hiders (<c>new</c> /
+    /// <c>new virtual</c> / ordinary) occupy the signature so a misleading
+    /// override is not emitted for a distinct ancestor slot.
     /// </summary>
     /// <param name="type">The type to analyze.</param>
     /// <returns>Overridable members from base classes.</returns>
     public static IEnumerable<ISymbol> GetOverridableMembers(INamedTypeSymbol type)
     {
-        var baseType = type.BaseType;
         var alreadyOverridden = new HashSet<string>(
             type.GetMembers()
-                .Where(m => m is IMethodSymbol { IsOverride: true } or IPropertySymbol { IsOverride: true })
-                .Select(m => GetMemberSignature(m)));
+                .Where(m => m is IMethodSymbol { IsOverride: true }
+                    or IPropertySymbol { IsOverride: true }
+                    or IEventSymbol { IsOverride: true })
+                .Select(GetMemberSignature));
 
+        // Non-override events on this type (new / ordinary hiders) occupy
+        // the signature so a misleading override is not emitted. Explicit
+        // interface events do not count.
+        foreach (var member in type.GetMembers())
+        {
+            if (member is IEventSymbol { IsOverride: false, ExplicitInterfaceImplementations.Length: 0 } evt
+                && !evt.IsImplicitlyDeclared)
+            {
+                alreadyOverridden.Add(GetMemberSignature(evt));
+            }
+        }
+
+        var baseType = type.BaseType;
         while (baseType != null && baseType.SpecialType != SpecialType.System_Object)
         {
             foreach (var member in baseType.GetMembers())
             {
                 if (member.IsImplicitlyDeclared) continue;
-                if (!IsOverridable(member)) continue;
+
+                if (member is IEventSymbol evt)
+                {
+                    var eventSignature = GetMemberSignature(evt);
+                    if (alreadyOverridden.Contains(eventSignature))
+                        continue;
+
+                    if (!IsOverridable(evt, type))
+                    {
+                        // Intermediate new / ordinary same-name event hiders
+                        // occupy this signature. An override emitted for an
+                        // ancestor virtual/abstract event would bind the
+                        // hider (or fail CS0115) rather than the ancestor slot.
+                        // Inaccessible virtual events (internal / private
+                        // protected from another assembly) must not occupy —
+                        // they are not hiders and must not hide an ancestor
+                        // public/protected slot.
+                        if (!HasOverridableModifiers(evt)
+                            && evt.ExplicitInterfaceImplementations.Length == 0
+                            && IsAccessibleFrom(evt, type))
+                            alreadyOverridden.Add(eventSignature);
+                        continue;
+                    }
+
+                    alreadyOverridden.Add(eventSignature);
+                    yield return evt;
+                    continue;
+                }
+
+                if (!IsOverridable(member, type)) continue;
 
                 var signature = GetMemberSignature(member);
                 if (!alreadyOverridden.Contains(signature))
@@ -189,7 +253,8 @@ public static class MemberAnalyzer
     }
 
     /// <summary>
-    /// Gets members that can be moved to a base class.
+    /// Gets members that can be moved to a base class — ordinary methods,
+    /// properties (including indexers), fields, and events that are not private.
     /// </summary>
     /// <param name="type">The type to analyze.</param>
     /// <returns>Members suitable for extraction to base class.</returns>
@@ -213,7 +278,10 @@ public static class MemberAnalyzer
         };
     }
 
-    private static bool IsOverridable(ISymbol member)
+    private static bool IsOverridable(ISymbol member, INamedTypeSymbol fromType) =>
+        HasOverridableModifiers(member) && IsAccessibleFrom(member, fromType);
+
+    private static bool HasOverridableModifiers(ISymbol member)
     {
         return member switch
         {
@@ -222,9 +290,23 @@ public static class MemberAnalyzer
                                     method.MethodKind == MethodKind.Ordinary,
             IPropertySymbol prop => (prop.IsVirtual || prop.IsAbstract || prop.IsOverride) &&
                                     !prop.IsSealed,
+            IEventSymbol evt => (evt.IsVirtual || evt.IsAbstract || evt.IsOverride) &&
+                                !evt.IsSealed,
             _ => false
         };
     }
+
+    /// <summary>
+    /// True when <paramref name="member"/> is visible for override from
+    /// <paramref name="fromType"/>: public / protected / protected-internal
+    /// always; internal and private-protected only in the same assembly.
+    /// Forwards the declared accessibility to
+    /// <see cref="MoreRestrictiveAccessibilityHelpers.IsAccessibilityVisibleFrom"/>,
+    /// the same switch constructor / equals inherited-member collection uses.
+    /// </summary>
+    internal static bool IsAccessibleFrom(ISymbol member, INamedTypeSymbol fromType) =>
+        MoreRestrictiveAccessibilityHelpers.IsAccessibilityVisibleFrom(
+            member.DeclaredAccessibility, member, fromType);
 
     private static bool CanMoveToBase(ISymbol member)
     {
@@ -234,6 +316,7 @@ public static class MemberAnalyzer
                                     method.DeclaredAccessibility != Accessibility.Private,
             IPropertySymbol prop => prop.DeclaredAccessibility != Accessibility.Private,
             IFieldSymbol field => field.DeclaredAccessibility != Accessibility.Private,
+            IEventSymbol evt => evt.DeclaredAccessibility != Accessibility.Private,
             _ => false
         };
     }
@@ -246,6 +329,7 @@ public static class MemberAnalyzer
             IPropertySymbol { IsIndexer: true } indexer =>
                 $"this[{string.Join(",", indexer.Parameters.Select(FormatParameterSignature))}]",
             IPropertySymbol prop => prop.Name,
+            IEventSymbol evt => evt.Name,
             _ => member.Name
         };
     }

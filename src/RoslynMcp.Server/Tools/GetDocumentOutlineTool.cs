@@ -4,6 +4,7 @@ using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class GetDocumentOutlineTool : IToolHandler
     public string Name => "get_document_outline";
 
     /// <inheritdoc />
-    public string Description => "Get a structured outline of all declarations in a C# file: namespaces, types, methods, properties, fields, and events with their line numbers and accessibility.";
+    public string Description => "Outline of the declarations in one C# file (namespaces, types, members) with lines and accessibility. Operators, indexers, finalizers, accessors and local functions are not listed. Filters judge each entry's own symbol (namespaces never match the accessibility, static and abstract filters), combine with AND, keep matches plus their containing types and namespaces, and apply before maxDepth and maxResults.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,16 +42,16 @@ public sealed class GetDocumentOutlineTool : IToolHandler
         required = new[] { "solutionPath", "sourceFile" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file"
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFile,
+            maxResults = new { type = "integer", minimum = 1, description = "Cap on returned nodes, in DFS pre-order" },
+            maxDepth = new { type = "integer", minimum = 1, description = "Tree depth cap; 1 = top-level entries only" },
+            kindFilter = Str("Only entries of this symbol kind; constructors are Method, enum members Constant"),
+            nameFilter = NameFilter,
+            accessibilityFilter = AccessibilityFilter,
+            namespaceFilter = NamespaceFilter,
+            staticFilter = StaticFilter,
+            abstractFilter = AbstractFilter
         },
         additionalProperties = false
     };
@@ -72,7 +73,15 @@ public sealed class GetDocumentOutlineTool : IToolHandler
             var operation = new GetDocumentOutlineOperation(context);
             var @params = new GetDocumentOutlineParams
             {
-                SourceFile = args.SourceFile
+                SourceFile = args.SourceFile,
+                MaxResults = args.MaxResults,
+                MaxDepth = args.MaxDepth,
+                KindFilter = args.KindFilter,
+                NameFilter = args.NameFilter,
+                AccessibilityFilter = args.AccessibilityFilter,
+                NamespaceFilter = args.NamespaceFilter,
+                StaticFilter = args.StaticFilter,
+                AbstractFilter = args.AbstractFilter
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -100,5 +109,13 @@ public sealed class GetDocumentOutlineTool : IToolHandler
     {
         public string SolutionPath { get; init; } = "";
         public string SourceFile { get; init; } = "";
+        public int? MaxResults { get; init; }
+        public int? MaxDepth { get; init; }
+        public string? KindFilter { get; init; }
+        public string? NameFilter { get; init; }
+        public string? AccessibilityFilter { get; init; }
+        public string? NamespaceFilter { get; init; }
+        public bool? StaticFilter { get; init; }
+        public bool? AbstractFilter { get; init; }
     }
 }

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,71 +33,68 @@ public sealed class ExtractMethodTool : IToolHandler
     public string Name => "extract_method";
 
     /// <inheritdoc />
-    public string Description => "Extract selected code into a new method. Automatically detects parameters and return values.";
+    public string Description =>
+        "Extract a selection into a new method; parameters and return values are detected. Single-site needs sourceFile, the selection range and methodName. allFiles applies to every eligible run of 2+ statements (naming each method from its text) and excludes the range and methodName; sites that cannot honor visibility or makeStatic are skipped.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "startLine", "startColumn", "endLine", "endColumn", "methodName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file"
-            },
-            startLine = new
-            {
-                type = "integer",
-                description = "1-based start line of selection",
-                minimum = 1
-            },
-            startColumn = new
-            {
-                type = "integer",
-                description = "1-based start column of selection",
-                minimum = 1
-            },
-            endLine = new
-            {
-                type = "integer",
-                description = "1-based end line of selection",
-                minimum = 1
-            },
-            endColumn = new
-            {
-                type = "integer",
-                description = "1-based end column of selection",
-                minimum = 1
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name for the new method"
-            },
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            startLine = LineOf("selection start"),
+            startColumn = ColumnOf("selection start"),
+            endLine = LineOf("selection end"),
+            endColumn = ColumnOf("selection end"),
+            methodName = Str("New method name"),
             visibility = new
             {
                 type = "string",
-                description = "Visibility for the new method",
+                description = "New method's visibility",
                 @enum = new[] { "private", "internal", "protected", "public" },
                 @default = "private"
             },
-            makeStatic = new
+            makeStatic = BoolFilter("Force static; omitted, detected"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "boolean",
-                description = "Force the method to be static (otherwise auto-detected)"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "startLine", "startColumn", "endLine", "endColumn", "methodName" }
             },
-            preview = new
+            new
             {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "startLine" } },
+                        new { required = new[] { "startColumn" } },
+                        new { required = new[] { "endLine" } },
+                        new { required = new[] { "endColumn" } },
+                        new { required = new[] { "methodName" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -118,16 +116,15 @@ public sealed class ExtractMethodTool : IToolHandler
                 return ToolResult.Error("Failed to parse arguments");
             }
 
-            // Create workspace context
             using var context = await _workspaceProvider.CreateContextAsync(
                 args.SolutionPath,
                 cancellationToken);
 
-            // Execute operation
             var operation = new ExtractMethodOperation(context);
             var @params = new ExtractMethodParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 StartLine = args.StartLine,
                 StartColumn = args.StartColumn,
                 EndLine = args.EndLine,
@@ -163,12 +160,13 @@ public sealed class ExtractMethodTool : IToolHandler
     private sealed class ExtractMethodArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public int StartLine { get; init; }
-        public int StartColumn { get; init; }
-        public int EndLine { get; init; }
-        public int EndColumn { get; init; }
-        public string MethodName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public int? StartLine { get; init; }
+        public int? StartColumn { get; init; }
+        public int? EndLine { get; init; }
+        public int? EndColumn { get; init; }
+        public string? MethodName { get; init; }
         public string? Visibility { get; init; }
         public bool? MakeStatic { get; init; }
         public bool? Preview { get; init; }

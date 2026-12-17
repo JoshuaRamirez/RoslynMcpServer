@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,63 +33,64 @@ public sealed class ExtractBaseClassTool : IToolHandler
     public string Name => "extract_base_class";
 
     /// <inheritdoc />
-    public string Description => "Extract members to a new base class. When separateFile is true and targetFile is omitted, the base class is written to {BaseClassName}.cs next to the source file.";
+    public string Description =>
+        "Move members, indexers included, into a new base class. Single-site needs sourceFile, typeName, baseClassName and members; line and column pick among same-named types. allFiles writes {TypeName}Base to a sibling {TypeName}Base.cs for every eligible non-static class and excludes typeName, line, column, baseClassName, members and targetFile.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "typeName", "baseClassName", "members" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to extract from"),
+            line = Line,
+            column = Column,
+            baseClassName = Str("New base class name"),
+            members = Strings("Members to move; indexer: Item, this[] or this[int i]"),
+            targetFile = Str("Absolute base class file path; wins over separateFile; omitted, same file"),
+            separateFile = Bool(false, "Write {BaseClassName}.cs beside the source when targetFile is omitted"),
+            makeAbstract = Bool(false, "Abstract base; members abstract with overrides kept, fields concrete"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "typeName", "baseClassName", "members" }
             },
-            sourceFile = new
+            new
             {
-                type = "string",
-                description = "Absolute path to the source file containing the type"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the type to extract base class from"
-            },
-            baseClassName = new
-            {
-                type = "string",
-                description = "Name for the new base class"
-            },
-            members = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Names of members to move to base class"
-            },
-            targetFile = new
-            {
-                type = "string",
-                description = "Absolute path for the base class file. If set, wins over separateFile. If neither is set, creates in the same file."
-            },
-            separateFile = new
-            {
-                type = "boolean",
-                description = "When true and targetFile is omitted, write the base class to {BaseClassName}.cs next to the source file.",
-                @default = false
-            },
-            makeAbstract = new
-            {
-                type = "boolean",
-                description = "Make base class abstract",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "typeName" } },
+                        new { required = new[] { "line" } },
+                        new { required = new[] { "column" } },
+                        new { required = new[] { "baseClassName" } },
+                        new { required = new[] { "members" } },
+                        new { required = new[] { "targetFile" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -118,9 +120,12 @@ public sealed class ExtractBaseClassTool : IToolHandler
             var @params = new ExtractBaseClassParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
+                Line = args.Line,
+                Column = args.Column,
                 BaseClassName = args.BaseClassName,
-                Members = args.Members ?? new List<string>(),
+                Members = args.Members,
                 TargetFile = args.TargetFile,
                 SeparateFile = args.SeparateFile ?? false,
                 MakeAbstract = args.MakeAbstract ?? false,
@@ -152,9 +157,12 @@ public sealed class ExtractBaseClassTool : IToolHandler
     private sealed class ExtractBaseClassArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string TypeName { get; init; } = "";
-        public string BaseClassName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? TypeName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
+        public string? BaseClassName { get; init; }
         public List<string>? Members { get; init; }
         public string? TargetFile { get; init; }
         public bool? SeparateFile { get; init; }

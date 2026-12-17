@@ -8,6 +8,8 @@ using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Refactoring.Signature;
@@ -15,6 +17,9 @@ namespace RoslynMcp.Core.Refactoring.Signature;
 /// <summary>
 /// Reorders a method's parameters by a 0-based permutation and updates
 /// call sites, overrides, and interface implementations.
+/// Optional <c>allFiles</c> walks every C# document (or the optional single
+/// <c>sourceFile</c>) and applies the same <c>newOrder</c> to every eligible method,
+/// skipping ineligible methods rather than throwing.
 /// </summary>
 public sealed class ReorderParametersOperation : RefactoringOperationBase<ReorderParametersParams>
 {
@@ -34,29 +39,8 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
     /// </summary>
     internal static void Validate(ReorderParametersParams @params)
     {
-        if (string.IsNullOrWhiteSpace(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
-
-        if (string.IsNullOrWhiteSpace(@params.MethodName))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "methodName is required.");
-
         if (@params.NewOrder is null || @params.NewOrder.Length == 0)
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "newOrder is required.");
-
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
-
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
-
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
-
-        if (@params.Line.HasValue && @params.Line.Value < 1)
-            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
-
-        if (@params.Column.HasValue && @params.Column.Value < 1)
-            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "Column number must be >= 1.");
 
         if (@params.NewOrder.Length < 2 || !IsPermutation(@params.NewOrder, @params.NewOrder.Length))
         {
@@ -64,34 +48,44 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
                 ErrorCodes.InvalidParameterPosition,
                 "newOrder must be a permutation of 0..n-1 for a method with at least two parameters.");
         }
+
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.MethodName) ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with methodName, line, or column.");
+            }
+
+            // Optional sourceFile still must be an absolute .cs path when set
+            // (RemoveParameter / AddParameter allFiles / Copilot).
+            if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+                SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(@params.SourceFile))
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
+
+        if (string.IsNullOrWhiteSpace(@params.MethodName))
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "methodName is required.");
+
+        SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+        if (!File.Exists(@params.SourceFile!))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
+
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "Column number must be >= 1.");
     }
 
-    /// <summary>
-    /// Rejects documents that cannot receive source edits.
-    /// </summary>
-    internal static void ValidateDocumentIsEditable(Document document, Microsoft.CodeAnalysis.Workspace workspace)
-    {
-        if (document is SourceGeneratedDocument)
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (source-generated).");
-        }
-
-        if (string.IsNullOrWhiteSpace(document.FilePath) || !File.Exists(document.FilePath))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable.");
-        }
-
-        if (!workspace.CanApplyChange(ApplyChangesKind.ChangeDocument))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (workspace cannot apply changes).");
-        }
-    }
 
     /// <inheritdoc />
     protected override async Task<RefactoringResult> ExecuteCoreAsync(
@@ -99,37 +93,46 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
         ReorderParametersParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
-        ValidateDocumentIsEditable(document, Context.Workspace);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var sourceFile = @params.SourceFile!;
+        var methodName = @params.MethodName!;
+
+        var document = GetDocumentOrThrow(sourceFile);
+        DocumentEditableHelpers.ValidateDocumentIsEditable(document, Context.Workspace);
 
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var methodDecl = FindMethodDeclaration(root, @params);
+        var methodDecl = FindMethodHelpers.FindMethodDeclaration(root, methodName, @params.Line, @params.Column);
         var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken)
             ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve method symbol.");
 
         var newOrder = ValidateNewOrder(methodSymbol.Parameters.Length, @params.NewOrder);
         ValidateResultingSignature(methodDecl.ParameterList, methodSymbol, newOrder);
 
-        var relatedMethods = await GetRelatedMethodsAsync(
+        var solution = document.Project.Solution;
+
+        var relatedMethods = await SignatureOverrideHelpers.GetRelatedMethodsAsync(
             methodSymbol,
             @params.UpdateOverrides,
             @params.UpdateImplementations,
+            solution,
             cancellationToken);
 
         await ValidateRelatedSignaturesAsync(relatedMethods, newOrder, cancellationToken);
 
-        var declarationTargets = await CollectDeclarationTargetsAsync(relatedMethods, cancellationToken);
+        var declarationTargets = await CollectDeclarationTargetsAsync(relatedMethods, solution, cancellationToken);
         foreach (var target in declarationTargets)
-            ValidateDocumentIsEditable(target.Document, Context.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(target.Document, Context.Workspace);
 
         var fallbackNames = methodSymbol.Parameters.Select(p => p.Name).ToArray();
-        var callSites = await CollectCallSitesAsync(relatedMethods, fallbackNames, cancellationToken);
+        var callSites = await CollectCallSitesAsync(relatedMethods, fallbackNames, solution, cancellationToken);
         foreach (var callSite in callSites)
-            ValidateDocumentIsEditable(callSite.Document, Context.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(callSite.Document, Context.Workspace);
 
         var newSolution = await ApplyChangesAsync(
             document,
@@ -162,12 +165,379 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.MethodName,
+                Name = methodName,
                 FullyQualifiedName = methodSymbol.ToDisplayString(),
                 Kind = Contracts.Enums.SymbolKind.Method
             },
             callSites.Count,
             0);
+    }
+
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>RemoveParameterOperation.ExecuteAllFilesAsync</c>)
+    /// and applies <paramref name="params"/>.NewOrder to every eligible
+    /// <see cref="MethodDeclarationSyntax"/>. Optional <c>sourceFile</c> limits
+    /// via <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Linked multi-project views of
+    /// the same path are skipped rather than coalescing (same contract as
+    /// <c>SafeDeleteOperation.ExecuteAllFilesAsync</c> / remove_parameter allFiles);
+    /// a candidate is also skipped when any related declaration or call site
+    /// lives on a multi-view path. Methods whose arity does not match
+    /// <c>newOrder</c>, fail existing single-site validation, uneditable /
+    /// source-generated docs, and otherwise inapplicable methods are skipped
+    /// rather than failing the walk. Deterministic <c>SpanStart</c> order within
+    /// a file. The document-group walk repeats until a full pass makes no
+    /// progress so cross-file call-site rewrites can unlock previously skipped
+    /// methods (Codex / remove_parameter). When every file is a no-op, succeeds
+    /// with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        ReorderParametersParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+        var linkedPathCounts = AllFilesDocumentHelpers.BuildLinkedPathCounts(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var documentGroups = AllFilesDocumentHelpers.GroupByLinkedPath(allDocuments);
+
+        var changedCountByDoc = new Dictionary<DocumentId, int>();
+        // Stable method keys already reordered this walk. Non-identity permutations
+        // remain eligible after apply (e.g. [1,0] swaps forever), so track each
+        // target once (Codex / Copilot P1).
+        var processedMethodKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        // Repeat until a full document-group pass makes no progress so that
+        // call-site rewrites in later files can unlock earlier methods that were
+        // skipped (Codex / remove_parameter peer).
+        bool madeProgress;
+        do
+        {
+            madeProgress = false;
+
+            foreach (var linkedDocuments in documentGroups)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (linkedDocuments.Count > 1)
+                    continue;
+
+                var primary = linkedDocuments.FirstOrDefault(d =>
+                    d is not SourceGeneratedDocument &&
+                    DocumentEditableHelpers.IsDocumentEditable(d, Context.Workspace));
+                if (primary == null)
+                    continue;
+
+                while (true)
+                {
+                    var currentDocument = currentSolution.GetDocument(primary.Id);
+                    if (currentDocument == null ||
+                        currentDocument is SourceGeneratedDocument ||
+                        !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    {
+                        break;
+                    }
+
+                    var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                    var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                    if (root == null || semanticModel == null)
+                        break;
+
+                    Solution? updated = null;
+                    foreach (var methodDecl in FindMethodHelpers.CollectMethods(root))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        try
+                        {
+                            updated = await TryReorderOneAsync(
+                                currentDocument,
+                                semanticModel,
+                                methodDecl,
+                                @params,
+                                linkedPathCounts,
+                                processedMethodKeys,
+                                cancellationToken);
+                        }
+                        catch (RefactoringException)
+                        {
+                            updated = null;
+                        }
+
+                        if (updated != null)
+                            break;
+                    }
+
+                    if (updated == null)
+                        break;
+
+                    var beforeSolution = currentSolution;
+                    currentSolution = await AllFilesDocumentHelpers.CoalesceLinkedDocumentTextAsync(
+                        beforeSolution,
+                        updated,
+                        Context.Workspace,
+                        cancellationToken);
+
+                    changedCountByDoc[primary.Id] =
+                        changedCountByDoc.GetValueOrDefault(primary.Id) + 1;
+                    madeProgress = true;
+                }
+            }
+        } while (madeProgress);
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+        var previewedPaths = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var pathKey = PathResolver.GetPathComparisonKey(originalDocument.FilePath!);
+                if (!previewedPaths.Add(pathKey))
+                    continue;
+
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var changedCount = changedCountByDoc.GetValueOrDefault(document.Id);
+                if (changedCount == 0)
+                {
+                    foreach (var linkedId in documentsToCompare
+                        .Where(d => d.FilePath != null &&
+                                    PathResolver.GetPathComparisonKey(d.FilePath!) == pathKey)
+                        .Select(d => d.Id))
+                    {
+                        changedCount = Math.Max(changedCount, changedCountByDoc.GetValueOrDefault(linkedId));
+                    }
+                }
+
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = changedCount > 0
+                        ? BuildAllFilesDescription(changedCount)
+                        : "Update related declarations and call sites",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that reordered
+    /// <paramref name="changedCount"/> methods.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int changedCount) =>
+        changedCount == 1
+            ? "Reorder parameters"
+            : $"Reorder parameters on {changedCount} methods";
+
+    private async Task<Solution?> TryReorderOneAsync(
+        Document document,
+        SemanticModel semanticModel,
+        MethodDeclarationSyntax methodDecl,
+        ReorderParametersParams @params,
+        IReadOnlyDictionary<string, int> linkedPathCounts,
+        HashSet<string> processedMethodKeys,
+        CancellationToken cancellationToken)
+    {
+        var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken);
+        if (methodSymbol == null)
+            return null;
+
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        if (!AllFilesMethodEligibilityHelpers.IsEligibleForAllFiles(methodSymbol, methodDecl))
+            return null;
+
+        if (methodSymbol.Parameters.Length != @params.NewOrder.Length)
+            return null;
+
+        var methodKey = BuildStableMethodKey(methodSymbol);
+        if (processedMethodKeys.Contains(methodKey))
+            return null;
+
+        int[] newOrder;
+        try
+        {
+            newOrder = ValidateNewOrder(methodSymbol.Parameters.Length, @params.NewOrder);
+            ValidateResultingSignature(methodDecl.ParameterList, methodSymbol, newOrder);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        // Identity permutation is a no-op for this method.
+        if (IsIdentityPermutation(newOrder))
+            return null;
+
+        // Use the document's solution (allFiles currentSolution), not Context.Solution,
+        // so DeclaringSyntaxReferences resolve after prior bulk rewrites (RemoveParameter peer).
+        var solution = document.Project.Solution;
+
+        // Base virtual/abstract still eligible under IsOverride==false, but
+        // rewriting it while derived overrides keep the old signature breaks
+        // the hierarchy when bulk does not cascade (RemoveParameter / Codex).
+        var overrides = await SymbolFinder.FindOverridesAsync(
+            methodSymbol, solution, cancellationToken: cancellationToken);
+        if (overrides.Any())
+            return null;
+
+        var relatedMethods = await SignatureOverrideHelpers.GetRelatedMethodsAsync(
+            methodSymbol,
+            @params.UpdateOverrides,
+            @params.UpdateImplementations,
+            solution,
+            cancellationToken);
+
+        try
+        {
+            await ValidateRelatedSignaturesAsync(relatedMethods, newOrder, cancellationToken);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        var declarationTargets = await CollectDeclarationTargetsAsync(relatedMethods, solution, cancellationToken);
+        foreach (var target in declarationTargets)
+        {
+            if (!DocumentEditableHelpers.IsDocumentEditable(target.Document, Context.Workspace))
+                return null;
+            if (AllFilesDocumentHelpers.DocumentPathHasLinkedMultiView(target.Document, linkedPathCounts))
+                return null;
+        }
+
+        var fallbackNames = methodSymbol.Parameters.Select(p => p.Name).ToArray();
+        var callSites = await CollectCallSitesAsync(relatedMethods, fallbackNames, solution, cancellationToken);
+        foreach (var callSite in callSites)
+        {
+            if (!DocumentEditableHelpers.IsDocumentEditable(callSite.Document, Context.Workspace))
+                return null;
+            if (AllFilesDocumentHelpers.DocumentPathHasLinkedMultiView(callSite.Document, linkedPathCounts))
+                return null;
+        }
+
+        var beforeText = await document.GetTextAsync(cancellationToken);
+        var newSolution = await ApplyChangesAsync(
+            document,
+            declarationTargets,
+            callSites,
+            fallbackNames,
+            newOrder,
+            cancellationToken);
+
+        var afterDocument = newSolution.GetDocument(document.Id);
+        if (afterDocument == null)
+            return null;
+
+        var afterText = await afterDocument.GetTextAsync(cancellationToken);
+        if (beforeText.ContentEquals(afterText))
+        {
+            var anyDiff = false;
+            foreach (var project in newSolution.Projects)
+            {
+                foreach (var doc in project.Documents)
+                {
+                    var originalDoc = solution.GetDocument(doc.Id);
+                    if (originalDoc == null)
+                        continue;
+                    var before = await originalDoc.GetTextAsync(cancellationToken);
+                    var after = await doc.GetTextAsync(cancellationToken);
+                    if (!before.ContentEquals(after))
+                    {
+                        anyDiff = true;
+                        break;
+                    }
+                }
+
+                if (anyDiff)
+                    break;
+            }
+
+            if (!anyDiff)
+                return null;
+        }
+
+        processedMethodKeys.Add(methodKey);
+        return newSolution;
+    }
+
+    /// <summary>
+    /// Order-independent identity for a method so a bulk walk can apply
+    /// <c>newOrder</c> at most once even when the permutation is not idempotent
+    /// (e.g. swap <c>[1, 0]</c>).
+    /// </summary>
+    internal static string BuildStableMethodKey(IMethodSymbol method)
+    {
+        var containing = method.ContainingType?.ToDisplayString() ?? "<global>";
+        var parts = method.Parameters
+            .Select(p => $"{p.RefKind}:{p.Type.ToDisplayString()}:{p.Name}")
+            .OrderBy(s => s, StringComparer.Ordinal);
+        return $"{containing}.{method.Name}<{method.TypeParameters.Length}>({string.Join(",", parts)})";
+    }
+
+    private static bool IsIdentityPermutation(int[] newOrder)
+    {
+        for (var i = 0; i < newOrder.Length; i++)
+        {
+            if (newOrder[i] != i)
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -212,8 +582,8 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
         for (var i = 0; i < reordered.Count; i++)
         {
             var parameter = reordered[i];
-            var isParams = IsParams(parameter);
-            var isOptional = IsOptional(parameter);
+            var isParams = ParameterSyntaxHelpers.IsParams(parameter);
+            var isOptional = ParameterSyntaxHelpers.IsOptional(parameter);
 
             if (isParams && i != reordered.Count - 1)
             {
@@ -262,15 +632,11 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
         if (method.ContainingType == null || newOrder.Length != method.Parameters.Length)
             return;
 
-        foreach (var candidate in method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>())
+        foreach (var candidate in SiblingOverloadCollisionHelpers.EnumerateSameShapeSiblings(
+                     method,
+                     method.Parameters.Length))
         {
-            if (SymbolEqualityComparer.Default.Equals(candidate, method))
-                continue;
-            if (candidate.Parameters.Length != method.Parameters.Length)
-                continue;
-            if (candidate.TypeParameters.Length != method.TypeParameters.Length)
-                continue;
-            if (!ParameterTypesMatch(method, newOrder, candidate))
+            if (!TypeEquivalenceHelpers.ParameterListsMatchReordered(method.Parameters, newOrder, candidate.Parameters))
                 continue;
 
             throw new RefactoringException(
@@ -279,180 +645,10 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
         }
     }
 
-    private static bool ParameterTypesMatch(IMethodSymbol method, int[] newOrder, IMethodSymbol other)
-    {
-        for (var i = 0; i < newOrder.Length; i++)
-        {
-            var reordered = method.Parameters[newOrder[i]];
-            var existing = other.Parameters[i];
-            if (reordered.RefKind != existing.RefKind)
-                return false;
-            if (!TypesEquivalent(reordered.Type, existing.Type))
-                return false;
-        }
-
-        return true;
-    }
-
-    private static bool TypesEquivalent(ITypeSymbol left, ITypeSymbol right)
-    {
-        if (SymbolEqualityComparer.Default.Equals(left, right))
-            return true;
-
-        if (left is ITypeParameterSymbol leftTypeParameter &&
-            right is ITypeParameterSymbol rightTypeParameter)
-        {
-            return leftTypeParameter.TypeParameterKind == rightTypeParameter.TypeParameterKind &&
-                   leftTypeParameter.Ordinal == rightTypeParameter.Ordinal &&
-                   (leftTypeParameter.TypeParameterKind != TypeParameterKind.Type ||
-                    SymbolEqualityComparer.Default.Equals(
-                        leftTypeParameter.ContainingType,
-                        rightTypeParameter.ContainingType));
-        }
-
-        if (left is IArrayTypeSymbol leftArray && right is IArrayTypeSymbol rightArray)
-        {
-            return leftArray.Rank == rightArray.Rank &&
-                   TypesEquivalent(leftArray.ElementType, rightArray.ElementType);
-        }
-
-        if (left is INamedTypeSymbol leftNamed && right is INamedTypeSymbol rightNamed)
-        {
-            if (!SymbolEqualityComparer.Default.Equals(leftNamed.OriginalDefinition, rightNamed.OriginalDefinition))
-                return false;
-            if (leftNamed.TypeArguments.Length != rightNamed.TypeArguments.Length)
-                return false;
-
-            for (var i = 0; i < leftNamed.TypeArguments.Length; i++)
-            {
-                if (!TypesEquivalent(leftNamed.TypeArguments[i], rightNamed.TypeArguments[i]))
-                    return false;
-            }
-
-            return true;
-        }
-
-        return false;
-    }
-
-    internal static MethodDeclarationSyntax FindMethodDeclaration(SyntaxNode root, ReorderParametersParams @params)
-    {
-        var methods = root.DescendantNodes()
-            .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == @params.MethodName)
-            .ToList();
-
-        if (methods.Count == 0)
-        {
-            throw new RefactoringException(
-                ErrorCodes.MethodNotFound,
-                $"Method '{@params.MethodName}' not found.");
-        }
-
-        if (methods.Count == 1 && !@params.Line.HasValue && !@params.Column.HasValue)
-            return methods[0];
-
-        IEnumerable<MethodDeclarationSyntax> filtered = methods;
-        if (@params.Line.HasValue)
-        {
-            filtered = filtered.Where(m =>
-                m.GetLocation().GetLineSpan().StartLinePosition.Line + 1 == @params.Line.Value);
-        }
-
-        if (@params.Column.HasValue)
-        {
-            filtered = filtered.Where(m =>
-                m.GetLocation().GetLineSpan().StartLinePosition.Character + 1 == @params.Column.Value);
-        }
-
-        var matches = filtered.ToList();
-        if (matches.Count == 1)
-            return matches[0];
-
-        if (matches.Count == 0)
-        {
-            throw new RefactoringException(
-                ErrorCodes.MethodNotFound,
-                @params.Line.HasValue
-                    ? $"Method '{@params.MethodName}' not found at line {@params.Line}."
-                    : $"Method '{@params.MethodName}' not found.");
-        }
-
-        var lines = matches
-            .Select(m => m.GetLocation().GetLineSpan().StartLinePosition.Line + 1)
-            .ToList();
-        throw new RefactoringException(
-            ErrorCodes.SymbolAmbiguous,
-            $"Multiple methods named '{@params.MethodName}' found. Provide line number. Options: {string.Join(", ", lines)}");
-    }
-
-    private async Task<List<IMethodSymbol>> GetRelatedMethodsAsync(
-        IMethodSymbol method,
-        bool updateOverrides,
-        bool updateImplementations,
-        CancellationToken cancellationToken)
-    {
-        var results = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default) { method };
-
-        if (updateOverrides)
-        {
-            var current = method;
-            while (current.OverriddenMethod != null)
-            {
-                results.Add(current.OverriddenMethod);
-                current = current.OverriddenMethod;
-            }
-
-            foreach (var symbol in results.ToList())
-            {
-                var overrides = await SymbolFinder.FindOverridesAsync(
-                    symbol, Context.Solution, cancellationToken: cancellationToken);
-                foreach (var ov in overrides.OfType<IMethodSymbol>())
-                    results.Add(ov);
-            }
-        }
-
-        if (updateImplementations)
-        {
-            foreach (var candidate in results.ToList())
-            {
-                if (candidate.ContainingType.TypeKind == TypeKind.Interface)
-                {
-                    var implementations = await SymbolFinder.FindImplementationsAsync(
-                        candidate, Context.Solution, cancellationToken: cancellationToken);
-                    foreach (var impl in implementations.OfType<IMethodSymbol>())
-                        results.Add(impl);
-                    continue;
-                }
-
-                foreach (var iface in candidate.ContainingType.AllInterfaces)
-                {
-                    foreach (var ifaceMethod in iface.GetMembers(candidate.Name).OfType<IMethodSymbol>())
-                    {
-                        var impl = candidate.ContainingType.FindImplementationForInterfaceMember(ifaceMethod);
-                        if (impl is not IMethodSymbol implMethod ||
-                            !ShareOverrideRoot(implMethod, candidate))
-                        {
-                            continue;
-                        }
-
-                        results.Add(ifaceMethod);
-                        var otherImpls = await SymbolFinder.FindImplementationsAsync(
-                            ifaceMethod,
-                            Context.Solution,
-                            cancellationToken: cancellationToken);
-                        foreach (var other in otherImpls.OfType<IMethodSymbol>())
-                            results.Add(other);
-                    }
-                }
-            }
-        }
-
-        return results.Where(HasSourceDeclaration).ToList();
-    }
 
     private async Task<List<DeclarationTarget>> CollectDeclarationTargetsAsync(
         IReadOnlyList<IMethodSymbol> methods,
+        Solution solution,
         CancellationToken cancellationToken)
     {
         var targets = new List<DeclarationTarget>();
@@ -468,7 +664,7 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
                         $"Method '{method.Name}' is an unsupported target for reorder_parameters.");
                 }
 
-                var document = Context.Solution.GetDocument(syntaxRef.SyntaxTree)
+                var document = solution.GetDocument(syntaxRef.SyntaxTree)
                     ?? throw new RefactoringException(
                         ErrorCodes.DocumentNotEditable,
                         $"Could not locate the document for method '{method.Name}'.");
@@ -487,9 +683,43 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
         return targets;
     }
 
+
+    /// <summary>
+    /// True when the reference is not the invocation's direct callee name, e.g.
+    /// an immediately-invoked delegate conversion such as
+    /// <c>((Func&lt;...&gt;)M)(...)</c>, <c>new Func&lt;...&gt;(M)(...)</c>, or one
+    /// nested in a composite callee like <c>(flag ? (Func&lt;...&gt;)M : f)(...)</c>.
+    /// A (possibly parenthesized or null-forgiven) direct call returns false.
+    /// </summary>
+    private static bool IsDelegateConversionInvocation(InvocationExpressionSyntax invocation, TextSpan referenceSpan)
+    {
+        var expression = invocation.Expression;
+        while (true)
+        {
+            if (expression is ParenthesizedExpressionSyntax parenthesized)
+                expression = parenthesized.Expression;
+            else if (expression is PostfixUnaryExpressionSyntax postfix
+                && postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression))
+                expression = postfix.Operand;
+            else
+                break;
+        }
+
+        SimpleNameSyntax? calleeName = expression switch
+        {
+            SimpleNameSyntax simple => simple,
+            MemberAccessExpressionSyntax member => member.Name,
+            MemberBindingExpressionSyntax binding => binding.Name,
+            _ => null
+        };
+
+        return calleeName == null || !calleeName.Span.IntersectsWith(referenceSpan);
+    }
+
     private async Task<List<CallSite>> CollectCallSitesAsync(
         IReadOnlyList<IMethodSymbol> methods,
         IReadOnlyList<string> fallbackParameterNames,
+        Solution solution,
         CancellationToken cancellationToken)
     {
         var callSites = new List<CallSite>();
@@ -497,7 +727,7 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
 
         foreach (var method in methods)
         {
-            var references = await SymbolFinder.FindReferencesAsync(method, Context.Solution, cancellationToken);
+            var references = await SymbolFinder.FindReferencesAsync(method, solution, cancellationToken);
             foreach (var referenced in references)
             {
                 foreach (var location in referenced.Locations)
@@ -511,12 +741,22 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
                         continue;
 
                     var node = root.FindNode(location.Location.SourceSpan, getInnermostNodeForTie: true);
-                    if (IsDeclarationName(node, location.Location.SourceSpan))
+                    if (SignatureReferenceHelpers.IsDeclarationName(node, location.Location.SourceSpan))
                         continue;
 
                     var invocation = node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().FirstOrDefault();
-                    if (invocation != null && IsInvokedMethodName(invocation, location.Location.SourceSpan))
+                    if (invocation != null && SignatureReferenceHelpers.IsInvokedMethodName(invocation, location.Location.SourceSpan))
                     {
+                        // Delegate-cast / new Func<>(M) invocations wrap a method-group
+                        // conversion. Reordering args without rewriting the delegate type
+                        // leaves CS0123/CS1503, so refuse like a bare method group (#2914).
+                        if (IsDelegateConversionInvocation(invocation, location.Location.SourceSpan))
+                        {
+                            throw new RefactoringException(
+                                ErrorCodes.UnsupportedCallSite,
+                                $"Method '{method.Name}' is used as a method group or other unsupported reference and cannot be updated automatically.");
+                        }
+
                         if (!seen.Add((document.Id, invocation.Span)))
                             continue;
 
@@ -532,7 +772,10 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
                         continue;
                     }
 
-                    if (IsNameOfArgument(node))
+                    if (SignatureReferenceHelpers.IsSuppressionTargetLiteral(node))
+                        continue;
+
+                    if (SignatureReferenceHelpers.IsNameOfArgument(node))
                         continue;
 
                     throw new RefactoringException(
@@ -742,7 +985,7 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
                 {
                     File = oldDoc.FilePath,
                     ChangeType = ChangeKind.Modify,
-                    Description = $"Reorder parameters of '{@params.MethodName}' ({callSiteCount} call site(s) to update)",
+                    Description = $"Reorder parameters of '{@params.MethodName!}' ({callSiteCount} call site(s) to update)",
                     BeforeSnippet = before.ToString(),
                     AfterSnippet = after.ToString()
                 });
@@ -753,9 +996,9 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
         {
             pendingChanges.Add(new PendingChange
             {
-                File = @params.SourceFile,
+                File = @params.SourceFile!,
                 ChangeType = ChangeKind.Modify,
-                Description = $"Reorder parameters of '{@params.MethodName}'",
+                Description = $"Reorder parameters of '{@params.MethodName!}'",
                 BeforeSnippet = null,
                 AfterSnippet = null
             });
@@ -763,61 +1006,6 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
 
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
     }
-
-    private static bool IsDeclarationName(SyntaxNode node, TextSpan referenceSpan)
-    {
-        return node.AncestorsAndSelf().OfType<MethodDeclarationSyntax>()
-            .Any(m => m.Identifier.Span.IntersectsWith(referenceSpan));
-    }
-
-    private static bool IsInvokedMethodName(InvocationExpressionSyntax invocation, TextSpan referenceSpan)
-    {
-        if (invocation.ArgumentList.Span.Contains(referenceSpan))
-            return false;
-
-        return invocation.Expression switch
-        {
-            IdentifierNameSyntax identifier => identifier.Span.IntersectsWith(referenceSpan),
-            MemberAccessExpressionSyntax member => member.Name.Span.IntersectsWith(referenceSpan),
-            MemberBindingExpressionSyntax binding => binding.Name.Span.IntersectsWith(referenceSpan),
-            _ => invocation.Expression.Span.IntersectsWith(referenceSpan)
-        };
-    }
-
-    private static bool IsNameOfArgument(SyntaxNode node)
-    {
-        foreach (var invocation in node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>())
-        {
-            if (invocation.Expression is IdentifierNameSyntax identifier &&
-                identifier.Identifier.Text == "nameof")
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool HasSourceDeclaration(IMethodSymbol method) =>
-        method.DeclaringSyntaxReferences.Length > 0 &&
-        method.Locations.Any(l => l.IsInSource);
-
-    private static bool ShareOverrideRoot(IMethodSymbol left, IMethodSymbol right) =>
-        SymbolEqualityComparer.Default.Equals(GetOverrideRoot(left), GetOverrideRoot(right));
-
-    private static IMethodSymbol GetOverrideRoot(IMethodSymbol method)
-    {
-        var current = method;
-        while (current.OverriddenMethod != null)
-            current = current.OverriddenMethod;
-        return current;
-    }
-
-    private static bool IsParams(ParameterSyntax parameter) =>
-        parameter.Modifiers.Any(m => m.IsKind(SyntaxKind.ParamsKeyword));
-
-    private static bool IsOptional(ParameterSyntax parameter) =>
-        parameter.Default != null;
 
     private static bool IsPermutation(int[] order, int count)
     {
@@ -850,7 +1038,7 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
         {
             var index = originalNodes.IndexOf(node);
             if (index < 0)
-                return SyntaxFactory.SeparatedList(reordered, DefaultCommaSeparators(reordered.Count));
+                return SyntaxFactory.SeparatedList(reordered, SignatureCommaHelpers.DefaultCommaSeparators(reordered.Count));
 
             newIndices.Add(index);
         }
@@ -863,22 +1051,13 @@ public sealed class ReorderParametersOperation : RefactoringOperationBase<Reorde
             if (to == from + 1 && from < separators.Count)
                 newSeparators.Add(separators[from]);
             else
-                newSeparators.Add(CommaWithSpace());
+                newSeparators.Add(SignatureCommaHelpers.CommaWithSpace());
         }
 
         return SyntaxFactory.SeparatedList(reordered, newSeparators);
     }
 
-    private static IReadOnlyList<SyntaxToken> DefaultCommaSeparators(int nodeCount)
-    {
-        if (nodeCount <= 1)
-            return Array.Empty<SyntaxToken>();
 
-        return Enumerable.Repeat(CommaWithSpace(), nodeCount - 1).ToArray();
-    }
-
-    private static SyntaxToken CommaWithSpace() =>
-        SyntaxFactory.Token(SyntaxKind.CommaToken).WithTrailingTrivia(SyntaxFactory.Space);
 
     private sealed record DeclarationTarget(Document Document, TextSpan Span);
 

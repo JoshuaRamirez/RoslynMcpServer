@@ -11,14 +11,23 @@ public sealed class GetDocumentOutlineResult
     public required string File { get; init; }
 
     /// <summary>
-    /// Top-level outline entries.
+    /// Top-level outline entries (filtered when kindFilter is set; may be truncated when maxDepth and/or
+    /// maxResults is set; kindFilter applies first, then maxDepth drops entries deeper than N, then
+    /// maxResults applies its DFS pre-order node budget).
     /// </summary>
     public required IReadOnlyList<OutlineEntry> Entries { get; init; }
 
     /// <summary>
-    /// Total count of symbols in the outline.
+    /// Total count of symbols in the outline (the kind-filtered tree, including container entries, when
+    /// kindFilter is set; may exceed the node count in Entries if truncated).
     /// </summary>
     public required int TotalCount { get; init; }
+
+    /// <summary>
+    /// Whether the result was truncated due to maxDepth and/or maxResults
+    /// (true when <see cref="TotalCount"/> exceeds the node count in <see cref="Entries"/>).
+    /// </summary>
+    public bool Truncated { get; init; }
 }
 
 /// <summary>

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,72 +33,28 @@ public sealed class GenerateToStringTool : IToolHandler
     public string Name => "generate_tostring";
 
     /// <inheritdoc />
-    public string Description => "Generate a ToString() override for a C# type that formats its fields and properties.";
+    public string Description => "Generate a ToString override for a type that formats its fields and properties. Without allFiles, give sourceFile and typeName; line/column pick among same-named types. allFiles applies to every eligible type and excludes typeName, fields, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "typeName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the type to generate ToString for"
-            },
-            fields = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Specific field/property names to include. If not specified, uses instance fields and (when includeProperties is true) readable properties."
-            },
-            includeProperties = new
-            {
-                type = "boolean",
-                description = "Include readable instance properties as ToString members. When false, only instance fields are used unless fields names a property",
-                @default = true
-            },
-            format = new
-            {
-                type = "string",
-                description = "Format style: \"interpolated\" (default) or \"stringbuilder\"",
-                @enum = new[] { "interpolated", "stringbuilder" }
-            },
-            includeInheritedMembers = new
-            {
-                type = "boolean",
-                description = "Also collect accessible instance fields (and readable properties when includeProperties is true) declared on base types. Distinct from callSuper, which only folds base.ToString()",
-                @default = false
-            },
-            replaceExisting = new
-            {
-                type = "boolean",
-                description = "Replace an existing parameterless ToString() override instead of failing",
-                @default = false
-            },
-            callSuper = new
-            {
-                type = "boolean",
-                description = "Fold the immediate base type's ToString into the generated override. Rejected when the immediate base is System.Object or System.ValueType, or when the base ToString() is abstract",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to generate for"),
+            line = Line,
+            column = Column,
+            fields = Strings("Field/property names to use; default: instance fields (+ properties)"),
+            includeProperties = Bool(true, "Use readable instance properties as members"),
+            format = Enum("Output style; default interpolated", "interpolated", "stringbuilder"),
+            includeInheritedMembers = Bool(false, "Also use base types' instance fields/properties"),
+            replaceExisting = Bool(false, "Replace an existing ToString instead of failing"),
+            callSuper = Bool(false, "Fold base ToString in; base must not be object/ValueType"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -128,7 +85,10 @@ public sealed class GenerateToStringTool : IToolHandler
             var @params = new GenerateToStringParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
+                Line = args.Line,
+                Column = args.Column,
                 Fields = args.Fields,
                 IncludeProperties = args.IncludeProperties ?? true,
                 Format = args.Format,
@@ -163,8 +123,11 @@ public sealed class GenerateToStringTool : IToolHandler
     private sealed class GenerateToStringArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string TypeName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? TypeName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
         public List<string>? Fields { get; init; }
         public bool? IncludeProperties { get; init; }
         public string? Format { get; init; }

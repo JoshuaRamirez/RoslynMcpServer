@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Signature;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,68 +33,60 @@ public sealed class RemoveParameterTool : IToolHandler
     public string Name => "remove_parameter";
 
     /// <inheritdoc />
-    public string Description => "Remove a named parameter from a method and update call sites, overrides, and interface implementations.";
+    public string Description =>
+        "Remove a parameter from a method and update call sites, overrides and interface implementations. Without allFiles, give sourceFile and methodName; allFiles removes parameterName from every eligible method and excludes methodName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "methodName", "parameterName" },
+        required = new[] { "solutionPath", "parameterName" },
         properties = new
         {
-            solutionPath = new
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            methodName = Str("Method to change"),
+            parameterName = Str("Parameter to remove"),
+            line = Line,
+            column = Column,
+            force = Bool(false, "Remove even if the method body uses it"),
+            updateOverrides = Bool(true, "Also update the virtual/override chain"),
+            updateImplementations = Bool(true, "Also update interface declarations and implementations"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "methodName", "parameterName" }
             },
-            sourceFile = new
+            new
             {
-                type = "string",
-                description = "Absolute path to the source file containing the method"
-            },
-            methodName = new
-            {
-                type = "string",
-                description = "Name of the method to modify"
-            },
-            parameterName = new
-            {
-                type = "string",
-                description = "Name of the parameter to remove"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number for disambiguation if multiple methods have the same name (1-based)"
-            },
-            column = new
-            {
-                type = "integer",
-                description = "Column number for disambiguation (1-based)"
-            },
-            force = new
-            {
-                type = "boolean",
-                description = "Remove the parameter even if it is referenced in the method body",
-                @default = false
-            },
-            updateOverrides = new
-            {
-                type = "boolean",
-                description = "Update the virtual/override chain together",
-                @default = true
-            },
-            updateImplementations = new
-            {
-                type = "boolean",
-                description = "Update interface declarations and implementations together",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles", "parameterName" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "methodName" } },
+                        new { required = new[] { "line" } },
+                        new { required = new[] { "column" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -123,6 +116,7 @@ public sealed class RemoveParameterTool : IToolHandler
             var @params = new RemoveParameterParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 MethodName = args.MethodName,
                 ParameterName = args.ParameterName,
                 Line = args.Line,
@@ -158,8 +152,9 @@ public sealed class RemoveParameterTool : IToolHandler
     private sealed class RemoveParameterArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string MethodName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? MethodName { get; init; }
         public string ParameterName { get; init; } = "";
         public int? Line { get; init; }
         public int? Column { get; init; }

@@ -103,7 +103,7 @@ Write-Host "✅ Repository initialization complete!" -ForegroundColor Green
 Write-Host ""
 Write-Host "📋 Next steps:" -ForegroundColor Cyan
 Write-Host "  1. Configure branch protection for 'main' branch" -ForegroundColor White
-Write-Host "  2. Add NUGET_API_KEY secret for package publishing" -ForegroundColor White
+Write-Host "  2. Create a nuget.org trusted-publishing policy for this repository and publish.yml (OIDC; do not add a NUGET_API_KEY secret)" -ForegroundColor White
 Write-Host "  3. Enable GitHub Discussions (recommended)" -ForegroundColor White
 Write-Host "  4. Add repository topics: roslyn, mcp, csharp, refactoring" -ForegroundColor White
 Write-Host "  5. Create initial release (v0.1.0)" -ForegroundColor White

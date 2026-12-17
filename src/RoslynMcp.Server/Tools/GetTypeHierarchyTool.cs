@@ -4,6 +4,7 @@ using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class GetTypeHierarchyTool : IToolHandler
     public string Name => "get_type_hierarchy";
 
     /// <inheritdoc />
-    public string Description => "Get the type hierarchy for a C# type: base types (ancestors), derived types (descendants), and implemented interfaces.";
+    public string Description => "Get a C# type's base types, interfaces and derived types (derived types include metadata types). Every filter and maxResults applies only to DerivedTypes, combined with AND and before maxResults; BaseTypes and Interfaces are never filtered or capped. Interface, struct, enum, delegate, static and sealed roots have no DerivedTypes; use find_implementations for implementers.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,38 +42,21 @@ public sealed class GetTypeHierarchyTool : IToolHandler
         required = new[] { "solutionPath", "sourceFile" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Name of the type"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for position-based resolution",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number for position-based resolution",
-                minimum = 1
-            },
-            direction = new
-            {
-                type = "string",
-                description = "Hierarchy direction: Ancestors, Descendants, or Both (default: Both)"
-            }
+            solutionPath = SolutionPath,
+            sourceFile = Str("Absolute .cs path containing the type"),
+            symbolName = Str("Type name; or give line/column"),
+            line = LineOf("the type"),
+            column = ColumnOf("the type"),
+            direction = Str("Ancestors, Descendants or Both (default Both)"),
+            maxResults = MaxResults,
+            derivedFile = Str("Absolute .cs path; only derived types declared in it"),
+            projectPath = ProjectPath,
+            transitive = BoolFilter("false lists direct subclasses only (default true)"),
+            namespaceFilter = NamespaceFilter,
+            accessibilityFilter = AccessibilityFilter,
+            kindFilter = KindFilter,
+            nameFilter = NameFilter,
+            abstractFilter = AbstractFilter
         },
         additionalProperties = false
     };
@@ -98,7 +82,16 @@ public sealed class GetTypeHierarchyTool : IToolHandler
                 SymbolName = args.SymbolName,
                 Line = args.Line,
                 Column = args.Column,
-                Direction = args.Direction
+                Direction = args.Direction,
+                MaxResults = args.MaxResults,
+                DerivedFile = args.DerivedFile,
+                ProjectPath = args.ProjectPath,
+                Transitive = args.Transitive,
+                NamespaceFilter = args.NamespaceFilter,
+                AccessibilityFilter = args.AccessibilityFilter,
+                KindFilter = args.KindFilter,
+                NameFilter = args.NameFilter,
+                AbstractFilter = args.AbstractFilter
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -130,5 +123,14 @@ public sealed class GetTypeHierarchyTool : IToolHandler
         public int? Line { get; init; }
         public int? Column { get; init; }
         public string? Direction { get; init; }
+        public int? MaxResults { get; init; }
+        public string? DerivedFile { get; init; }
+        public string? ProjectPath { get; init; }
+        public bool? Transitive { get; init; }
+        public string? NamespaceFilter { get; init; }
+        public string? AccessibilityFilter { get; init; }
+        public string? KindFilter { get; init; }
+        public string? NameFilter { get; init; }
+        public bool? AbstractFilter { get; init; }
     }
 }

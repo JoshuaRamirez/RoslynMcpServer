@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,67 +33,62 @@ public sealed class ExtractVariableTool : IToolHandler
     public string Name => "extract_variable";
 
     /// <inheritdoc />
-    public string Description => "Extract an expression to a local variable.";
+    public string Description =>
+        "Extract an expression into a local variable. Single-site needs sourceFile, the expression range and variableName. allFiles applies to every eligible outermost non-trivial expression (naming each variable from its text) and excludes the range and variableName; sites that cannot honor useVar or replaceAll are skipped.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "startLine", "startColumn", "endLine", "endColumn", "variableName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            startLine = LineOf("expression start"),
+            startColumn = ColumnOf("expression start"),
+            endLine = LineOf("expression end"),
+            endColumn = ColumnOf("expression end"),
+            variableName = Str("New variable name"),
+            useVar = Bool(true, "Declare with var instead of the explicit type"),
+            replaceAll = Bool(false, "Also replace equal expressions in the same member or block"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "startLine", "startColumn", "endLine", "endColumn", "variableName" }
             },
-            sourceFile = new
+            new
             {
-                type = "string",
-                description = "Absolute path to the source file"
-            },
-            startLine = new
-            {
-                type = "integer",
-                description = "Start line of the expression (1-based)"
-            },
-            startColumn = new
-            {
-                type = "integer",
-                description = "Start column of the expression (1-based)"
-            },
-            endLine = new
-            {
-                type = "integer",
-                description = "End line of the expression (1-based)"
-            },
-            endColumn = new
-            {
-                type = "integer",
-                description = "End column of the expression (1-based)"
-            },
-            variableName = new
-            {
-                type = "string",
-                description = "Name for the new variable"
-            },
-            useVar = new
-            {
-                type = "boolean",
-                description = "Use var instead of explicit type",
-                @default = true
-            },
-            replaceAll = new
-            {
-                type = "boolean",
-                description = "Replace all equivalent occurrences in the same containing method or block",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "startLine" } },
+                        new { required = new[] { "startColumn" } },
+                        new { required = new[] { "endLine" } },
+                        new { required = new[] { "endColumn" } },
+                        new { required = new[] { "variableName" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -122,6 +118,7 @@ public sealed class ExtractVariableTool : IToolHandler
             var @params = new ExtractVariableParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 StartLine = args.StartLine,
                 StartColumn = args.StartColumn,
                 EndLine = args.EndLine,
@@ -157,12 +154,13 @@ public sealed class ExtractVariableTool : IToolHandler
     private sealed class ExtractVariableArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public int StartLine { get; init; }
-        public int StartColumn { get; init; }
-        public int EndLine { get; init; }
-        public int EndColumn { get; init; }
-        public string VariableName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public int? StartLine { get; init; }
+        public int? StartColumn { get; init; }
+        public int? EndLine { get; init; }
+        public int? EndColumn { get; init; }
+        public string? VariableName { get; init; }
         public bool? UseVar { get; init; }
         public bool? ReplaceAll { get; init; }
         public bool? Preview { get; init; }

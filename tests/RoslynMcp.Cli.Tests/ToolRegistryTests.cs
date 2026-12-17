@@ -6,11 +6,11 @@ namespace RoslynMcp.Cli.Tests;
 public class ToolRegistryTests
 {
     [Fact]
-    public void BuildDefault_Registers62Tools()
+    public void BuildDefault_Registers66Tools()
     {
         var registry = ToolRegistry.BuildDefault();
         var tools = registry.GetAllTools();
-        Assert.Equal(62, tools.Count);
+        Assert.Equal(68, tools.Count);
     }
 
     [Fact]
@@ -106,6 +106,10 @@ public class ToolRegistryTests
     [InlineData("rename-file-to-match-type", "Refactoring")]
     [InlineData("rename-namespace", "Refactoring")]
     [InlineData("convert-to-block-body", "Refactoring")]
+    [InlineData("invert-if", "Refactoring")]
+    [InlineData("add-braces", "Refactoring")]
+    [InlineData("remove-braces", "Refactoring")]
+    [InlineData("simplify-name", "Refactoring")]
     [InlineData("generate-constructor", "Refactoring")]
     [InlineData("generate-property", "Refactoring")]
     [InlineData("generate-method-stub", "Refactoring")]
@@ -113,6 +117,8 @@ public class ToolRegistryTests
     [InlineData("add-missing-usings", "Refactoring")]
     [InlineData("format-document", "Refactoring")]
     [InlineData("get-symbol-info", "Query")]
+    [InlineData("transaction", "Refactoring")]
+    [InlineData("query-symbols", "Query")]
     public void ToolCategories_CorrectlyAssigned(string name, string expectedCategory)
     {
         var registry = ToolRegistry.BuildDefault();
@@ -122,11 +128,11 @@ public class ToolRegistryTests
     }
 
     [Fact]
-    public void RefactoringToolCount_Is49()
+    public void RefactoringToolCount_Is53()
     {
         var registry = ToolRegistry.BuildDefault();
         var count = registry.GetAllTools().Count(t => t.Category == "Refactoring");
-        Assert.Equal(49, count);
+        Assert.Equal(54, count);
     }
 
     [Fact]
@@ -134,7 +140,7 @@ public class ToolRegistryTests
     {
         var registry = ToolRegistry.BuildDefault();
         var count = registry.GetAllTools().Count(t => t.Category == "Query");
-        Assert.Equal(12, count);
+        Assert.Equal(13, count);
     }
 
     [Fact]

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class GoToDefinitionTool : IToolHandler
     public string Name => "go_to_definition";
 
     /// <inheritdoc />
-    public string Description => "Navigate to a C# symbol's definition. Returns the file, line, and column where the symbol is declared, including support for partial classes with multiple locations.";
+    public string Description => "Find where a C# symbol is declared: file, line and column of each definition (several for partial types). definitionFile and projectPath filter before maxResults and exclude metadata definitions.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,33 +42,14 @@ public sealed class GoToDefinitionTool : IToolHandler
         required = new[] { "solutionPath", "sourceFile" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the symbol reference"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Name of the symbol to navigate to"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for position-based symbol resolution",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number for position-based symbol resolution",
-                minimum = 1
-            }
+            solutionPath = SolutionPath,
+            sourceFile = Str("Absolute .cs path containing the symbol reference"),
+            symbolName = SymbolName,
+            line = LineOf("the symbol"),
+            column = ColumnOf("the symbol"),
+            maxResults = MaxResults,
+            definitionFile = Str("Absolute .cs path; only definitions in it"),
+            projectPath = ProjectPath
         },
         additionalProperties = false
     };
@@ -92,7 +74,10 @@ public sealed class GoToDefinitionTool : IToolHandler
                 SourceFile = args.SourceFile,
                 SymbolName = args.SymbolName,
                 Line = args.Line,
-                Column = args.Column
+                Column = args.Column,
+                MaxResults = args.MaxResults,
+                DefinitionFile = args.DefinitionFile,
+                ProjectPath = args.ProjectPath
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -123,5 +108,8 @@ public sealed class GoToDefinitionTool : IToolHandler
         public string? SymbolName { get; init; }
         public int? Line { get; init; }
         public int? Column { get; init; }
+        public int? MaxResults { get; init; }
+        public string? DefinitionFile { get; init; }
+        public string? ProjectPath { get; init; }
     }
 }

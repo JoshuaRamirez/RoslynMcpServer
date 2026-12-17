@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,84 +33,30 @@ public sealed class GenerateEqualsHashCodeTool : IToolHandler
     public string Name => "generate_equals_hashcode";
 
     /// <inheritdoc />
-    public string Description => "Generate Equals() and GetHashCode() overrides for a C# type based on its fields and properties.";
+    public string Description => "Generate Equals and GetHashCode overrides for a type from its fields and properties. Without allFiles, give sourceFile and typeName; line/column pick among same-named types. allFiles applies to every eligible type and excludes typeName, fields, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "typeName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the type to generate Equals/GetHashCode for"
-            },
-            fields = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Specific field/property names to include. If not specified, uses instance fields and (when includeProperties is true) readable properties."
-            },
-            includeProperties = new
-            {
-                type = "boolean",
-                description = "Include readable instance properties as equality members. When false, only instance fields are used unless fields names a property",
-                @default = true
-            },
-            implementIEquatable = new
-            {
-                type = "boolean",
-                description = "Also implement IEquatable<T> with a typed Equals(T) and have Equals(object) delegate to it",
-                @default = false
-            },
-            generateOperators = new
-            {
-                type = "boolean",
-                description = "Also generate operator == and operator != that agree with the generated Equals",
-                @default = false
-            },
-            replaceExisting = new
-            {
-                type = "boolean",
-                description = "Replace existing Equals/GetHashCode (and IEquatable / operators when those flags are set) instead of failing",
-                @default = false
-            },
-            useHashCodeCombine = new
-            {
-                type = "boolean",
-                description = "Use HashCode.Combine() (or a HashCode builder for more than 8 members) instead of a classic unchecked prime-multiply GetHashCode",
-                @default = true
-            },
-            callSuper = new
-            {
-                type = "boolean",
-                description = "Fold the immediate base type's Equals/GetHashCode into the generated methods. Rejected when the immediate base is System.Object or System.ValueType, or when the base Equals(object) or GetHashCode is abstract",
-                @default = false
-            },
-            includeInheritedMembers = new
-            {
-                type = "boolean",
-                description = "Also collect accessible instance fields (and readable properties when includeProperties is true) declared on base types. Distinct from callSuper, which only folds base.Equals / base.GetHashCode",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to generate for"),
+            line = Line,
+            column = Column,
+            fields = Strings("Field/property names to use; default: instance fields (+ properties)"),
+            includeProperties = Bool(true, "Use readable instance properties as members"),
+            implementIEquatable = Bool(false, "Also implement IEquatable<T>"),
+            generateOperators = Bool(false, "Also generate == and !="),
+            replaceExisting = Bool(false, "Replace existing members instead of failing"),
+            useHashCodeCombine = Bool(true, "Use HashCode.Combine; false: prime-multiply"),
+            callSuper = Bool(false, "Fold base Equals/GetHashCode in; base must not be object/ValueType"),
+            includeInheritedMembers = Bool(false, "Also use base types' instance fields/properties"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -140,7 +87,10 @@ public sealed class GenerateEqualsHashCodeTool : IToolHandler
             var @params = new GenerateEqualsHashCodeParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
+                Line = args.Line,
+                Column = args.Column,
                 Fields = args.Fields,
                 IncludeProperties = args.IncludeProperties ?? true,
                 ImplementIEquatable = args.ImplementIEquatable ?? false,
@@ -177,8 +127,11 @@ public sealed class GenerateEqualsHashCodeTool : IToolHandler
     private sealed class GenerateEqualsHashCodeArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string TypeName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? TypeName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
         public List<string>? Fields { get; init; }
         public bool? IncludeProperties { get; init; }
         public bool? ImplementIEquatable { get; init; }

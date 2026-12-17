@@ -33,6 +33,7 @@ public class ConvertToAsyncToolTests
     {
         Assert.NotNull(_tool.Description);
         Assert.NotEmpty(_tool.Description);
+        Assert.Contains("column", _tool.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -65,10 +66,11 @@ public class ConvertToAsyncToolTests
             requiredFields.Add(item.GetString()!);
         }
 
-        // Assert
+        // Assert - solutionPath is required; sourceFile / methodName are optional (allFiles mode)
         Assert.Contains("solutionPath", requiredFields);
-        Assert.Contains("sourceFile", requiredFields);
-        Assert.Contains("methodName", requiredFields);
+        Assert.DoesNotContain("sourceFile", requiredFields);
+        Assert.DoesNotContain("methodName", requiredFields);
+        Assert.DoesNotContain("allFiles", requiredFields);
     }
 
     [Fact]
@@ -87,8 +89,66 @@ public class ConvertToAsyncToolTests
 
         // Assert - Optional properties
         Assert.True(properties.TryGetProperty("line", out _));
+        Assert.True(properties.TryGetProperty("column", out _));
         Assert.True(properties.TryGetProperty("renameToAsync", out _));
+        Assert.True(properties.TryGetProperty("updateCallers", out _));
         Assert.True(properties.TryGetProperty("preview", out _));
+        Assert.True(properties.TryGetProperty("allFiles", out _));
+        Assert.False(RequiredFieldsContains(doc, "column"));
+        Assert.False(RequiredFieldsContains(doc, "allFiles"));
+    }
+
+    [Fact]
+    public void GetDefinition_AllFilesProperty_DefaultsToFalse()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var allFiles = doc.RootElement.GetProperty("properties").GetProperty("allFiles");
+
+        Assert.Equal("boolean", allFiles.GetProperty("type").GetString());
+        Assert.False(allFiles.GetProperty("default").GetBoolean());
+    }
+
+    [Fact]
+    public void GetDefinition_SourceFileProperty_MentionsLimitWalkWhenAllFiles()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var sourceFile = doc.RootElement.GetProperty("properties").GetProperty("sourceFile");
+        var description = sourceFile.GetProperty("description").GetString();
+        Assert.Contains("limits the walk", description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void GetDefinition_DescriptionMentionsAllFiles()
+    {
+        Assert.Contains("excludes methodName, line and column", _tool.Description);
+        Assert.Contains("Without allFiles, give sourceFile", _tool.Description);
+    }
+
+    private static bool RequiredFieldsContains(JsonDocument doc, string name)
+    {
+        foreach (var item in doc.RootElement.GetProperty("required").EnumerateArray())
+        {
+            if (item.GetString() == name)
+                return true;
+        }
+
+        return false;
+    }
+
+    [Fact]
+    public void GetDefinition_UpdateCallersProperty_DefaultsToFalse()
+    {
+        var schema = _tool.InputSchema;
+        var json = JsonSerializer.Serialize(schema);
+        var doc = JsonDocument.Parse(json);
+        var updateCallers = doc.RootElement.GetProperty("properties").GetProperty("updateCallers");
+
+        Assert.Equal("boolean", updateCallers.GetProperty("type").GetString());
+        Assert.False(updateCallers.GetProperty("default").GetBoolean());
     }
 
     [Fact]
@@ -140,6 +200,24 @@ public class ConvertToAsyncToolTests
         var result = await _tool.ExecuteAsync(args);
 
         Assert.True(result.IsError);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_AllFilesTrueWithoutSourceFile_AcceptsArgs()
+    {
+        var args = JsonDocument.Parse("""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "allFiles": true
+            }
+            """).RootElement;
+
+        var result = await _tool.ExecuteAsync(args);
+
+        // ThrowingWorkspaceProvider rejects workspace creation; args including allFiles parsed.
+        Assert.True(result.IsError);
+        Assert.DoesNotContain("Failed to parse arguments", GetResultText(result));
+        Assert.DoesNotContain("Arguments required", GetResultText(result));
     }
 
     #endregion

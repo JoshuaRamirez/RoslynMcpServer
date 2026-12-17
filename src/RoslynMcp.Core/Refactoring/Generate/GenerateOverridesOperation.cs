@@ -1,10 +1,10 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
-using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
 using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Resolution;
@@ -13,17 +13,21 @@ using RoslynMcp.Core.Workspace;
 namespace RoslynMcp.Core.Refactoring.Generate;
 
 /// <summary>
-/// Generates override methods for base class virtual/abstract members.
-/// Honors <c>callBase</c> (default true) for ordinary methods
-/// (<c>base.Method(...)</c>) and for non-abstract properties / indexers
-/// (<c>return base.Prop;</c> / <c>base.Prop = value;</c>,
+/// Generates override methods, properties/indexers, and events for base
+/// class virtual/abstract members. Honors <c>callBase</c> (default true)
+/// for ordinary methods (<c>base.Method(...)</c>) and for non-abstract
+/// properties / indexers (<c>return base.Prop;</c> / <c>base.Prop = value;</c>,
 /// <c>return base[i];</c> / <c>base[i] = value;</c>). Abstract members
-/// still throw. Honors <c>replaceExisting</c> to include already-overridden
+/// still throw. Events always use empty add/remove regardless of
+/// <c>callBase</c>. Honors <c>replaceExisting</c> to include already-overridden
 /// members of this type, remove those override declarations (including
 /// across partials) by signature, and insert a standard generated override.
 /// <c>new</c> hiders, explicit interface implementations, non-override
 /// methods, and primary constructors are never replaced. Extra modifiers
 /// on the old override are not copied.
+/// Honors optional <c>allFiles</c> to walk every C# document (or the
+/// optional single <c>sourceFile</c>) and generate missing overrides on
+/// every eligible <see cref="TypeDeclarationSyntax"/>.
 /// </summary>
 public sealed class GenerateOverridesOperation : RefactoringOperationBase<GenerateOverridesParams>
 {
@@ -43,20 +47,39 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
     /// </summary>
     internal static void Validate(GenerateOverridesParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.TypeName) ||
+                @params.Members != null ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with typeName, members, line, or column.");
+            }
+
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
         if (string.IsNullOrWhiteSpace(@params.TypeName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "typeName is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        var sourceFile = @params.SourceFile!;
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        SourceFilePathHelpers.ValidateSourceFilePath(sourceFile);
 
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
+
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
+
+        if (!File.Exists(sourceFile))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
     }
 
     /// <inheritdoc />
@@ -65,7 +88,10 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         GenerateOverridesParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var document = GetDocumentOrThrow(@params.SourceFile!);
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
 
@@ -74,10 +100,8 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
         }
 
-        // Find the type declaration
-        var typeDeclaration = root.DescendantNodes()
-            .OfType<TypeDeclarationSyntax>()
-            .FirstOrDefault(t => t.Identifier.Text == @params.TypeName);
+        // Find the type declaration (optional line/column disambiguates same-named types)
+        var typeDeclaration = TypeDeclarationHelpers.FindTypeDeclaration(root, @params.TypeName!, @params.Line, @params.Column);
 
         if (typeDeclaration == null)
         {
@@ -136,7 +160,7 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         var membersToGenerate = membersToOverride.Where(m => !replacements.ContainsKey(m)).ToList();
 
         // Generate overrides
-        var overrides = GenerateOverrideMembers(membersToOverride, @params.CallBase);
+        var overrides = GenerateOverrideMembers(membersToOverride, @params.CallBase, typeSymbol);
 
         // If preview mode, return without applying
         if (@params.Preview)
@@ -144,29 +168,15 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
             return CreatePreviewResult(operationId, @params, membersToGenerate, membersToReplace, overrides, membersToOverride);
         }
 
-        var solution = document.Project.Solution;
-        if (replacements.Count > 0)
-        {
-            solution = await RemoveExistingOverridesAcrossPartialsAsync(
-                solution, typeSymbol, replacements.Values, cancellationToken);
-            document = solution.GetDocument(document.Id)
-                ?? throw new RefactoringException(
-                    ErrorCodes.DocumentNotEditable,
-                    $"Could not locate the document for type '{@params.TypeName}'.");
-            root = await document.GetSyntaxRootAsync(cancellationToken)
-                ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
-            typeDeclaration = FindTypeDeclaration(root, @params.TypeName, typeDeclaration.SpanStart)
-                ?? throw new RefactoringException(
-                    ErrorCodes.TypeNotFound,
-                    $"Type '{@params.TypeName}' not found in file.");
-        }
-
-        // Add overrides to type
-        var newTypeDeclaration = AddMembers(typeDeclaration, overrides);
-        var newRoot = root.ReplaceNode(typeDeclaration, newTypeDeclaration);
-
-        var newDocument = document.WithSyntaxRoot(newRoot);
-        var newSolution = newDocument.Project.Solution;
+        var newSolution = await ApplyOverridesToSolutionAsync(
+            document.Project.Solution,
+            document,
+            typeDeclaration,
+            typeSymbol,
+            overrides,
+            replacements,
+            @params.TypeName!,
+            cancellationToken);
 
         // Commit changes
         var commitResult = await CommitChangesAsync(newSolution, cancellationToken);
@@ -181,12 +191,308 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.TypeName,
+                Name = @params.TypeName!,
                 FullyQualifiedName = typeSymbol.ToDisplayString(),
                 Kind = Contracts.Enums.SymbolKind.Class
             },
             0,
             0);
+    }
+
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>FormatDocumentOperation.ExecuteAllFilesAsync</c>
+    /// / <c>ImplementInterfaceOperation.ExecuteAllFilesAsync</c>
+    /// / <c>ImplementAbstractOperation.ExecuteAllFilesAsync</c>
+    /// / <c>GenerateToStringOperation.ExecuteAllFilesAsync</c>
+    /// / <c>GenerateEqualsHashCodeOperation.ExecuteAllFilesAsync</c>
+    /// / <c>GenerateConstructorOperation.ExecuteAllFilesAsync</c>) and
+    /// generates missing overrides on every eligible
+    /// <see cref="TypeDeclarationSyntax"/> (class / struct / record /
+    /// record struct / interface, including nested — same node kind as
+    /// today's <see cref="TypeDeclarationHelpers.FindTypeDeclaration"/>). Optional
+    /// <see cref="GenerateOverridesParams.SourceFile"/> limits via
+    /// <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Empty collect
+    /// / <c>NoOverridableMembers</c>, <c>OverrideExists</c>, uneditable
+    /// documents, parse/symbol failures, and otherwise ineligible types
+    /// are skipped rather than failing the walk. When a later rewrite
+    /// conflicts with an earlier one, the later claim is skipped. When
+    /// every type is a no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        GenerateOverridesParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var generatedCountByDoc = new Dictionary<DocumentId, int>();
+        var processedTypes = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in allDocuments)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+                continue;
+
+            while (true)
+            {
+                var currentDocument = currentSolution.GetDocument(document.Id);
+                if (currentDocument == null || !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    break;
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    break;
+
+                Solution? updated = null;
+                foreach (var typeDeclaration in TypeDeclarationHelpers.CollectTypeDeclarations(root))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var typeSymbol = semanticModel.GetDeclaredSymbol(typeDeclaration, cancellationToken) as INamedTypeSymbol;
+                    if (typeSymbol == null)
+                        continue;
+
+                    var typeKey = TypeWalkKeyHelpers.TypeWalkKey(currentDocument.Project.Id, typeSymbol);
+                    if (!processedTypes.Add(typeKey))
+                        continue;
+
+                    try
+                    {
+                        updated = await TryGenerateOneAsync(
+                            currentDocument,
+                            typeDeclaration,
+                            typeSymbol,
+                            @params,
+                            cancellationToken);
+                    }
+                    catch (RefactoringException)
+                    {
+                        // Skip empty collect / NoOverridableMembers /
+                        // OverrideExists / uneditable / parse-symbol
+                        // failures rather than failing the walk.
+                        updated = null;
+                    }
+
+                    if (updated != null)
+                        break;
+                }
+
+                if (updated == null)
+                    break;
+
+                currentSolution = updated;
+                generatedCountByDoc[document.Id] =
+                    generatedCountByDoc.GetValueOrDefault(document.Id) + 1;
+            }
+        }
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var generatedCount = generatedCountByDoc.GetValueOrDefault(document.Id);
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = generatedCount > 0
+                        ? BuildAllFilesDescription(generatedCount)
+                        : "Update overrides generated in other files",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that generated overrides on
+    /// <paramref name="generatedCount"/> types.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int generatedCount) =>
+        generatedCount == 1
+            ? "Generate overrides"
+            : $"Generate overrides on {generatedCount} types";
+
+    private async Task<Solution?> TryGenerateOneAsync(
+        Document document,
+        TypeDeclarationSyntax typeDeclaration,
+        INamedTypeSymbol typeSymbol,
+        GenerateOverridesParams @params,
+        CancellationToken cancellationToken)
+    {
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        // Static types cannot host instance overrides (Object ToString /
+        // Equals / GetHashCode would otherwise be collected and emitted).
+        if (typeSymbol.IsStatic)
+            return null;
+
+        List<ISymbol> membersToOverride;
+        try
+        {
+            membersToOverride = CollectMembersToOverride(typeSymbol, @params.ReplaceExisting);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        // Bulk skip-not-throw: today's collect only drops `new` / other
+        // non-override hiders when replaceExisting is true. Emitting an
+        // override beside `public new void M()` / `public new string
+        // ToString()` is CS0111. Filter those collisions here without
+        // changing single-site CollectMembersToOverride.
+        membersToOverride = membersToOverride
+            .Where(member => !IsHiddenByNonOverride(typeSymbol, member))
+            .ToList();
+
+        if (membersToOverride.Count == 0)
+            return null;
+
+        Dictionary<ISymbol, ISymbol> replacements;
+        try
+        {
+            replacements = ResolveReplacements(typeSymbol, membersToOverride, @params.ReplaceExisting);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        var overrides = GenerateOverrideMembers(membersToOverride, @params.CallBase, typeSymbol);
+        if (overrides.Count == 0)
+            return null;
+
+        try
+        {
+            return await ApplyOverridesToSolutionAsync(
+                document.Project.Solution,
+                document,
+                typeDeclaration,
+                typeSymbol,
+                overrides,
+                replacements,
+                typeSymbol.Name,
+                cancellationToken);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<Solution> ApplyOverridesToSolutionAsync(
+        Solution solution,
+        Document document,
+        TypeDeclarationSyntax typeDeclaration,
+        INamedTypeSymbol typeSymbol,
+        List<MemberDeclarationSyntax> overrides,
+        Dictionary<ISymbol, ISymbol> replacements,
+        string typeName,
+        CancellationToken cancellationToken)
+    {
+        var root = await document.GetSyntaxRootAsync(cancellationToken)
+            ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+        // Fresh instance per execution. A static annotation is shared
+        // across operations; after CommitChanges the in-memory solution
+        // can still carry it, so a later replaceExisting on another type
+        // would recover the stale node via FirstOrDefault.
+        SyntaxAnnotation? targetTypeAnnotation = null;
+        if (replacements.Count > 0)
+        {
+            // Annotate before the rewrite. Removing an override from an
+            // earlier same-file partial shifts both SpanStart and the
+            // physical line of a later selected partial — do not re-find
+            // with those stale values.
+            targetTypeAnnotation = new SyntaxAnnotation("generate-overrides-target-type");
+            root = root.ReplaceNode(
+                typeDeclaration,
+                typeDeclaration.WithAdditionalAnnotations(targetTypeAnnotation));
+            document = document.WithSyntaxRoot(root);
+            solution = document.Project.Solution;
+
+            solution = await RemoveExistingOverridesAcrossPartialsAsync(
+                solution, typeSymbol, replacements.Values, cancellationToken);
+            document = solution.GetDocument(document.Id)
+                ?? throw new RefactoringException(
+                    ErrorCodes.DocumentNotEditable,
+                    $"Could not locate the document for type '{typeName}'.");
+            root = await document.GetSyntaxRootAsync(cancellationToken)
+                ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+            typeDeclaration = root.GetAnnotatedNodes(targetTypeAnnotation)
+                .OfType<TypeDeclarationSyntax>()
+                .FirstOrDefault()
+                ?? throw new RefactoringException(
+                    ErrorCodes.TypeNotFound,
+                    $"Type '{typeName}' not found in file.");
+        }
+
+        // Add overrides to type. Strip the per-execution annotation
+        // so it does not linger in the workspace after commit.
+        var newTypeDeclaration = TypeDeclarationHelpers.AddMembers(typeDeclaration, overrides);
+        if (targetTypeAnnotation != null)
+            newTypeDeclaration = (TypeDeclarationSyntax)newTypeDeclaration.WithoutAnnotations(targetTypeAnnotation);
+        var newRoot = root.ReplaceNode(typeDeclaration, newTypeDeclaration);
+        return document.WithSyntaxRoot(newRoot).Project.Solution;
     }
 
     /// <summary>
@@ -202,37 +508,32 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         var result = new List<ISymbol>();
 
         foreach (var member in MemberAnalyzer.GetOverridableMembers(typeSymbol))
-            AddUnique(result, member);
+            MemberSignatureMatchHelpers.AddUnique(result, member, SignaturesMatch);
 
         foreach (var member in GetObjectMethodsToOverride(typeSymbol))
-            AddUnique(result, member);
+            MemberSignatureMatchHelpers.AddUnique(result, member, SignaturesMatch);
 
         if (!replaceExisting)
             return result;
 
         foreach (var member in GetExistingOverrideTargets(typeSymbol))
-            AddUnique(result, member);
+            MemberSignatureMatchHelpers.AddUnique(result, member, SignaturesMatch);
 
         result.RemoveAll(m => IsHiddenByNonOverride(typeSymbol, m));
         return result;
     }
 
-    private static void AddUnique(List<ISymbol> members, ISymbol member)
-    {
-        if (members.Any(existing => SignaturesMatch(existing, member)))
-            return;
-
-        members.Add(member);
-    }
-
     private static List<ISymbol> GetObjectMethodsToOverride(INamedTypeSymbol typeSymbol)
     {
         var result = new List<ISymbol>();
+        // Key on the System.Object member each existing override ultimately overrides, not on its name:
+        // an override of an unrelated same-name overload (ToString(string), Equals(Document),
+        // GetHashCode(bool)) must not hide the un-overridden Object member (#3113).
         var existingOverrides = typeSymbol.GetMembers()
             .OfType<IMethodSymbol>()
             .Where(m => m.IsOverride)
-            .Select(m => m.Name)
-            .ToHashSet();
+            .Select(GetRootOverriddenMethod)
+            .ToHashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
 
         // Find Object type
         var objectType = typeSymbol.BaseType;
@@ -249,7 +550,7 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
             if (member is IMethodSymbol method &&
                 (method.Name == "ToString" || method.Name == "Equals" || method.Name == "GetHashCode") &&
                 method.IsVirtual &&
-                !existingOverrides.Contains(method.Name))
+                !existingOverrides.Contains(method.OriginalDefinition))
             {
                 // Skip Equals(object, object) static method
                 if (method.Name == "Equals" && method.Parameters.Length != 1)
@@ -260,6 +561,14 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         }
 
         return result;
+    }
+
+    private static IMethodSymbol GetRootOverriddenMethod(IMethodSymbol method)
+    {
+        var current = method;
+        while (current.OverriddenMethod != null)
+            current = current.OverriddenMethod;
+        return current.OriginalDefinition;
     }
 
     private static IEnumerable<ISymbol> GetExistingOverrideTargets(INamedTypeSymbol typeSymbol)
@@ -279,6 +588,10 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
                     if (property.OverriddenProperty != null && IsGeneratedOverrideTarget(property.OverriddenProperty))
                         yield return property.OverriddenProperty;
                     break;
+                case IEventSymbol evt when IsEligibleExistingEventOverride(evt):
+                    if (evt.OverriddenEvent != null && IsGeneratedOverrideTarget(evt.OverriddenEvent))
+                        yield return evt.OverriddenEvent;
+                    break;
             }
         }
     }
@@ -292,18 +605,23 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         property.IsOverride
         && property.ExplicitInterfaceImplementations.Length == 0;
 
+    private static bool IsEligibleExistingEventOverride(IEventSymbol evt) =>
+        evt.IsOverride
+        && evt.ExplicitInterfaceImplementations.Length == 0;
+
     private static bool IsEligibleExistingOverride(ISymbol member) =>
         member switch
         {
             IMethodSymbol method => IsEligibleExistingMethodOverride(method),
             IPropertySymbol property => IsEligibleExistingPropertyOverride(property),
+            IEventSymbol evt => IsEligibleExistingEventOverride(evt),
             _ => false
         };
 
     /// <summary>
     /// True when <paramref name="member"/> is a base member
     /// <c>generate_overrides</c> would emit: an overridable (unsealed
-    /// virtual/abstract/override) ordinary method or property from a
+    /// virtual/abstract/override) ordinary method, property, or event from a
     /// non-Object base, or Object ToString / Equals(object) / GetHashCode.
     /// </summary>
     private static bool IsGeneratedOverrideTarget(ISymbol member)
@@ -337,6 +655,18 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
             return (original.IsVirtual || original.IsAbstract || original.IsOverride) && !original.IsSealed;
         }
 
+        if (member is IEventSymbol evt)
+        {
+            var original = evt;
+            while (original.OverriddenEvent != null)
+                original = original.OverriddenEvent;
+
+            if (original.ContainingType?.SpecialType == SpecialType.System_Object)
+                return false;
+
+            return (original.IsVirtual || original.IsAbstract || original.IsOverride) && !original.IsSealed;
+        }
+
         return false;
     }
 
@@ -346,7 +676,7 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         {
             if (member.IsImplicitlyDeclared || member.IsOverride)
                 continue;
-            if (IsExplicitInterface(member))
+            if (ExplicitImplementationHelpers.IsExplicitImplementation(member))
                 continue;
             if (SignaturesMatch(member, baseMember))
                 return true;
@@ -354,15 +684,6 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
 
         return false;
     }
-
-    private static bool IsExplicitInterface(ISymbol member) =>
-        member switch
-        {
-            IMethodSymbol method => method.ExplicitInterfaceImplementations.Length > 0
-                || method.MethodKind == MethodKind.ExplicitInterfaceImplementation,
-            IPropertySymbol property => property.ExplicitInterfaceImplementations.Length > 0,
-            _ => false
-        };
 
     /// <summary>
     /// Maps each selected member to the existing override on this type that
@@ -436,6 +757,9 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         if (left is IPropertySymbol leftProp && right is IPropertySymbol rightProp)
             return PropertySignaturesMatch(leftProp, rightProp);
 
+        if (left is IEventSymbol leftEvent && right is IEventSymbol rightEvent)
+            return string.Equals(leftEvent.Name, rightEvent.Name, StringComparison.Ordinal);
+
         return false;
     }
 
@@ -502,7 +826,8 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
 
     private static List<MemberDeclarationSyntax> GenerateOverrideMembers(
         List<ISymbol> members,
-        bool callBase)
+        bool callBase,
+        INamedTypeSymbol emittingType)
     {
         var overrides = new List<MemberDeclarationSyntax>();
 
@@ -514,17 +839,23 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
                     method,
                     explicitInterface: false,
                     callBase: callBase && !method.IsAbstract,
-                    throwNotImplemented: method.IsAbstract),
+                    throwNotImplemented: method.IsAbstract,
+                    emittingType: emittingType),
                 IPropertySymbol { IsIndexer: true } indexer => SyntaxGenerationHelper.CreateIndexerStub(
                     indexer,
                     explicitInterface: false,
                     throwNotImplemented: indexer.IsAbstract,
-                    callBase: callBase && !indexer.IsAbstract),
+                    callBase: callBase && !indexer.IsAbstract,
+                    emittingType: emittingType),
                 IPropertySymbol property => SyntaxGenerationHelper.CreatePropertyStub(
                     property,
                     explicitInterface: false,
                     throwNotImplemented: property.IsAbstract,
-                    callBase: callBase && !property.IsAbstract),
+                    callBase: callBase && !property.IsAbstract,
+                    emittingType: emittingType),
+                IEventSymbol evt => SyntaxGenerationHelper.CreateEventStub(
+                    evt,
+                    emittingType: emittingType),
                 _ => null
             };
 
@@ -537,26 +868,14 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         return overrides;
     }
 
-    private static TypeDeclarationSyntax AddMembers(
-        TypeDeclarationSyntax typeDeclaration,
-        List<MemberDeclarationSyntax> newMembers)
-    {
-        var members = typeDeclaration.Members.ToList();
-
-        foreach (var member in newMembers)
-        {
-            members.Add(member
-                .WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed, SyntaxFactory.CarriageReturnLineFeed)
-                .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed));
-        }
-
-        return typeDeclaration.WithMembers(SyntaxFactory.List(members));
-    }
-
     /// <summary>
     /// Removes matched override declarations from every partial that holds
     /// them. Match by span/kind, not SyntaxNode reference — same seam as
-    /// constructor / Equals / ToString replaceExisting.
+    /// constructor / Equals / ToString replaceExisting. Field-like events
+    /// (<c>override event EventHandler Changed;</c>) declare as a
+    /// <see cref="VariableDeclaratorSyntax"/>; those are removed via the
+    /// same event-field path as implement_abstract / implement_interface
+    /// (drop only the selected declarator from a multi-variable field).
     /// </summary>
     private static async Task<Solution> RemoveExistingOverridesAcrossPartialsAsync(
         Solution solution,
@@ -565,53 +884,104 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         CancellationToken cancellationToken)
     {
         var membersByTreeAndPart = new Dictionary<SyntaxTree, Dictionary<int, HashSet<(int Start, int End, SyntaxKind Kind)>>>();
+        var eventDeclaratorsByTreeAndPart = new Dictionary<SyntaxTree, Dictionary<int, HashSet<(int FieldStart, int DeclaratorStart)>>>();
 
         foreach (var existing in existingOverrides)
         {
             foreach (var reference in existing.DeclaringSyntaxReferences)
             {
                 var syntax = await reference.GetSyntaxAsync(cancellationToken);
+                if (EventFieldDeclarator.TryGet(syntax, out var eventField, out var declarator)
+                    && eventField.Parent is TypeDeclarationSyntax eventPart)
+                {
+                    if (eventField.Declaration.Variables.Count > 1)
+                    {
+                        RemoveExistingImplementationsHelpers.AddKeyed(eventDeclaratorsByTreeAndPart, syntax.SyntaxTree, eventPart.SpanStart,
+                            (eventField.SpanStart, declarator.SpanStart));
+                    }
+                    else
+                    {
+                        RemoveExistingImplementationsHelpers.AddKeyed(membersByTreeAndPart, syntax.SyntaxTree, eventPart.SpanStart,
+                            (eventField.SpanStart, eventField.Span.End, eventField.Kind()));
+                    }
+
+                    continue;
+                }
+
                 if (syntax.Parent is not TypeDeclarationSyntax part)
                     continue;
 
-                if (!membersByTreeAndPart.TryGetValue(syntax.SyntaxTree, out var byPart))
-                {
-                    byPart = new Dictionary<int, HashSet<(int Start, int End, SyntaxKind Kind)>>();
-                    membersByTreeAndPart[syntax.SyntaxTree] = byPart;
-                }
-
-                if (!byPart.TryGetValue(part.SpanStart, out var keys))
-                {
-                    keys = new HashSet<(int Start, int End, SyntaxKind Kind)>();
-                    byPart[part.SpanStart] = keys;
-                }
-
-                keys.Add((syntax.SpanStart, syntax.Span.End, syntax.Kind()));
+                RemoveExistingImplementationsHelpers.AddKeyed(membersByTreeAndPart, syntax.SyntaxTree, part.SpanStart,
+                    (syntax.SpanStart, syntax.Span.End, syntax.Kind()));
             }
         }
 
-        foreach (var (tree, byPart) in membersByTreeAndPart)
+        var trees = membersByTreeAndPart.Keys
+            .Concat(eventDeclaratorsByTreeAndPart.Keys)
+            .Distinct()
+            .ToList();
+
+        foreach (var tree in trees)
         {
-            var document = solution.GetDocument(tree)
-                ?? throw new RefactoringException(
-                    ErrorCodes.DocumentNotEditable,
-                    $"Could not locate a declaring document for type '{typeSymbol.Name}'.");
+            var document = DocumentForTreeHelpers.GetDocumentForTree(solution, tree, typeSymbol.Name);
             var root = await document.GetSyntaxRootAsync(cancellationToken)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+
+            membersByTreeAndPart.TryGetValue(tree, out var membersByPart);
+            eventDeclaratorsByTreeAndPart.TryGetValue(tree, out var eventDeclaratorsByPart);
 
             var replacements = new Dictionary<TypeDeclarationSyntax, TypeDeclarationSyntax>();
             foreach (var reference in typeSymbol.DeclaringSyntaxReferences)
             {
-                if (reference.SyntaxTree != tree)
+                if (!TypePartRematch.SameSyntaxTree(reference.SyntaxTree, tree))
                     continue;
-                if (await reference.GetSyntaxAsync(cancellationToken) is not TypeDeclarationSyntax part)
+                if (await reference.GetSyntaxAsync(cancellationToken) is not TypeDeclarationSyntax originalPart)
                     continue;
-                if (!byPart.TryGetValue(part.SpanStart, out var keys) || keys.Count == 0)
+                // The solution root may already carry a target-type
+                // annotation (new tree). Rematch by span — annotation does
+                // not change SpanStart — so ReplaceNodes sees nodes from
+                // this root and keeps the annotation on the selected type.
+                var part = TypePartRematch.RematchTypeDeclaration(root, originalPart);
+                if (part == null)
                     continue;
 
-                var remainingMembers = part.Members
-                    .Where(m => !keys.Contains((m.SpanStart, m.Span.End, m.Kind())))
-                    .ToArray();
+                HashSet<(int Start, int End, SyntaxKind Kind)>? keys = null;
+                HashSet<(int FieldStart, int DeclaratorStart)>? eventKeys = null;
+                if (membersByPart != null)
+                    membersByPart.TryGetValue(part.SpanStart, out keys);
+                if (eventDeclaratorsByPart != null)
+                    eventDeclaratorsByPart.TryGetValue(part.SpanStart, out eventKeys);
+
+                if ((keys == null || keys.Count == 0) && (eventKeys == null || eventKeys.Count == 0))
+                    continue;
+
+                var remainingMembers = new List<MemberDeclarationSyntax>();
+                foreach (var member in part.Members)
+                {
+                    if (member is EventFieldDeclarationSyntax eventField
+                        && eventKeys != null
+                        && eventKeys.Count > 0)
+                    {
+                        var remainingVars = eventField.Declaration.Variables
+                            .Where(v => !eventKeys.Contains((eventField.SpanStart, v.SpanStart)))
+                            .ToList();
+                        if (remainingVars.Count != eventField.Declaration.Variables.Count)
+                        {
+                            if (remainingVars.Count == 0)
+                                continue;
+
+                            remainingMembers.Add(eventField.WithDeclaration(
+                                eventField.Declaration.WithVariables(SyntaxFactory.SeparatedList(remainingVars))));
+                            continue;
+                        }
+                    }
+
+                    if (keys != null && keys.Contains((member.SpanStart, member.Span.End, member.Kind())))
+                        continue;
+
+                    remainingMembers.Add(member);
+                }
+
                 replacements[part] = part.WithMembers(SyntaxFactory.List(remainingMembers));
             }
 
@@ -623,14 +993,6 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         }
 
         return solution;
-    }
-
-    private static TypeDeclarationSyntax? FindTypeDeclaration(SyntaxNode root, string typeName, int preferredSpanStart)
-    {
-        var matches = root.DescendantNodes().OfType<TypeDeclarationSyntax>()
-            .Where(t => t.Identifier.Text == typeName)
-            .ToList();
-        return matches.FirstOrDefault(t => t.SpanStart == preferredSpanStart) ?? matches.FirstOrDefault();
     }
 
     private static RefactoringResult CreatePreviewResult(
@@ -649,7 +1011,7 @@ public sealed class GenerateOverridesOperation : RefactoringOperationBase<Genera
         {
             new()
             {
-                File = @params.SourceFile,
+                File = @params.SourceFile!,
                 ChangeType = ChangeKind.Modify,
                 Description = description,
                 BeforeSnippet = membersToReplace.Count > 0

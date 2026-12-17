@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Format;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,25 +33,19 @@ public sealed class FormatDocumentTool : IToolHandler
     public string Name => "format_document";
 
     /// <inheritdoc />
-    public string Description => "Format a C# source file using Roslyn's built-in formatter.";
+    public string Description => "Format a C# file with Roslyn's formatter, or with allFiles every C# file in the solution (sourceFile optional then).";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file to format"
-            }
+            solutionPath = SolutionPath,
+            sourceFile = Str("Absolute .cs path; required unless allFiles, where it limits the walk"),
+            allFiles = Bool(false, "Format every C# file; sourceFile is optional then"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -80,7 +75,9 @@ public sealed class FormatDocumentTool : IToolHandler
             var operation = new FormatDocumentOperation(context);
             var @params = new FormatDocumentParams
             {
-                SourceFile = args.SourceFile
+                SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
+                Preview = args.Preview ?? false
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -108,6 +105,8 @@ public sealed class FormatDocumentTool : IToolHandler
     private sealed class FormatDocumentArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public bool? Preview { get; init; }
     }
 }

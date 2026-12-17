@@ -3,6 +3,7 @@ using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -31,53 +32,25 @@ public sealed class MoveTypeToNamespaceTool : IToolHandler
     public string Name => "move_type_to_namespace";
 
     /// <inheritdoc />
-    public string Description => "Change the namespace of a C# type. Updates all using directives and qualified references. When updateFileLocation is true, also moves the source file to a folder matching the target namespace.";
+    public string Description =>
+        "Move a C# type to another namespace and update usings and qualified references. Single-site needs sourceFile and symbolName; several same-named top-level types without a picking line (declaration or identifier line, plus column) fail as ambiguous. allFiles moves every eligible top-level type and excludes symbolName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "symbolName", "targetNamespace" },
+        required = new[] { "solutionPath", "targetNamespace" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Name of the type to move (simple or fully qualified)"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation if multiple types match",
-                minimum = 1
-            },
-            targetNamespace = new
-            {
-                type = "string",
-                description = "Target namespace (e.g., MyApp.Services)"
-            },
-            updateFileLocation = new
-            {
-                type = "boolean",
-                description = "Also move file to match namespace folder structure",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            symbolName = Str("Type to move, simple or fully qualified"),
+            line = Line,
+            column = Column,
+            targetNamespace = Str("Destination namespace"),
+            updateFileLocation = Bool(false, "Also move the file to the namespace's folder"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -108,8 +81,10 @@ public sealed class MoveTypeToNamespaceTool : IToolHandler
             var @params = new MoveTypeToNamespaceParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 SymbolName = args.SymbolName,
                 Line = args.Line,
+                Column = args.Column,
                 TargetNamespace = args.TargetNamespace,
                 UpdateFileLocation = args.UpdateFileLocation ?? false,
                 Preview = args.Preview ?? false
@@ -140,9 +115,11 @@ public sealed class MoveTypeToNamespaceTool : IToolHandler
     private sealed class MoveTypeToNamespaceArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string SymbolName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? SymbolName { get; init; }
         public int? Line { get; init; }
+        public int? Column { get; init; }
         public string TargetNamespace { get; init; } = "";
         public bool? UpdateFileLocation { get; init; }
         public bool? Preview { get; init; }

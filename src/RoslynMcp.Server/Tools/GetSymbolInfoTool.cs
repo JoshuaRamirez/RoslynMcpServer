@@ -4,6 +4,7 @@ using RoslynMcp.Core.Query;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,7 +33,7 @@ public sealed class GetSymbolInfoTool : IToolHandler
     public string Name => "get_symbol_info";
 
     /// <inheritdoc />
-    public string Description => "Get detailed information about a C# symbol including its type hierarchy, members, modifiers, parameters, return type, and XML documentation.";
+    public string Description => "Details of a C# symbol: kind, modifiers, type hierarchy, members, parameters, return type and XML docs; metadata types work too. The filters and maxResults apply only to a type's Members (never the target itself, Interfaces or Parameters), judge each member's own symbol, combine with AND and apply before maxResults. Members never include operators, constructors, indexers, accessors or explicit interface implementations.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -41,33 +42,19 @@ public sealed class GetSymbolInfoTool : IToolHandler
         required = new[] { "solutionPath", "sourceFile" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the symbol"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Name of the symbol to examine"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for position-based symbol resolution",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number for position-based symbol resolution",
-                minimum = 1
-            }
+            solutionPath = SolutionPath,
+            sourceFile = Str("Absolute .cs path containing the symbol"),
+            symbolName = SymbolName,
+            line = LineOf("the symbol"),
+            column = ColumnOf("the symbol"),
+            maxResults = new { type = "integer", minimum = 1, description = "Cap on returned Members; truncated and totalCount report the rest" },
+            kindFilter = KindFilter,
+            accessibilityFilter = AccessibilityFilter,
+            nameFilter = NameFilter,
+            namespaceFilter = NamespaceFilter,
+            staticFilter = StaticFilter,
+            abstractFilter = AbstractFilter,
+            sealedFilter = SealedFilter
         },
         additionalProperties = false
     };
@@ -92,7 +79,15 @@ public sealed class GetSymbolInfoTool : IToolHandler
                 SourceFile = args.SourceFile,
                 SymbolName = args.SymbolName,
                 Line = args.Line,
-                Column = args.Column
+                Column = args.Column,
+                MaxResults = args.MaxResults,
+                KindFilter = args.KindFilter,
+                AccessibilityFilter = args.AccessibilityFilter,
+                NameFilter = args.NameFilter,
+                NamespaceFilter = args.NamespaceFilter,
+                StaticFilter = args.StaticFilter,
+                AbstractFilter = args.AbstractFilter,
+                SealedFilter = args.SealedFilter
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -123,5 +118,13 @@ public sealed class GetSymbolInfoTool : IToolHandler
         public string? SymbolName { get; init; }
         public int? Line { get; init; }
         public int? Column { get; init; }
+        public int? MaxResults { get; init; }
+        public string? KindFilter { get; init; }
+        public string? AccessibilityFilter { get; init; }
+        public string? NameFilter { get; init; }
+        public string? NamespaceFilter { get; init; }
+        public bool? StaticFilter { get; init; }
+        public bool? AbstractFilter { get; init; }
+        public bool? SealedFilter { get; init; }
     }
 }

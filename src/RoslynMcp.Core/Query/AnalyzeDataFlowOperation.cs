@@ -1,17 +1,28 @@
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
-using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Query.Base;
 using RoslynMcp.Core.Refactoring;
+using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Query;
 
 /// <summary>
 /// Analyzes data flow for a region of code using Roslyn's SemanticModel.AnalyzeDataFlow().
+/// Honors optional <c>startColumn</c> / <c>endColumn</c> to trim the region span.
+/// Omitted columns keep today's whole-line span (start of <c>startLine</c>
+/// through end of <c>endLine</c>). Do not force column 1 when omitted.
+/// Statement matching stays today's <c>span.Contains(s.Span)</c>.
+/// When the region contains no <see cref="StatementSyntax"/>, falls back to
+/// <c>AnalyzeDataFlow(ExpressionSyntax)</c> for exactly one contained
+/// <see cref="ArrowExpressionClauseSyntax.Expression"/> (expression-bodied members).
+/// Multiple contained arrows are <c>InvalidRegion</c>.
+/// When there are also no arrow expressions, falls back to exactly one
+/// contained <see cref="EqualsValueClauseSyntax.Value"/> (field/const/static/local
+/// initializer). Zero or multiple contained Values are <c>InvalidRegion</c>.
 /// </summary>
 public sealed class AnalyzeDataFlowOperation : QueryOperationBase<AnalyzeDataFlowParams, AnalyzeDataFlowResult>
 {
@@ -21,29 +32,20 @@ public sealed class AnalyzeDataFlowOperation : QueryOperationBase<AnalyzeDataFlo
     }
 
     /// <inheritdoc />
-    protected override void ValidateParams(AnalyzeDataFlowParams @params)
-    {
-        if (string.IsNullOrWhiteSpace(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
+    protected override void ValidateParams(AnalyzeDataFlowParams @params) => Validate(@params);
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
-
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
-
-        if (@params.StartLine < 1)
-            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "startLine must be >= 1.");
-
-        if (@params.EndLine < 1)
-            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "endLine must be >= 1.");
-
-        if (@params.StartLine > @params.EndLine)
-            throw new RefactoringException(ErrorCodes.InvalidRegion, "startLine must be <= endLine.");
-
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
-    }
+    /// <summary>
+    /// Validates analyze-data-flow parameters. Internal so tests can
+    /// exercise input rules without loading a workspace.
+    /// Thin forwarder to <see cref="RegionParamsHelpers.ValidateRegionParams"/>.
+    /// </summary>
+    internal static void Validate(AnalyzeDataFlowParams @params) =>
+        RegionParamsHelpers.ValidateRegionParams(
+            @params.SourceFile,
+            @params.StartLine,
+            @params.EndLine,
+            @params.StartColumn,
+            @params.EndColumn);
 
     /// <inheritdoc />
     protected override async Task<QueryResult<AnalyzeDataFlowResult>> ExecuteCoreAsync(
@@ -59,31 +61,135 @@ public sealed class AnalyzeDataFlowOperation : QueryOperationBase<AnalyzeDataFlo
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
         var text = await document.GetTextAsync(cancellationToken);
+        var span = BuildRegionSpan(text, @params);
 
-        // Convert 1-based lines to 0-based
-        var startLine = @params.StartLine - 1;
-        var endLine = @params.EndLine - 1;
-
-        if (startLine >= text.Lines.Count || endLine >= text.Lines.Count)
-            throw new RefactoringException(ErrorCodes.InvalidRegion, "Line range exceeds file length.");
-
-        var startPosition = text.Lines[startLine].Start;
-        var endPosition = text.Lines[endLine].End;
-        var span = Microsoft.CodeAnalysis.Text.TextSpan.FromBounds(startPosition, endPosition);
-
-        // Find statements in the region
-        var statements = root.DescendantNodes()
+        // Find statements in the region. Today's matching: the region's
+        // span must fully contain the statement span. Do not invent a
+        // covering-span / intersection fallback when nothing is contained.
+        // Prefer statements that are direct children of ONE statement-list
+        // parent (BlockSyntax / SwitchSectionSyntax). Parent-type alone
+        // still admits siblings from nested lists (e.g. method body ending
+        // in if { return }: outer-block stmts + inner-block return).
+        // Among candidates, pick the outermost contained list parent
+        // (the Block/SwitchSection that contains the others) and keep
+        // only its direct children so First/Last share a parent for
+        // ValidateStatementRange.
+        // If that sibling-list filter yields empty and the region
+        // contains exactly one StatementSyntax (e.g. unbraced embedded
+        // return under if), analyze that single statement alone.
+        var containedStatements = root.DescendantNodes()
             .OfType<StatementSyntax>()
             .Where(s => span.Contains(s.Span))
             .ToList();
 
-        if (statements.Count == 0)
+        var listParentCandidates = containedStatements
+            .Where(s => s.Parent is BlockSyntax or SwitchSectionSyntax)
+            .ToList();
+
+        var statements = listParentCandidates;
+        if (listParentCandidates.Count > 0)
+        {
+            var parents = listParentCandidates
+                .Select(s => s.Parent!)
+                .Distinct()
+                .ToList();
+
+            // Outermost contained statement-list parent: contains every
+            // other candidate parent (or is the only one).
+            var outermostParent = parents.FirstOrDefault(p =>
+                parents.All(other => other == p || p.Contains(other)));
+
+            if (outermostParent != null)
+            {
+                statements = listParentCandidates
+                    .Where(s => s.Parent == outermostParent)
+                    .ToList();
+            }
+            else
+            {
+                // No single parent contains the others (cross-list region).
+                // Reject rather than hand mixed parents to Roslyn.
+                throw new RefactoringException(
+                    ErrorCodes.InvalidRegion,
+                    "Selected statements are not within the same statement list.");
+            }
+        }
+
+        if (statements.Count == 0 && containedStatements.Count == 1)
+            statements = containedStatements;
+
+        DataFlowAnalysis? dataFlowAnalysis;
+
+        if (statements.Count > 0)
+        {
+            // Get first and last statement for analysis (first==last for a
+            // single-statement / embedded-statement region).
+            var firstStatement = statements.First();
+            var lastStatement = statements.Last();
+            dataFlowAnalysis = semanticModel.AnalyzeDataFlow(firstStatement, lastStatement);
+        }
+        else if (containedStatements.Count == 0)
+        {
+            // Expression-bodied fallback (#932): region has no StatementSyntax
+            // (e.g. `int ExprBody() => x + 2;` / `int Prop => x;`). Collect
+            // every ArrowExpressionClauseSyntax.Expression fully contained in
+            // the region, then AnalyzeDataFlow(ExpressionSyntax) only when
+            // exactly one matches. Multiple arrows (ambiguous multi-member
+            // span) → InvalidRegion. Do not invent covering-span / intersection.
+            var arrowExpressions = root.DescendantNodes()
+                .OfType<ArrowExpressionClauseSyntax>()
+                .Select(clause => clause.Expression)
+                .Where(expression => span.Contains(expression.Span))
+                .ToList();
+
+            if (arrowExpressions.Count > 1)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.InvalidRegion,
+                    "Ambiguous region: multiple expression-bodied members (arrow expressions) are fully contained. Narrow the region to a single arrow expression.");
+            }
+
+            if (arrowExpressions.Count == 1)
+            {
+                dataFlowAnalysis = semanticModel.AnalyzeDataFlow(arrowExpressions[0]);
+            }
+            else
+            {
+                // EqualsValueClause initializer fallback (#933): no statements
+                // and no arrow expressions (field/const/static/local initializer
+                // line, or column-trimmed local Value). Prefer exactly one
+                // EqualsValueClause.Value fully contained in the region.
+                // Exclude ParameterSyntax defaults (e.g. lambda `(int x = 1) =>`)
+                // so a single declaration initializer is not rejected as multi.
+                // Multiple Values (ambiguous) or zero → InvalidRegion.
+                var initializerValues = root.DescendantNodes()
+                    .OfType<EqualsValueClauseSyntax>()
+                    .Where(clause => clause.Parent is not ParameterSyntax)
+                    .Select(clause => clause.Value)
+                    .Where(value => span.Contains(value.Span))
+                    .ToList();
+
+                if (initializerValues.Count == 0)
+                {
+                    throw new RefactoringException(
+                        ErrorCodes.InvalidRegion,
+                        "No statements found in the specified region.");
+                }
+
+                if (initializerValues.Count > 1)
+                {
+                    throw new RefactoringException(
+                        ErrorCodes.InvalidRegion,
+                        "Ambiguous region: multiple EqualsValueClause initializer values are fully contained. Narrow the region to a single initializer expression.");
+                }
+
+                dataFlowAnalysis = semanticModel.AnalyzeDataFlow(initializerValues[0]);
+            }
+        }
+        else
+        {
             throw new RefactoringException(ErrorCodes.InvalidRegion, "No statements found in the specified region.");
-
-        var firstStatement = statements.First();
-        var lastStatement = statements.Last();
-
-        var dataFlowAnalysis = semanticModel.AnalyzeDataFlow(firstStatement, lastStatement);
+        }
 
         if (dataFlowAnalysis == null || !dataFlowAnalysis.Succeeded)
             throw new RefactoringException(ErrorCodes.InvalidRegion, "Data flow analysis failed for the specified region.");
@@ -100,4 +206,16 @@ public sealed class AnalyzeDataFlowOperation : QueryOperationBase<AnalyzeDataFlo
 
         return QueryResult<AnalyzeDataFlowResult>.Succeeded(operationId, result);
     }
+
+    /// <summary>
+    /// Thin forwarder to <see cref="SyntaxLineHelpers.BuildRegionSpan"/>.
+    /// Existing unit tests call this operation type.
+    /// </summary>
+    internal static TextSpan BuildRegionSpan(SourceText text, AnalyzeDataFlowParams @params) =>
+        SyntaxLineHelpers.BuildRegionSpan(
+            text,
+            @params.StartLine,
+            @params.EndLine,
+            @params.StartColumn,
+            @params.EndColumn);
 }

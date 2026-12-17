@@ -8,6 +8,8 @@ using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Utilities;
+using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Refactoring.Signature;
@@ -15,6 +17,10 @@ namespace RoslynMcp.Core.Refactoring.Signature;
 /// <summary>
 /// Removes a named parameter from a method and updates call sites, overrides,
 /// and interface implementations.
+/// Optional <c>allFiles</c> walks every C# document (or the optional single
+/// <c>sourceFile</c>) and removes the named parameter from every eligible method,
+/// ordinary constructor, and local function (not primary constructors),
+/// skipping ineligible hosts rather than throwing.
 /// </summary>
 public sealed class RemoveParameterOperation : RefactoringOperationBase<RemoveParameterParams>
 {
@@ -34,22 +40,37 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
     /// </summary>
     internal static void Validate(RemoveParameterParams @params)
     {
+        if (string.IsNullOrWhiteSpace(@params.ParameterName))
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "parameterName is required.");
+
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.MethodName) ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with methodName, line, or column.");
+            }
+
+            // Optional sourceFile still must be an absolute .cs path when set
+            // (AddParameter / ChangeSignature allFiles / Copilot).
+            if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+                SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
         if (string.IsNullOrWhiteSpace(@params.MethodName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "methodName is required.");
 
-        if (string.IsNullOrWhiteSpace(@params.ParameterName))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "parameterName is required.");
+        SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
-
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
-
-        if (!File.Exists(@params.SourceFile))
+        if (!File.Exists(@params.SourceFile!))
             throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
 
         if (@params.Line.HasValue && @params.Line.Value < 1)
@@ -59,32 +80,6 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "Column number must be >= 1.");
     }
 
-    /// <summary>
-    /// Rejects documents that cannot receive source edits.
-    /// </summary>
-    internal static void ValidateDocumentIsEditable(Document document, Microsoft.CodeAnalysis.Workspace workspace)
-    {
-        if (document is SourceGeneratedDocument)
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (source-generated).");
-        }
-
-        if (string.IsNullOrWhiteSpace(document.FilePath) || !File.Exists(document.FilePath))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable.");
-        }
-
-        if (!workspace.CanApplyChange(ApplyChangesKind.ChangeDocument))
-        {
-            throw new RefactoringException(
-                ErrorCodes.DocumentNotEditable,
-                $"Document '{document.Name}' is not editable (workspace cannot apply changes).");
-        }
-    }
 
     /// <inheritdoc />
     protected override async Task<RefactoringResult> ExecuteCoreAsync(
@@ -92,25 +87,42 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         RemoveParameterParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
-        ValidateDocumentIsEditable(document, Context.Workspace);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var sourceFile = @params.SourceFile!;
+        var methodName = @params.MethodName!;
+
+        var document = GetDocumentOrThrow(sourceFile);
+        DocumentEditableHelpers.ValidateDocumentIsEditable(document, Context.Workspace);
 
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
         if (root == null || semanticModel == null)
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
-        var methodDecl = FindMethodDeclaration(root, @params);
-        var methodSymbol = semanticModel.GetDeclaredSymbol(methodDecl, cancellationToken)
+        var methodDecl = FindParameterHostDeclaration(root, methodName, @params.Line, @params.Column);
+        var methodSymbol = GetDeclaredParameterHostSymbol(semanticModel, methodDecl, cancellationToken)
             ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not resolve method symbol.");
+
+        var targetParameterList = GetRewrittenParameterList(methodDecl);
+        if (targetParameterList != null && ContainsPreprocessorDirectives(targetParameterList))
+        {
+            throw new RefactoringException(
+                ErrorCodes.CompilationError,
+                $"Method '{methodName}' parameter list contains preprocessor directives and cannot be safely rewritten by remove_parameter.");
+        }
 
         var parameter = FindParameter(methodSymbol, @params.ParameterName);
         var removeIndex = parameter.Ordinal;
 
-        var relatedMethods = await GetRelatedMethodsAsync(
+        var solution = document.Project.Solution;
+
+        var relatedMethods = await SignatureOverrideHelpers.GetRelatedMethodsAsync(
             methodSymbol,
             @params.UpdateOverrides,
             @params.UpdateImplementations,
+            solution,
             cancellationToken);
 
         var namesAtIndex = relatedMethods
@@ -118,15 +130,22 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             .Select(m => m.Parameters[removeIndex].Name)
             .ToHashSet(StringComparer.Ordinal);
 
-        var declarationTargets = await CollectDeclarationTargetsAsync(relatedMethods, cancellationToken);
+        var declarationTargets = await CollectDeclarationTargetsAsync(relatedMethods, solution, cancellationToken);
         foreach (var target in declarationTargets)
-            ValidateDocumentIsEditable(target.Document, Context.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(target.Document, Context.Workspace);
 
-        var callSites = await CollectCallSitesAsync(relatedMethods, cancellationToken);
+        var callSites = await CollectCallSitesAsync(relatedMethods, solution, cancellationToken);
         foreach (var callSite in callSites)
-            ValidateDocumentIsEditable(callSite.Document, Context.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(callSite.Document, Context.Workspace);
 
-        var bodyUsages = await CollectBodyUsagesAsync(relatedMethods, removeIndex, cancellationToken);
+        if (await RewrittenListsContainPreprocessorDirectivesAsync(declarationTargets, callSites, cancellationToken))
+        {
+            throw new RefactoringException(
+                ErrorCodes.CompilationError,
+                $"Method '{methodName}' cannot be safely rewritten by remove_parameter because a parameter list or call-site argument list contains preprocessor directives.");
+        }
+
+        var bodyUsages = await CollectBodyUsagesAsync(relatedMethods, removeIndex, solution, cancellationToken);
         if (bodyUsages.Count > 0 && !@params.Force)
         {
             throw new RefactoringException(
@@ -147,8 +166,13 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 $"Parameter '{@params.ParameterName}' is used in the method body in a way that cannot be replaced without leaving the solution uncompilable.");
         }
 
+        if (TryGetCallerArgumentExpressionConflict(relatedMethods, removeIndex, @params.ParameterName, out var caeMessage))
+        {
+            throw new RefactoringException(ErrorCodes.CompilationError, caeMessage);
+        }
+
         foreach (var usage in bodyUsages)
-            ValidateDocumentIsEditable(usage.Document, Context.Workspace);
+            DocumentEditableHelpers.ValidateDocumentIsEditable(usage.Document, Context.Workspace);
 
         var newSolution = await ApplyChangesAsync(
             document,
@@ -160,7 +184,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             namesAtIndex,
             cancellationToken);
 
-        await EnsureNoNewCompilationErrorsAsync(document.Project.Solution, newSolution, cancellationToken);
+        await EnsureNoNewCompilationErrorsAsync(solution, newSolution, cancellationToken);
 
         if (@params.Preview)
         {
@@ -185,7 +209,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.MethodName,
+                Name = methodName,
                 FullyQualifiedName = methodSymbol.ToDisplayString(),
                 Kind = Contracts.Enums.SymbolKind.Method
             },
@@ -193,35 +217,553 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             0);
     }
 
-    internal static MethodDeclarationSyntax FindMethodDeclaration(SyntaxNode root, RemoveParameterParams @params)
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>AddParameterOperation.ExecuteAllFilesAsync</c>)
+    /// and removes <paramref name="params"/>.ParameterName from every eligible
+    /// method, ordinary constructor, and local function (not primary constructors).
+    /// Optional <c>sourceFile</c> limits
+    /// via <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Linked multi-project views of
+    /// the same path are skipped rather than coalescing (same contract as
+    /// <c>SafeDeleteOperation.ExecuteAllFilesAsync</c> / add_parameter allFiles);
+    /// a candidate is also skipped when any related declaration, call site, or
+    /// body usage lives on a multi-view path. Methods that lack the parameter,
+    /// fail existing single-site validation, uneditable / source-generated docs,
+    /// and otherwise inapplicable methods are skipped rather than failing the
+    /// walk. Deterministic <c>SpanStart</c> order within a file. The document-group
+    /// walk repeats until a full pass makes no progress so cross-file call-site
+    /// rewrites can unlock previously skipped methods (Codex). When every file
+    /// is a no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        RemoveParameterParams @params,
+        CancellationToken cancellationToken)
     {
-        var methods = root.DescendantNodes()
-            .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.Text == @params.MethodName)
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+        var linkedPathCounts = AllFilesDocumentHelpers.BuildLinkedPathCounts(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var documentGroups = AllFilesDocumentHelpers.GroupByLinkedPath(allDocuments);
+
+        var changedCountByDoc = new Dictionary<DocumentId, int>();
+
+        // Repeat until a full document-group pass makes no progress so that
+        // call-site rewrites in later files can unlock earlier methods that were
+        // skipped for body usages (Codex).
+        bool madeProgress;
+        do
+        {
+            madeProgress = false;
+
+            foreach (var linkedDocuments in documentGroups)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (linkedDocuments.Count > 1)
+                    continue;
+
+                var primary = linkedDocuments.FirstOrDefault(d =>
+                    d is not SourceGeneratedDocument &&
+                    DocumentEditableHelpers.IsDocumentEditable(d, Context.Workspace));
+                if (primary == null)
+                    continue;
+
+                while (true)
+                {
+                    var currentDocument = currentSolution.GetDocument(primary.Id);
+                    if (currentDocument == null ||
+                        currentDocument is SourceGeneratedDocument ||
+                        !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    {
+                        break;
+                    }
+
+                    var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                    var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                    if (root == null || semanticModel == null)
+                        break;
+
+                    Solution? updated = null;
+                    foreach (var host in CollectAllFilesParameterHosts(root))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        try
+                        {
+                            updated = await TryRemoveOneAsync(
+                                currentDocument,
+                                semanticModel,
+                                host,
+                                @params,
+                                linkedPathCounts,
+                                cancellationToken);
+                        }
+                        catch (RefactoringException)
+                        {
+                            updated = null;
+                        }
+
+                        if (updated != null)
+                            break;
+                    }
+
+                    if (updated == null)
+                        break;
+
+                    var beforeSolution = currentSolution;
+                    currentSolution = await AllFilesDocumentHelpers.CoalesceLinkedDocumentTextAsync(
+                        beforeSolution,
+                        updated,
+                        Context.Workspace,
+                        cancellationToken);
+
+                    changedCountByDoc[primary.Id] =
+                        changedCountByDoc.GetValueOrDefault(primary.Id) + 1;
+                    madeProgress = true;
+                }
+            }
+        } while (madeProgress);
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+        var previewedPaths = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var pathKey = PathResolver.GetPathComparisonKey(originalDocument.FilePath!);
+                if (!previewedPaths.Add(pathKey))
+                    continue;
+
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var changedCount = changedCountByDoc.GetValueOrDefault(document.Id);
+                if (changedCount == 0)
+                {
+                    foreach (var linkedId in documentsToCompare
+                        .Where(d => d.FilePath != null &&
+                                    PathResolver.GetPathComparisonKey(d.FilePath!) == pathKey)
+                        .Select(d => d.Id))
+                    {
+                        changedCount = Math.Max(changedCount, changedCountByDoc.GetValueOrDefault(linkedId));
+                    }
+                }
+
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = changedCount > 0
+                        ? BuildAllFilesDescription(changedCount)
+                        : "Update related declarations and call sites",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that removed
+    /// <paramref name="changedCount"/> parameters.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int changedCount) =>
+        changedCount == 1
+            ? "Remove parameter"
+            : $"Remove {changedCount} parameters";
+
+    /// <summary>
+    /// True when removing the parameter at <paramref name="removeIndex"/> would
+    /// collide with another method of the same name in the containing type
+    /// (same arity + bound types) (ChangeSignature / Codex). Thin wrapper over
+    /// <see cref="SiblingOverloadCollisionHelpers.WouldCollideWithSiblingAfterRemove"/>.
+    /// </summary>
+    internal static bool WouldCollideWithSibling(IMethodSymbol method, int removeIndex) =>
+        SiblingOverloadCollisionHelpers.WouldCollideWithSiblingAfterRemove(method, removeIndex);
+
+    /// <summary>
+    /// Methods, ordinary constructors, and local functions in
+    /// deterministic <c>SpanStart</c> then <c>Span.Length</c> order.
+    /// Primary constructors are not included; those are #3607 / a
+    /// follow-up to this allFiles walk (#3608).
+    /// </summary>
+    internal static IReadOnlyList<SyntaxNode> CollectAllFilesParameterHosts(SyntaxNode root) =>
+        root.DescendantNodes()
+            .Where(node => node is MethodDeclarationSyntax
+                or ConstructorDeclarationSyntax
+                or LocalFunctionStatementSyntax)
+            .OrderBy(node => node.SpanStart)
+            .ThenBy(node => node.Span.Length)
             .ToList();
 
-        if (methods.Count == 0)
+    /// <summary>
+    /// allFiles eligibility for a method, constructor, or local function.
+    /// Methods keep the shared <see cref="AllFilesMethodEligibilityHelpers"/>
+    /// gates. Constructors and local functions use the symbol-level
+    /// subset (partial / extern / override / interface). #3608
+    /// </summary>
+    internal static bool IsEligibleAllFilesHost(IMethodSymbol method, SyntaxNode host)
+    {
+        if (host is MethodDeclarationSyntax methodDecl)
+            return AllFilesMethodEligibilityHelpers.IsEligibleForAllFiles(method, methodDecl);
+
+        if (host is not (ConstructorDeclarationSyntax or LocalFunctionStatementSyntax))
+            return false;
+
+        if (method.IsExtern || method.IsOverride)
+            return false;
+
+        if (method.PartialDefinitionPart != null || method.PartialImplementationPart != null)
+            return false;
+
+        if (method.ContainingType?.TypeKind == TypeKind.Interface)
+            return false;
+
+        if (!method.ExplicitInterfaceImplementations.IsDefaultOrEmpty &&
+            method.ExplicitInterfaceImplementations.Length > 0)
+        {
+            return false;
+        }
+
+        return !AllFilesMethodEligibilityHelpers.ImplementsAnyInterfaceMember(method);
+    }
+
+    private async Task<Solution?> TryRemoveOneAsync(
+        Document document,
+        SemanticModel semanticModel,
+        SyntaxNode host,
+        RemoveParameterParams @params,
+        IReadOnlyDictionary<string, int> linkedPathCounts,
+        CancellationToken cancellationToken)
+    {
+        var methodSymbol = semanticModel.GetDeclaredSymbol(host, cancellationToken) as IMethodSymbol;
+        if (methodSymbol == null)
+            return null;
+
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        if (!IsEligibleAllFilesHost(methodSymbol, host))
+            return null;
+
+        var normalizedName = SyntaxIdentifierValidation.NormalizeIdentifier(@params.ParameterName);
+        var parameter = methodSymbol.Parameters.FirstOrDefault(p => p.Name == normalizedName);
+        if (parameter == null)
+            return null;
+
+        var removeIndex = parameter.Ordinal;
+
+        if (GetRewrittenParameterList(host) is not ParameterListSyntax parameterList ||
+            ParameterListContainsPreprocessorDirectives(parameterList))
+        {
+            return null;
+        }
+
+        if (WouldCollideWithSibling(methodSymbol, removeIndex))
+            return null;
+
+        // Use the document's solution (allFiles currentSolution), not Context.Solution,
+        // so DeclaringSyntaxReferences resolve after prior bulk rewrites (AddParameter peer).
+        var solution = document.Project.Solution;
+
+        // Base virtual/abstract still eligible under IsOverride==false, but
+        // rewriting it while derived overrides keep the old signature breaks
+        // the hierarchy when bulk does not cascade (AddParameter / Codex).
+        var overrides = await SymbolFinder.FindOverridesAsync(
+            methodSymbol, solution, cancellationToken: cancellationToken);
+        if (overrides.Any())
+            return null;
+
+        var relatedMethods = await SignatureOverrideHelpers.GetRelatedMethodsAsync(
+            methodSymbol,
+            @params.UpdateOverrides,
+            @params.UpdateImplementations,
+            solution,
+            cancellationToken);
+
+        var namesAtIndex = relatedMethods
+            .Where(m => m.Parameters.Length > removeIndex)
+            .Select(m => m.Parameters[removeIndex].Name)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var declarationTargets = await CollectDeclarationTargetsAsync(relatedMethods, solution, cancellationToken);
+        foreach (var target in declarationTargets)
+        {
+            if (!DocumentEditableHelpers.IsDocumentEditable(target.Document, Context.Workspace))
+                return null;
+            if (AllFilesDocumentHelpers.DocumentPathHasLinkedMultiView(target.Document, linkedPathCounts))
+                return null;
+        }
+
+        var callSites = await CollectCallSitesAsync(relatedMethods, solution, cancellationToken);
+        foreach (var callSite in callSites)
+        {
+            if (!DocumentEditableHelpers.IsDocumentEditable(callSite.Document, Context.Workspace))
+                return null;
+            if (AllFilesDocumentHelpers.DocumentPathHasLinkedMultiView(callSite.Document, linkedPathCounts))
+                return null;
+        }
+
+        if (await RewrittenListsContainPreprocessorDirectivesAsync(declarationTargets, callSites, cancellationToken))
+            return null;
+
+        var bodyUsages = await CollectBodyUsagesAsync(relatedMethods, removeIndex, solution, cancellationToken);
+        if (bodyUsages.Count > 0 && !@params.Force)
+            return null;
+
+        if (bodyUsages.Any(u => !u.CanReplaceWithDefault))
+            return null;
+
+        if (TryGetCallerArgumentExpressionConflict(relatedMethods, removeIndex, @params.ParameterName, out _))
+            return null;
+
+        foreach (var usage in bodyUsages)
+        {
+            if (!DocumentEditableHelpers.IsDocumentEditable(usage.Document, Context.Workspace))
+                return null;
+            if (AllFilesDocumentHelpers.DocumentPathHasLinkedMultiView(usage.Document, linkedPathCounts))
+                return null;
+        }
+
+        var beforeText = await document.GetTextAsync(cancellationToken);
+        var newSolution = await ApplyChangesAsync(
+            document,
+            declarationTargets,
+            callSites,
+            bodyUsages,
+            methodSymbol.Parameters.ToList(),
+            removeIndex,
+            namesAtIndex,
+            cancellationToken);
+
+        try
+        {
+            await EnsureNoNewCompilationErrorsAsync(solution, newSolution, cancellationToken);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        var afterDocument = newSolution.GetDocument(document.Id);
+        if (afterDocument == null)
+            return null;
+
+        var afterText = await afterDocument.GetTextAsync(cancellationToken);
+        if (beforeText.ContentEquals(afterText))
+        {
+            var anyDiff = false;
+            foreach (var project in newSolution.Projects)
+            {
+                foreach (var doc in project.Documents)
+                {
+                    var originalDoc = solution.GetDocument(doc.Id);
+                    if (originalDoc == null)
+                        continue;
+                    var before = await originalDoc.GetTextAsync(cancellationToken);
+                    var after = await doc.GetTextAsync(cancellationToken);
+                    if (!before.ContentEquals(after))
+                    {
+                        anyDiff = true;
+                        break;
+                    }
+                }
+
+                if (anyDiff)
+                    break;
+            }
+
+            if (!anyDiff)
+                return null;
+        }
+
+        return newSolution;
+    }
+
+    /// <summary>
+    /// True when <paramref name="list"/> (a parameter list or argument list)
+    /// carries any preprocessor directive in its trivia, including
+    /// <c>#if</c>, <c>#region</c>, <c>#pragma</c>, and <c>#nullable</c>.
+    /// Removing a parameter would leave the directive mid-line (CS1040 /
+    /// CS1028). Accepts <see cref="BaseParameterListSyntax"/> and
+    /// <see cref="BaseArgumentListSyntax"/> so the same gate can cover
+    /// constructor / local-function hosts and their call sites.
+    /// </summary>
+    internal static bool ContainsPreprocessorDirectives(SyntaxNode list)
+    {
+        if (list.ContainsDirectives)
+            return true;
+
+        foreach (var trivia in list.DescendantTrivia(descendIntoTrivia: true))
+        {
+            if (trivia.IsDirective)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <inheritdoc cref="ContainsPreprocessorDirectives(SyntaxNode)"/>
+    internal static bool ParameterListContainsPreprocessorDirectives(ParameterListSyntax parameterList) =>
+        ContainsPreprocessorDirectives(parameterList);
+
+    private static async Task<bool> RewrittenListsContainPreprocessorDirectivesAsync(
+        IReadOnlyList<DeclarationTarget> declarations,
+        IReadOnlyList<CallSite> callSites,
+        CancellationToken cancellationToken)
+    {
+        foreach (var target in declarations)
+        {
+            var root = await target.Document.GetSyntaxRootAsync(cancellationToken);
+            if (root == null)
+                continue;
+
+            var declaration = root.DescendantNodes().FirstOrDefault(node => node.Span == target.Span);
+            var list = GetRewrittenParameterList(declaration);
+            if (list != null && ContainsPreprocessorDirectives(list))
+                return true;
+        }
+
+        foreach (var callSite in callSites)
+        {
+            var root = await callSite.Document.GetSyntaxRootAsync(cancellationToken);
+            if (root == null)
+                continue;
+
+            var invocation = root.DescendantNodes()
+                .FirstOrDefault(node => node.Span == callSite.Span);
+            var list = GetRewrittenArgumentList(invocation);
+            if (list != null && ContainsPreprocessorDirectives(list))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static SyntaxNode? GetRewrittenParameterList(SyntaxNode? declaration) => declaration switch
+    {
+        BaseMethodDeclarationSyntax method => method.ParameterList,
+        LocalFunctionStatementSyntax local => local.ParameterList,
+        TypeDeclarationSyntax { ParameterList: { } list } => list,
+        _ => null
+    };
+
+    private static SyntaxNode? GetRewrittenArgumentList(SyntaxNode? call) => call switch
+    {
+        InvocationExpressionSyntax invocation => invocation.ArgumentList,
+        BaseObjectCreationExpressionSyntax creation => creation.ArgumentList,
+        ConstructorInitializerSyntax initializer => initializer.ArgumentList,
+        PrimaryConstructorBaseTypeSyntax primaryBase => primaryBase.ArgumentList,
+        _ => null
+    };
+
+    /// <summary>
+    /// Finds a method, constructor, or local function by
+    /// <paramref name="methodName"/> (plus optional line / column), using the
+    /// same disambiguation rules as <see cref="FindMethodHelpers.FindMethodDeclaration"/>.
+    /// Constructors match the type identifier; local functions match their
+    /// declaration name. #3578
+    /// </summary>
+    internal static SyntaxNode FindParameterHostDeclaration(
+        SyntaxNode root,
+        string methodName,
+        int? line,
+        int? column)
+    {
+        var requested = SyntaxIdentifierValidation.NormalizeIdentifier(methodName);
+        var hosts = root.DescendantNodes()
+            .Where(n => ParameterHostName(n) == requested)
+            .ToList();
+
+        if (hosts.Count == 0)
         {
             throw new RefactoringException(
                 ErrorCodes.MethodNotFound,
-                $"Method '{@params.MethodName}' not found.");
+                $"Method '{methodName}' not found.");
         }
 
-        if (methods.Count == 1 && !@params.Line.HasValue && !@params.Column.HasValue)
-            return methods[0];
-
-        IEnumerable<MethodDeclarationSyntax> filtered = methods;
-        if (@params.Line.HasValue)
+        if (hosts.Count > 1 && !line.HasValue)
         {
-            filtered = filtered.Where(m =>
-                m.GetLocation().GetLineSpan().StartLinePosition.Line + 1 == @params.Line.Value);
+            var lines = hosts.Select(SyntaxLineHelpers.StartLine).ToList();
+            throw new RefactoringException(
+                ErrorCodes.SymbolAmbiguous,
+                $"Multiple methods named '{methodName}' found. Provide line number. Options: {string.Join(", ", lines)}");
         }
 
-        if (@params.Column.HasValue)
+        if (column.HasValue)
         {
-            filtered = filtered.Where(m =>
-                m.GetLocation().GetLineSpan().StartLinePosition.Character + 1 == @params.Column.Value);
+            var covering = hosts
+                .Where(h => HostCoversColumn(h, line ?? SyntaxLineHelpers.StartLine(h), column.Value))
+                .OrderBy(h => IdentifierCoversColumn(h, line ?? SyntaxLineHelpers.StartLine(h), column.Value) ? 0 : 1)
+                .ThenBy(h => h.Span.Length)
+                .FirstOrDefault();
+            if (covering == null)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MethodNotFound,
+                    line.HasValue
+                        ? $"Method '{methodName}' not found at line {line}."
+                        : $"Method '{methodName}' not found.");
+            }
+
+            return covering;
         }
+
+        if (hosts.Count == 1 && !line.HasValue)
+            return hosts[0];
+
+        IEnumerable<SyntaxNode> filtered = hosts;
+        if (line.HasValue)
+            filtered = filtered.Where(h => SyntaxLineHelpers.StartLine(h) == line.Value);
 
         var matches = filtered.ToList();
         if (matches.Count == 1)
@@ -231,22 +773,143 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         {
             throw new RefactoringException(
                 ErrorCodes.MethodNotFound,
-                @params.Line.HasValue
-                    ? $"Method '{@params.MethodName}' not found at line {@params.Line}."
-                    : $"Method '{@params.MethodName}' not found.");
+                line.HasValue
+                    ? $"Method '{methodName}' not found at line {line}."
+                    : $"Method '{methodName}' not found.");
         }
 
-        var lines = matches
-            .Select(m => m.GetLocation().GetLineSpan().StartLinePosition.Line + 1)
-            .ToList();
+        var optionLines = matches.Select(SyntaxLineHelpers.StartLine).ToList();
         throw new RefactoringException(
             ErrorCodes.SymbolAmbiguous,
-            $"Multiple methods named '{@params.MethodName}' found. Provide line number. Options: {string.Join(", ", lines)}");
+            $"Multiple methods named '{methodName}' found. Provide line number. Options: {string.Join(", ", optionLines)}");
+    }
+
+    internal static bool IsParameterHostDeclaration(SyntaxNode node) =>
+        node is MethodDeclarationSyntax or ConstructorDeclarationSyntax or LocalFunctionStatementSyntax
+            or TypeDeclarationSyntax { ParameterList: not null };
+
+    /// <summary>
+    /// Logical host name (<c>Identifier.ValueText</c>) so methodName
+    /// "class" matches <c>void @class()</c> (#3605).
+    /// </summary>
+    private static string? ParameterHostName(SyntaxNode node) => node switch
+    {
+        MethodDeclarationSyntax method => method.Identifier.ValueText,
+        ConstructorDeclarationSyntax constructor => constructor.Identifier.ValueText,
+        LocalFunctionStatementSyntax local => local.Identifier.ValueText,
+        TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier.ValueText,
+        _ => null
+    };
+
+    private static SyntaxToken ParameterHostIdentifier(SyntaxNode node) => node switch
+    {
+        MethodDeclarationSyntax method => method.Identifier,
+        ConstructorDeclarationSyntax constructor => constructor.Identifier,
+        LocalFunctionStatementSyntax local => local.Identifier,
+        TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier,
+        _ => default
+    };
+
+    private static bool HostCoversColumn(SyntaxNode host, int line, int column) =>
+        IdentifierCoversColumn(host, line, column) ||
+        SpanCoverage.SpanCoversColumn(host.GetLocation().GetLineSpan(), line, column);
+
+    private static bool IdentifierCoversColumn(SyntaxNode host, int line, int column)
+    {
+        var identifier = ParameterHostIdentifier(host);
+        return identifier != default &&
+               SpanCoverage.SpanCoversColumn(identifier.GetLocation().GetLineSpan(), line, column);
+    }
+
+    private static bool IsParameterHostDeclarationName(SyntaxNode node, TextSpan referenceSpan) =>
+        node.AncestorsAndSelf().Any(candidate => candidate switch
+        {
+            MethodDeclarationSyntax method => method.Identifier.Span.IntersectsWith(referenceSpan),
+            ConstructorDeclarationSyntax constructor => constructor.Identifier.Span.IntersectsWith(referenceSpan),
+            LocalFunctionStatementSyntax local => local.Identifier.Span.IntersectsWith(referenceSpan),
+            TypeDeclarationSyntax { ParameterList: not null } type => type.Identifier.Span.IntersectsWith(referenceSpan),
+            _ => false
+        });
+
+    private static SyntaxNode? GetBody(SyntaxNode declaration) => declaration switch
+    {
+        MethodDeclarationSyntax method => (SyntaxNode?)method.Body ?? method.ExpressionBody,
+        ConstructorDeclarationSyntax constructor => (SyntaxNode?)constructor.Body ?? constructor.ExpressionBody,
+        LocalFunctionStatementSyntax local => (SyntaxNode?)local.Body ?? local.ExpressionBody,
+        // Primary-constructor captures live in the type body, not a ctor block (#3607).
+        TypeDeclarationSyntax { ParameterList: not null } type => type,
+        _ => null
+    };
+
+    private static bool IsPrimaryConstructor(IMethodSymbol method) =>
+        method.MethodKind == MethodKind.Constructor &&
+        method.DeclaringSyntaxReferences.Any(reference =>
+            reference.GetSyntax() is TypeDeclarationSyntax { ParameterList: not null });
+
+    /// <summary>
+    /// Syntax references to search for primary-constructor captures.
+    /// All partial type parts are included; DeclaringSyntaxReferences on
+    /// the constructor is only the part with the <c>ParameterList</c> (#3607).
+    /// </summary>
+    private static IEnumerable<SyntaxReference> GetBodyUsageSyntaxReferences(IMethodSymbol method)
+    {
+        if (IsPrimaryConstructor(method) && method.ContainingType != null)
+            return method.ContainingType.DeclaringSyntaxReferences;
+
+        return method.DeclaringSyntaxReferences;
+    }
+
+    private static SyntaxNode? GetBodyUsageRoot(IMethodSymbol method, SyntaxNode syntax)
+    {
+        if (IsPrimaryConstructor(method) && syntax is TypeDeclarationSyntax type)
+            return type;
+
+        if (!IsParameterHostDeclaration(syntax))
+            return null;
+
+        return GetBody(syntax);
+    }
+
+    /// <summary>
+    /// The method, constructor, local function, or primary constructor
+    /// declared by <paramref name="host"/>. A primary constructor is the
+    /// <see cref="IMethodSymbol"/> that contains the type's
+    /// <c>ParameterList</c> parameters (#3607).
+    /// </summary>
+    internal static IMethodSymbol? GetDeclaredParameterHostSymbol(
+        SemanticModel semanticModel,
+        SyntaxNode host,
+        CancellationToken cancellationToken)
+    {
+        if (host is TypeDeclarationSyntax { ParameterList: { } parameterList } type)
+        {
+            foreach (var parameter in parameterList.Parameters)
+            {
+                if (semanticModel.GetDeclaredSymbol(parameter, cancellationToken) is IParameterSymbol
+                    {
+                        ContainingSymbol: IMethodSymbol method
+                    })
+                {
+                    return method;
+                }
+            }
+
+            if (semanticModel.GetDeclaredSymbol(type, cancellationToken) is INamedTypeSymbol named)
+            {
+                return named.InstanceConstructors.FirstOrDefault(constructor =>
+                    constructor.DeclaringSyntaxReferences.Any(reference =>
+                        reference.GetSyntax() is TypeDeclarationSyntax));
+            }
+
+            return null;
+        }
+
+        return semanticModel.GetDeclaredSymbol(host, cancellationToken) as IMethodSymbol;
     }
 
     internal static IParameterSymbol FindParameter(IMethodSymbol method, string name)
     {
-        var normalized = NormalizeIdentifier(name);
+        var normalized = SyntaxIdentifierValidation.NormalizeIdentifier(name);
         var parameter = method.Parameters.FirstOrDefault(p => p.Name == normalized);
         if (parameter != null)
             return parameter;
@@ -259,73 +922,10 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 : $"Parameter '{name}' not found on method '{method.Name}'. Available: {available}");
     }
 
-    private async Task<List<IMethodSymbol>> GetRelatedMethodsAsync(
-        IMethodSymbol method,
-        bool updateOverrides,
-        bool updateImplementations,
-        CancellationToken cancellationToken)
-    {
-        var results = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default) { method };
 
-        if (updateOverrides)
-        {
-            var current = method;
-            while (current.OverriddenMethod != null)
-            {
-                results.Add(current.OverriddenMethod);
-                current = current.OverriddenMethod;
-            }
-
-            foreach (var symbol in results.ToList())
-            {
-                var overrides = await SymbolFinder.FindOverridesAsync(
-                    symbol, Context.Solution, cancellationToken: cancellationToken);
-                foreach (var ov in overrides.OfType<IMethodSymbol>())
-                    results.Add(ov);
-            }
-        }
-
-        if (updateImplementations)
-        {
-            foreach (var candidate in results.ToList())
-            {
-                if (candidate.ContainingType.TypeKind == TypeKind.Interface)
-                {
-                    var implementations = await SymbolFinder.FindImplementationsAsync(
-                        candidate, Context.Solution, cancellationToken: cancellationToken);
-                    foreach (var impl in implementations.OfType<IMethodSymbol>())
-                        results.Add(impl);
-                    continue;
-                }
-
-                foreach (var iface in candidate.ContainingType.AllInterfaces)
-                {
-                    foreach (var ifaceMethod in iface.GetMembers(candidate.Name).OfType<IMethodSymbol>())
-                    {
-                        var impl = candidate.ContainingType.FindImplementationForInterfaceMember(ifaceMethod);
-                        if (impl is not IMethodSymbol implMethod ||
-                            !ShareOverrideRoot(implMethod, candidate))
-                        {
-                            continue;
-                        }
-
-                        results.Add(ifaceMethod);
-                        var otherImpls = await SymbolFinder.FindImplementationsAsync(
-                            ifaceMethod,
-                            Context.Solution,
-                            cancellationToken: cancellationToken);
-                        foreach (var other in otherImpls.OfType<IMethodSymbol>())
-                            results.Add(other);
-                    }
-                }
-            }
-        }
-
-        return results.Where(HasSourceDeclaration).ToList();
-    }
-
-    private async Task<List<DeclarationTarget>> CollectDeclarationTargetsAsync(
+    private static async Task<List<DeclarationTarget>> CollectDeclarationTargetsAsync(
         IReadOnlyList<IMethodSymbol> methods,
+        Solution solution,
         CancellationToken cancellationToken)
     {
         var targets = new List<DeclarationTarget>();
@@ -334,14 +934,17 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         {
             foreach (var syntaxRef in method.DeclaringSyntaxReferences)
             {
-                if (await syntaxRef.GetSyntaxAsync(cancellationToken) is not MethodDeclarationSyntax declaration)
+                var syntax = await syntaxRef.GetSyntaxAsync(cancellationToken);
+                if (!IsParameterHostDeclaration(syntax))
                 {
                     throw new RefactoringException(
                         ErrorCodes.InvalidSelection,
                         $"Method '{method.Name}' is an unsupported target for remove_parameter.");
                 }
 
-                var document = Context.Solution.GetDocument(syntaxRef.SyntaxTree)
+                var declaration = syntax;
+
+                var document = solution.GetDocument(syntaxRef.SyntaxTree)
                     ?? throw new RefactoringException(
                         ErrorCodes.DocumentNotEditable,
                         $"Could not locate the document for method '{method.Name}'.");
@@ -360,8 +963,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         return targets;
     }
 
-    private async Task<List<CallSite>> CollectCallSitesAsync(
+    private static async Task<List<CallSite>> CollectCallSitesAsync(
         IReadOnlyList<IMethodSymbol> methods,
+        Solution solution,
         CancellationToken cancellationToken)
     {
         var callSites = new List<CallSite>();
@@ -369,7 +973,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
         foreach (var method in methods)
         {
-            var references = await SymbolFinder.FindReferencesAsync(method, Context.Solution, cancellationToken);
+            var references = await SymbolFinder.FindReferencesAsync(method, solution, cancellationToken);
             foreach (var referenced in references)
             {
                 foreach (var location in referenced.Locations)
@@ -383,11 +987,11 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                         continue;
 
                     var node = root.FindNode(location.Location.SourceSpan, getInnermostNodeForTie: true);
-                    if (IsDeclarationName(node, location.Location.SourceSpan))
+                    if (IsParameterHostDeclarationName(node, location.Location.SourceSpan))
                         continue;
 
                     var invocation = node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().FirstOrDefault();
-                    if (invocation != null && IsInvokedMethodName(invocation, location.Location.SourceSpan))
+                    if (invocation != null && SignatureReferenceHelpers.IsInvokedMethodName(invocation, location.Location.SourceSpan))
                     {
                         if (!seen.Add((document.Id, invocation.Span)))
                             continue;
@@ -400,7 +1004,41 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                         continue;
                     }
 
-                    if (IsNameOfArgument(node))
+                    var creation = node.AncestorsAndSelf().OfType<BaseObjectCreationExpressionSyntax>().FirstOrDefault();
+                    if (creation?.ArgumentList != null &&
+                        !creation.ArgumentList.Span.Contains(location.Location.SourceSpan))
+                    {
+                        if (!seen.Add((document.Id, creation.Span)))
+                            continue;
+
+                        callSites.Add(new CallSite(document, creation.Span, IsReducedExtension: false));
+                        continue;
+                    }
+
+                    var initializer = node.AncestorsAndSelf().OfType<ConstructorInitializerSyntax>().FirstOrDefault();
+                    if (initializer?.ArgumentList != null)
+                    {
+                        if (!seen.Add((document.Id, initializer.Span)))
+                            continue;
+
+                        callSites.Add(new CallSite(document, initializer.Span, IsReducedExtension: false));
+                        continue;
+                    }
+
+                    var primaryBase = node.AncestorsAndSelf().OfType<PrimaryConstructorBaseTypeSyntax>().FirstOrDefault();
+                    if (primaryBase?.ArgumentList != null)
+                    {
+                        if (!seen.Add((document.Id, primaryBase.Span)))
+                            continue;
+
+                        callSites.Add(new CallSite(document, primaryBase.Span, IsReducedExtension: false));
+                        continue;
+                    }
+
+                    if (SignatureReferenceHelpers.IsSuppressionTargetLiteral(node))
+                        continue;
+
+                    if (SignatureReferenceHelpers.IsNameOfArgument(node))
                         continue;
 
                     throw new RefactoringException(
@@ -413,9 +1051,10 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         return callSites;
     }
 
-    private async Task<List<BodyUsage>> CollectBodyUsagesAsync(
+    private static async Task<List<BodyUsage>> CollectBodyUsagesAsync(
         IReadOnlyList<IMethodSymbol> methods,
         int parameterIndex,
+        Solution solution,
         CancellationToken cancellationToken)
     {
         var usages = new List<BodyUsage>();
@@ -427,12 +1066,10 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 continue;
 
             var parameter = method.Parameters[parameterIndex];
-            foreach (var syntaxRef in method.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in GetBodyUsageSyntaxReferences(method))
             {
-                if (await syntaxRef.GetSyntaxAsync(cancellationToken) is not MethodDeclarationSyntax declaration)
-                    continue;
-
-                var document = Context.Solution.GetDocument(syntaxRef.SyntaxTree);
+                var syntax = await syntaxRef.GetSyntaxAsync(cancellationToken);
+                var document = solution.GetDocument(syntaxRef.SyntaxTree);
                 if (document == null)
                     continue;
 
@@ -440,12 +1077,26 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 if (model == null)
                     continue;
 
-                var body = (SyntaxNode?)declaration.Body ?? declaration.ExpressionBody;
-                if (body == null)
+                var searchRoots = new List<SyntaxNode>();
+                var body = GetBodyUsageRoot(method, syntax);
+                if (body != null)
+                    searchRoots.Add(body);
+                // A constructor parameter used only in : base(...) / : this(...)
+                // is still a use. GetBody searches only the body. #3652
+                if (syntax is ConstructorDeclarationSyntax { Initializer: { } initializer })
+                    searchRoots.Add(initializer);
+                if (searchRoots.Count == 0)
                     continue;
 
-                foreach (var identifier in body.DescendantNodes().OfType<IdentifierNameSyntax>())
+                foreach (var identifier in searchRoots
+                    .SelectMany(root => root.DescendantNodes().OfType<IdentifierNameSyntax>()))
                 {
+                    // NameColon labels in new C(unused: 2) / : this(unused: 0)
+                    // bind to the parameter but are call-site argument names,
+                    // not captures (#3607).
+                    if (identifier.Parent is NameColonSyntax)
+                        continue;
+
                     var symbol = model.GetSymbolInfo(identifier, cancellationToken).Symbol;
                     if (!SymbolEqualityComparer.Default.Equals(symbol, parameter))
                         continue;
@@ -504,13 +1155,24 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 .GroupBy(u => u.Span)
                 .ToDictionary(g => g.Key, g => g.First().TypeDisplay);
 
-            var methods = root.DescendantNodes()
-                .OfType<MethodDeclarationSyntax>()
-                .Where(m => declarationSpans.Contains(m.Span))
+            var hosts = root.DescendantNodes()
+                .Where(n => IsParameterHostDeclaration(n) && declarationSpans.Contains(n.Span))
                 .ToList();
             var invocations = root.DescendantNodes()
                 .OfType<InvocationExpressionSyntax>()
                 .Where(i => invocationSpans.Contains(i.Span))
+                .ToList();
+            var creations = root.DescendantNodes()
+                .OfType<BaseObjectCreationExpressionSyntax>()
+                .Where(c => invocationSpans.Contains(c.Span))
+                .ToList();
+            var initializers = root.DescendantNodes()
+                .OfType<ConstructorInitializerSyntax>()
+                .Where(c => invocationSpans.Contains(c.Span))
+                .ToList();
+            var primaryBaseTypes = root.DescendantNodes()
+                .OfType<PrimaryConstructorBaseTypeSyntax>()
+                .Where(c => invocationSpans.Contains(c.Span))
                 .ToList();
             var identifiers = root.DescendantNodes()
                 .OfType<IdentifierNameSyntax>()
@@ -518,8 +1180,11 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 .ToList();
 
             var rewriter = new RemoveParameterRewriter(
-                methods,
+                hosts,
                 invocations,
+                creations,
+                initializers,
+                primaryBaseTypes,
                 identifiers,
                 identifierTypes,
                 reducedSpans,
@@ -655,7 +1320,9 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         {
             pendingChanges.Add(new PendingChange
             {
-                File = @params.SourceFile,
+                File = originalDocument.FilePath
+                    ?? @params.SourceFile
+                    ?? throw new RefactoringException(ErrorCodes.RoslynError, "Missing source file for preview."),
                 ChangeType = ChangeKind.Modify,
                 Description = $"Remove parameter '{@params.ParameterName}' from '{@params.MethodName}'",
                 BeforeSnippet = null,
@@ -668,7 +1335,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
     private static bool CanReplaceWithDefault(IdentifierNameSyntax identifier)
     {
-        if (IsNameOfArgument(identifier))
+        if (SignatureReferenceHelpers.IsNameOfArgument(identifier))
             return false;
 
         if (identifier.Parent is MemberAccessExpressionSyntax member && member.Expression == identifier)
@@ -706,58 +1373,6 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         return true;
     }
 
-    private static bool IsDeclarationName(SyntaxNode node, TextSpan referenceSpan)
-    {
-        return node.AncestorsAndSelf().OfType<MethodDeclarationSyntax>()
-            .Any(m => m.Identifier.Span.IntersectsWith(referenceSpan));
-    }
-
-    private static bool IsInvokedMethodName(InvocationExpressionSyntax invocation, TextSpan referenceSpan)
-    {
-        if (invocation.ArgumentList.Span.Contains(referenceSpan))
-            return false;
-
-        return invocation.Expression switch
-        {
-            IdentifierNameSyntax identifier => identifier.Span.IntersectsWith(referenceSpan),
-            MemberAccessExpressionSyntax member => member.Name.Span.IntersectsWith(referenceSpan),
-            MemberBindingExpressionSyntax binding => binding.Name.Span.IntersectsWith(referenceSpan),
-            _ => invocation.Expression.Span.IntersectsWith(referenceSpan)
-        };
-    }
-
-    private static bool IsNameOfArgument(SyntaxNode node)
-    {
-        foreach (var invocation in node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>())
-        {
-            if (invocation.Expression is IdentifierNameSyntax identifier &&
-                identifier.Identifier.Text == "nameof")
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool HasSourceDeclaration(IMethodSymbol method) =>
-        method.DeclaringSyntaxReferences.Length > 0 &&
-        method.Locations.Any(l => l.IsInSource);
-
-    private static bool ShareOverrideRoot(IMethodSymbol left, IMethodSymbol right) =>
-        SymbolEqualityComparer.Default.Equals(GetOverrideRoot(left), GetOverrideRoot(right));
-
-    private static IMethodSymbol GetOverrideRoot(IMethodSymbol method)
-    {
-        var current = method;
-        while (current.OverriddenMethod != null)
-            current = current.OverriddenMethod;
-        return current;
-    }
-
-    private static string NormalizeIdentifier(string name) =>
-        name.StartsWith('@') && name.Length > 1 ? name[1..] : name;
-
     private static string GetParameterTypeDisplay(IParameterSymbol parameter)
     {
         foreach (var syntaxRef in parameter.DeclaringSyntaxReferences)
@@ -768,6 +1383,66 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
         return parameter.Type.ToDisplayString();
     }
+
+    /// <summary>
+    /// True when a remaining parameter has <c>[CallerArgumentExpression("removed")]</c>
+    /// (string literal or <c>nameof</c>) naming the parameter at
+    /// <paramref name="removeIndex"/>. Removing it would leave CS8963 / drop the
+    /// compiler-supplied caller text at runtime (#3205).
+    /// </summary>
+    internal static bool TryGetCallerArgumentExpressionConflict(
+        IEnumerable<IMethodSymbol> methods,
+        int removeIndex,
+        string removedName,
+        out string message)
+    {
+        message = string.Empty;
+        foreach (var method in methods)
+        {
+            if (method.Parameters.Length <= removeIndex)
+                continue;
+
+            var nameAtIndex = method.Parameters[removeIndex].Name;
+            foreach (var parameter in method.Parameters)
+            {
+                if (parameter.Ordinal == removeIndex)
+                    continue;
+                if (!ParameterHasCallerArgumentExpression(parameter, nameAtIndex)
+                    && !ParameterHasCallerArgumentExpression(parameter, removedName))
+                {
+                    continue;
+                }
+
+                message =
+                    $"Cannot remove parameter '{nameAtIndex}' because parameter '{parameter.Name}' has [CallerArgumentExpression(\"{nameAtIndex}\")]; removing it would silently drop the compiler-supplied caller argument text.";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ParameterHasCallerArgumentExpression(IParameterSymbol parameter, string targetName)
+    {
+        foreach (var attribute in parameter.GetAttributes())
+        {
+            if (!IsCallerArgumentExpressionAttribute(attribute.AttributeClass))
+                continue;
+            if (attribute.ConstructorArguments is [{ Value: string name }] && name == targetName)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsCallerArgumentExpressionAttribute(INamedTypeSymbol? type) =>
+        type is
+        {
+            Name: "CallerArgumentExpressionAttribute",
+            ContainingNamespace.Name: "CompilerServices",
+            ContainingNamespace.ContainingNamespace.Name: "Runtime",
+            ContainingNamespace.ContainingNamespace.ContainingNamespace.Name: "System"
+        };
 
     private static async Task EnsureNoNewCompilationErrorsAsync(
         Solution original,
@@ -852,7 +1527,7 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
         {
             var index = originalNodes.IndexOf(node);
             if (index < 0)
-                return SyntaxFactory.SeparatedList(keep, DefaultCommaSeparators(keep.Count));
+                return SyntaxFactory.SeparatedList(keep, SignatureCommaHelpers.DefaultCommaSeparators(keep.Count));
 
             keepIndices.Add(index);
         }
@@ -865,22 +1540,13 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             if (to == from + 1 && from < separators.Count)
                 newSeparators.Add(separators[from]);
             else
-                newSeparators.Add(CommaWithSpace());
+                newSeparators.Add(SignatureCommaHelpers.CommaWithSpace());
         }
 
         return SyntaxFactory.SeparatedList(keep, newSeparators);
     }
 
-    private static IReadOnlyList<SyntaxToken> DefaultCommaSeparators(int nodeCount)
-    {
-        if (nodeCount <= 1)
-            return Array.Empty<SyntaxToken>();
 
-        return Enumerable.Repeat(CommaWithSpace(), nodeCount - 1).ToArray();
-    }
-
-    private static SyntaxToken CommaWithSpace() =>
-        SyntaxFactory.Token(SyntaxKind.CommaToken).WithTrailingTrivia(SyntaxFactory.Space);
 
     private sealed record DeclarationTarget(Document Document, TextSpan Span);
 
@@ -890,27 +1556,36 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
 
     private sealed class RemoveParameterRewriter : CSharpSyntaxRewriter
     {
-        private readonly HashSet<MethodDeclarationSyntax> _methods;
+        private readonly HashSet<SyntaxNode> _hosts;
         private readonly HashSet<InvocationExpressionSyntax> _invocations;
+        private readonly HashSet<BaseObjectCreationExpressionSyntax> _creations;
+        private readonly HashSet<ConstructorInitializerSyntax> _initializers;
+        private readonly HashSet<PrimaryConstructorBaseTypeSyntax> _primaryBaseTypes;
         private readonly HashSet<IdentifierNameSyntax> _identifiers;
-        private readonly IReadOnlyDictionary<TextSpan, string> _identifierTypes;
+        private readonly Dictionary<TextSpan, string> _identifierTypes;
         private readonly HashSet<TextSpan> _reducedSpans;
         private readonly int _removeIndex;
         private readonly IReadOnlyList<IParameterSymbol> _originalParams;
         private readonly IReadOnlySet<string> _namesAtIndex;
 
         public RemoveParameterRewriter(
-            IReadOnlyList<MethodDeclarationSyntax> methods,
+            IReadOnlyList<SyntaxNode> hosts,
             IReadOnlyList<InvocationExpressionSyntax> invocations,
+            IReadOnlyList<BaseObjectCreationExpressionSyntax> creations,
+            IReadOnlyList<ConstructorInitializerSyntax> initializers,
+            IReadOnlyList<PrimaryConstructorBaseTypeSyntax> primaryBaseTypes,
             IReadOnlyList<IdentifierNameSyntax> identifiers,
-            IReadOnlyDictionary<TextSpan, string> identifierTypes,
+            Dictionary<TextSpan, string> identifierTypes,
             HashSet<TextSpan> reducedSpans,
             int removeIndex,
             IReadOnlyList<IParameterSymbol> originalParams,
             IReadOnlySet<string> namesAtIndex)
         {
-            _methods = new HashSet<MethodDeclarationSyntax>(methods);
+            _hosts = new HashSet<SyntaxNode>(hosts);
             _invocations = new HashSet<InvocationExpressionSyntax>(invocations);
+            _creations = new HashSet<BaseObjectCreationExpressionSyntax>(creations);
+            _initializers = new HashSet<ConstructorInitializerSyntax>(initializers);
+            _primaryBaseTypes = new HashSet<PrimaryConstructorBaseTypeSyntax>(primaryBaseTypes);
             _identifiers = new HashSet<IdentifierNameSyntax>(identifiers);
             _identifierTypes = identifierTypes;
             _reducedSpans = reducedSpans;
@@ -919,20 +1594,44 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             _namesAtIndex = namesAtIndex;
         }
 
+        public override SyntaxNode? VisitClassDeclaration(ClassDeclarationSyntax node) =>
+            RewriteTypeParameterList(node, (ClassDeclarationSyntax)base.VisitClassDeclaration(node)!);
+
+        public override SyntaxNode? VisitStructDeclaration(StructDeclarationSyntax node) =>
+            RewriteTypeParameterList(node, (StructDeclarationSyntax)base.VisitStructDeclaration(node)!);
+
+        public override SyntaxNode? VisitRecordDeclaration(RecordDeclarationSyntax node) =>
+            RewriteTypeParameterList(node, (RecordDeclarationSyntax)base.VisitRecordDeclaration(node)!);
+
+        private T RewriteTypeParameterList<T>(T original, T visited)
+            where T : TypeDeclarationSyntax
+        {
+            if (visited.ParameterList == null)
+                return visited;
+
+            return RewriteParameterList(
+                original,
+                visited,
+                visited.ParameterList,
+                list => (T)visited.WithParameterList(list));
+        }
+
         public override SyntaxNode? VisitMethodDeclaration(MethodDeclarationSyntax node)
         {
             var visited = (MethodDeclarationSyntax)base.VisitMethodDeclaration(node)!;
-            var original = _methods.FirstOrDefault(m => m.Span == node.Span && m.Identifier.Text == node.Identifier.Text);
-            if (original == null)
-                return visited;
+            return RewriteParameterList(node, visited, visited.ParameterList, visited.WithParameterList);
+        }
 
-            if (_removeIndex < 0 || _removeIndex >= visited.ParameterList.Parameters.Count)
-                return visited;
+        public override SyntaxNode? VisitConstructorDeclaration(ConstructorDeclarationSyntax node)
+        {
+            var visited = (ConstructorDeclarationSyntax)base.VisitConstructorDeclaration(node)!;
+            return RewriteParameterList(node, visited, visited.ParameterList, visited.WithParameterList);
+        }
 
-            return visited.WithParameterList(
-                SyntaxFactory.ParameterList(
-                        RemoveAtPreservingSeparators(visited.ParameterList.Parameters, _removeIndex))
-                    .WithTriviaFrom(visited.ParameterList));
+        public override SyntaxNode? VisitLocalFunctionStatement(LocalFunctionStatementSyntax node)
+        {
+            var visited = (LocalFunctionStatementSyntax)base.VisitLocalFunctionStatement(node)!;
+            return RewriteParameterList(node, visited, visited.ParameterList, visited.WithParameterList);
         }
 
         public override SyntaxNode? VisitInvocationExpression(InvocationExpressionSyntax node)
@@ -945,6 +1644,44 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
             return UpdateInvocation(visited, _originalParams, _removeIndex, _namesAtIndex, isReduced);
         }
 
+        public override SyntaxNode? VisitObjectCreationExpression(ObjectCreationExpressionSyntax node)
+        {
+            var visited = (ObjectCreationExpressionSyntax)base.VisitObjectCreationExpression(node)!;
+            return RewriteCreation(node, visited);
+        }
+
+        public override SyntaxNode? VisitImplicitObjectCreationExpression(ImplicitObjectCreationExpressionSyntax node)
+        {
+            var visited = (ImplicitObjectCreationExpressionSyntax)base.VisitImplicitObjectCreationExpression(node)!;
+            return RewriteCreation(node, visited);
+        }
+
+        public override SyntaxNode? VisitConstructorInitializer(ConstructorInitializerSyntax node)
+        {
+            var visited = (ConstructorInitializerSyntax)base.VisitConstructorInitializer(node)!;
+            if (!_initializers.Contains(node) && !_initializers.Any(i => i.Span == node.Span))
+                return visited;
+
+            if (visited.ArgumentList == null)
+                return visited;
+
+            return visited.WithArgumentList(
+                RemoveArgument(visited.ArgumentList, _removeIndex, _originalParams, _namesAtIndex));
+        }
+
+        public override SyntaxNode? VisitPrimaryConstructorBaseType(PrimaryConstructorBaseTypeSyntax node)
+        {
+            var visited = (PrimaryConstructorBaseTypeSyntax)base.VisitPrimaryConstructorBaseType(node)!;
+            if (!_primaryBaseTypes.Contains(node) && !_primaryBaseTypes.Any(b => b.Span == node.Span))
+                return visited;
+
+            if (visited.ArgumentList == null)
+                return visited;
+
+            return visited.WithArgumentList(
+                RemoveArgument(visited.ArgumentList, _removeIndex, _originalParams, _namesAtIndex));
+        }
+
         public override SyntaxNode? VisitIdentifierName(IdentifierNameSyntax node)
         {
             if (!_identifiers.Contains(node) && !_identifiers.Any(i => i.Span == node.Span && i.Identifier.Text == node.Identifier.Text))
@@ -955,6 +1692,38 @@ public sealed class RemoveParameterOperation : RefactoringOperationBase<RemovePa
                 : "object";
             return SyntaxFactory.DefaultExpression(SyntaxFactory.ParseTypeName(typeDisplay))
                 .WithTriviaFrom(node);
+        }
+
+        private T RewriteParameterList<T>(
+            T original,
+            T visited,
+            ParameterListSyntax parameterList,
+            Func<ParameterListSyntax, T> withParameterList)
+            where T : SyntaxNode
+        {
+            if (!_hosts.Any(h => h.Span == original.Span && h.IsKind(original.Kind())))
+                return visited;
+
+            if (_removeIndex < 0 || _removeIndex >= parameterList.Parameters.Count)
+                return visited;
+
+            return withParameterList(
+                SyntaxFactory.ParameterList(
+                        RemoveAtPreservingSeparators(parameterList.Parameters, _removeIndex))
+                    .WithTriviaFrom(parameterList));
+        }
+
+        private T RewriteCreation<T>(T original, T visited)
+            where T : BaseObjectCreationExpressionSyntax
+        {
+            if (!_creations.Contains(original) && !_creations.Any(c => c.Span == original.Span))
+                return visited;
+
+            if (visited.ArgumentList == null)
+                return visited;
+
+            return (T)visited.WithArgumentList(
+                RemoveArgument(visited.ArgumentList, _removeIndex, _originalParams, _namesAtIndex));
         }
     }
 }

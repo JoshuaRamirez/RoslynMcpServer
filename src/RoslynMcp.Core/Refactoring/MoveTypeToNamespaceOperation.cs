@@ -5,11 +5,13 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Editing;
+using Microsoft.CodeAnalysis.Text;
 using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Rename;
+using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Resolution;
 using RoslynMcp.Core.Workspace;
 
@@ -17,6 +19,24 @@ namespace RoslynMcp.Core.Refactoring;
 
 /// <summary>
 /// Changes the namespace of a type, updating all references across the solution.
+/// Honors optional <c>line</c> and <c>column</c> to disambiguate
+/// same-named top-level types in one file. Omitted column keeps today's
+/// symbolName + optional line pick (start or identifier line /
+/// <c>SymbolAmbiguous</c> / single-match ignores line). Column without
+/// line keeps that omitted-line path. When column is set with line, picks
+/// the covering top-level type (identifier preferred, then smallest
+/// covering type). Nested types stay unmoveable.
+/// Optional <c>allFiles</c> walks every C# document and moves every
+/// eligible top-level type whose current namespace is not already
+/// <c>targetNamespace</c> (skip nested / already-there / SameLocation /
+/// NameCollision / uneditable / resolution failures / types today's
+/// <see cref="ValidateNamespaceChangeAsync"/> or
+/// <see cref="ComputeChangesAsync"/> would reject rather than
+/// throwing). Optional <c>sourceFile</c> when <c>allFiles</c> is true
+/// limits the walk via <c>FilterAllFilesDocumentsBySourceFile</c>.
+/// Bulk walks every eligible type, not a broader search for one
+/// symbolName. <c>updateFileLocation</c> stays valid; when two types
+/// would claim the same destination, the later claim is skipped.
 /// </summary>
 public sealed class MoveTypeToNamespaceOperation
 {
@@ -57,15 +77,30 @@ public sealed class MoveTypeToNamespaceOperation
             // Validate inputs
             ValidateInputs(@params);
 
-            // Resolve symbol
+            if (@params.AllFiles)
+                return await ExecuteAllFilesAsync(operationId, @params, stopwatch, cancellationToken);
+
+            // Resolve symbol. Optional line/column disambiguates
+            // same-named top-level types. Omitted column keeps today's
+            // symbolName + optional line pick (start or identifier line /
+            // SymbolAmbiguous / single-match ignores line). Column
+            // without line keeps that omitted-line path. Column set
+            // with line picks the covering top-level type (identifier
+            // preferred, then smallest covering type).
             var resolution = await _symbolResolver.FindTypeInFileAsync(
-                @params.SourceFile,
-                @params.SymbolName,
+                @params.SourceFile!,
+                @params.SymbolName!,
                 @params.Line,
+                @params.Column,
                 cancellationToken);
 
             // Validate namespace change
             await ValidateNamespaceChangeAsync(@params, resolution, cancellationToken);
+
+            // Only the sourceFile declaration is rewritten, so a partial type with parts
+            // elsewhere would be split across two namespaces (Old.Ns.Part + New.Ns.Part:
+            // CS0104 in consumers). Refuse, as allFiles already skips these (#3550).
+            ThrowIfMultiDeclarationType(resolution);
 
             // Find all references
             var references = await _referenceTracker.FindAllReferencesAsync(
@@ -86,7 +121,7 @@ public sealed class MoveTypeToNamespaceOperation
             // If preview mode, return without applying (including folders)
             if (@params.Preview)
             {
-                return CreatePreviewResult(operationId, @params, resolution, changeStats, filePlan);
+                return CreatePreviewResult(operationId, @params, resolution, changeStats, filePlan, newSolution, references.TotalReferenceCount);
             }
 
             // Commit text changes at the current document path first
@@ -154,31 +189,405 @@ public sealed class MoveTypeToNamespaceOperation
     /// </summary>
     internal static void Validate(MoveTypeToNamespaceParams @params)
     {
-        if (string.IsNullOrWhiteSpace(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
-
-        if (string.IsNullOrWhiteSpace(@params.SymbolName))
-            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "symbolName is required.");
-
         if (string.IsNullOrWhiteSpace(@params.TargetNamespace))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "targetNamespace is required.");
-
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
-
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
-
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
 
         if (!NamespacePattern.IsMatch(@params.TargetNamespace))
             throw new RefactoringException(
                 ErrorCodes.InvalidNamespace,
                 $"Invalid namespace format: {@params.TargetNamespace}. Must be valid C# identifier(s) separated by dots.");
 
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.SymbolName) ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with symbolName, line, or column.");
+            }
+
+            // When processing all files, sourceFile is optional; validate path
+            // shape only (filter throws SourceFileNotFound / SourceNotInWorkspace).
+            if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+                SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile!);
+
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(@params.SourceFile))
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
+
+        if (string.IsNullOrWhiteSpace(@params.SymbolName))
+            throw new RefactoringException(ErrorCodes.MissingRequiredParam, "symbolName is required.");
+
+        SourceFilePathHelpers.ValidateSourceFilePath(@params.SourceFile);
+
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
+
+        if (!File.Exists(@params.SourceFile))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
+
         if (@params.Line.HasValue && @params.Line.Value < 1)
             throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
+    }
+
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>FormatDocumentOperation.ExecuteAllFilesAsync</c>
+    /// / <c>MoveTypeToFileOperation.ExecuteAllFilesAsync</c> /
+    /// <c>RenameFileToMatchTypeOperation.ExecuteAllFilesAsync</c> /
+    /// <c>UseBaseTypeOperation.ExecuteAllFilesAsync</c> /
+    /// <c>EncapsulateFieldOperation.ExecuteAllFilesAsync</c>) and moves
+    /// every eligible top-level <c>TypeDeclarationSyntax</c> into
+    /// <paramref name="params"/>.TargetNamespace. Optional <c>sourceFile</c>
+    /// limits the walk via <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>.
+    /// Nested types, types already in
+    /// the target namespace, SameLocation, NameCollision, multi-type
+    /// files, multi-declaration <c>partial</c> types, types without a
+    /// namespace declaration, uneditable documents, and resolution
+    /// failures are skipped. When <c>updateFileLocation</c> is true and
+    /// two types would claim the same destination, the later claim is
+    /// skipped. File-location moves compose per-project <c>Compile</c>
+    /// rewrites and roll back if a later move or project write fails.
+    /// When every type is a no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        MoveTypeToNamespaceParams @params,
+        Stopwatch stopwatch,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = _context.Solution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+        {
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(
+                allDocuments, @params.SourceFile!);
+        }
+
+        var pendingChanges = new List<PendingChange>();
+        var filePlans = new List<FileLocationPlan>();
+        var claimedDestinations = new List<string>();
+        var caseDistinctCache = new Dictionary<string, bool>(StringComparer.Ordinal);
+        var anyMove = false;
+        var totalReferences = 0;
+        var totalUsingsAdded = 0;
+        var totalUsingsRemoved = 0;
+
+        foreach (var document in allDocuments)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!DocumentEditableHelpers.IsDocumentEditable(document, _context.Workspace))
+                continue;
+
+            var sourceFile = document.FilePath;
+            if (string.IsNullOrWhiteSpace(sourceFile))
+                continue;
+
+            var root = await document.GetSyntaxRootAsync(cancellationToken);
+            if (root == null)
+                continue;
+
+            foreach (var typeDecl in TypeDeclarationHelpers.CollectTopLevelTypes(root))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var typeName = typeDecl.Identifier.Text;
+                if (string.IsNullOrWhiteSpace(typeName))
+                    continue;
+
+                try
+                {
+                    var resolution = await TryResolveTopLevelTypeAsync(
+                        sourceFile,
+                        typeName,
+                        typeDecl,
+                        cancellationToken);
+                    if (resolution == null)
+                        continue;
+
+                    if (!DocumentEditableHelpers.IsDocumentEditable(resolution.Document, _context.Workspace))
+                        continue;
+
+                    var currentNamespace = resolution.Symbol.ContainingNamespace.ToDisplayString();
+                    if (currentNamespace == @params.TargetNamespace)
+                        continue;
+
+                    var moveParams = new MoveTypeToNamespaceParams
+                    {
+                        SourceFile = sourceFile,
+                        SymbolName = typeName,
+                        TargetNamespace = @params.TargetNamespace,
+                        UpdateFileLocation = @params.UpdateFileLocation,
+                        Preview = @params.Preview
+                    };
+
+                    await ValidateNamespaceChangeAsync(moveParams, resolution, cancellationToken);
+
+                    var references = await _referenceTracker.FindAllReferencesAsync(
+                        resolution.Symbol,
+                        cancellationToken);
+
+                    var (newSolution, changeStats) = await ComputeChangesAsync(
+                        moveParams,
+                        resolution,
+                        references,
+                        cancellationToken);
+
+                    FileLocationPlan? filePlan = null;
+                    if (@params.UpdateFileLocation)
+                    {
+                        filePlan = TryPlanFileLocationUpdate(resolution, @params.TargetNamespace);
+                        if (filePlan != null)
+                        {
+                            if (claimedDestinations.Any(claimed =>
+                                    RenameFileToMatchTypeOperation.DestinationsReferToSameLocation(
+                                        claimed, filePlan.DestinationFile, caseDistinctCache)))
+                            {
+                                filePlan = null;
+                            }
+                            else
+                            {
+                                claimedDestinations.Add(filePlan.DestinationFile);
+                                filePlans.Add(filePlan);
+                            }
+                        }
+                    }
+
+                    pendingChanges.AddRange(CreateAllFilesPendingChanges(
+                        moveParams, resolution, filePlan, newSolution));
+                    totalReferences += references.TotalReferenceCount;
+                    totalUsingsAdded += changeStats.UsingsAdded;
+                    totalUsingsRemoved += changeStats.UsingsRemoved;
+                    _context.UpdateSolution(newSolution);
+                    anyMove = true;
+                }
+                catch (RefactoringException)
+                {
+                    // Skip per-type failures that single-site would throw.
+                }
+            }
+        }
+
+        if (@params.Preview)
+        {
+            _context.UpdateSolution(originalSolution);
+            // Report the totals apply would report (they were dropped, #3089).
+            return new RefactoringResult
+            {
+                Success = true,
+                OperationId = operationId,
+                Preview = true,
+                PendingChanges = pendingChanges,
+                ReferencesUpdated = totalReferences,
+                UsingDirectivesAdded = totalUsingsAdded,
+                UsingDirectivesRemoved = totalUsingsRemoved
+            };
+        }
+
+        var finalSolution = _context.Solution;
+        _context.UpdateSolution(originalSolution);
+
+        if (!anyMove)
+        {
+            stopwatch.Stop();
+            return RefactoringResult.Succeeded(
+                operationId,
+                new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+                null,
+                0,
+                stopwatch.ElapsedMilliseconds);
+        }
+
+        var commitResult = await _context.CommitChangesAsync(finalSolution, cancellationToken);
+        if (!commitResult.Success)
+        {
+            throw new RefactoringException(
+                ErrorCodes.FilesystemError,
+                $"Failed to write files: {commitResult.Error}");
+        }
+
+        var filesModified = commitResult.FilesModified.ToList();
+        var filesCreated = commitResult.FilesCreated.ToList();
+        var filesDeleted = commitResult.FilesDeleted.ToList();
+
+        ApplyFileLocationUpdates(filePlans, filesModified, filesCreated, filesDeleted);
+
+        stopwatch.Stop();
+        return new RefactoringResult
+        {
+            Success = true,
+            OperationId = operationId,
+            Changes = new FileChanges
+            {
+                FilesModified = filesModified,
+                FilesCreated = filesCreated,
+                FilesDeleted = filesDeleted
+            },
+            ReferencesUpdated = totalReferences,
+            UsingDirectivesAdded = totalUsingsAdded,
+            UsingDirectivesRemoved = totalUsingsRemoved,
+            ExecutionTimeMs = stopwatch.ElapsedMilliseconds
+        };
+    }
+
+    /// <summary>
+    /// Full namespace of a top-level type, including nested namespace
+    /// declarations. Prefers the semantic containing namespace when a
+    /// model is available.
+    /// Thin forwarder to <see cref="Utilities.NamespaceNameHelpers.GetTypeNamespaceName"/>.
+    /// </summary>
+    internal static string GetNamespaceName(
+        TypeDeclarationSyntax typeDecl,
+        SemanticModel? semanticModel = null,
+        CancellationToken cancellationToken = default) =>
+        NamespaceNameHelpers.GetTypeNamespaceName(typeDecl, semanticModel, cancellationToken);
+
+    /// <summary>
+    /// Preview description for moving <paramref name="typeName"/> into
+    /// <paramref name="targetNamespace"/>.
+    /// </summary>
+    internal static string BuildAllFilesDescription(string typeName, string targetNamespace) =>
+        $"Change namespace of {typeName} to {targetNamespace}";
+
+    /// <summary>
+    /// True when the type has more than one declaring syntax reference
+    /// (a multi-file <c>partial</c>). Bulk skips these so a partial is
+    /// never split across namespaces.
+    /// </summary>
+    internal static bool IsMultiDeclarationType(INamedTypeSymbol symbol) =>
+        symbol.DeclaringSyntaxReferences.Length > 1;
+
+    /// <summary>
+    /// Single-site guard: refuses a type with more than one declaration
+    /// (a <c>partial</c> split across files or namespace blocks), since only
+    /// the resolved declaration's namespace would change (#3550).
+    /// </summary>
+    internal static void ThrowIfMultiDeclarationType(SymbolResolutionResult resolution)
+    {
+        var named = resolution.Symbol;
+        if (!IsMultiDeclarationType(named))
+            return;
+
+        var files = named.DeclaringSyntaxReferences
+            .Select(r => r.SyntaxTree.FilePath)
+            .Where(f => !string.IsNullOrEmpty(f))
+            .Distinct(StringComparer.Ordinal)
+            .Select(Path.GetFileName)
+            .OrderBy(f => f, StringComparer.Ordinal)
+            .ToList();
+
+        throw new RefactoringException(
+            ErrorCodes.RoslynError,
+            $"Type '{named.Name}' is partial with {named.DeclaringSyntaxReferences.Length} declarations " +
+            $"in {string.Join(", ", files)}; moving one part would split it across two namespaces. " +
+            "Merge the parts into one declaration first, or change every part's namespace together.");
+    }
+
+    private async Task<SymbolResolutionResult?> TryResolveTopLevelTypeAsync(
+        string sourceFile,
+        string typeName,
+        TypeDeclarationSyntax typeDecl,
+        CancellationToken cancellationToken)
+    {
+        var document = _context.GetDocumentByPath(sourceFile);
+        if (document == null)
+            return null;
+
+        var root = await document.GetSyntaxRootAsync(cancellationToken);
+        var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
+        if (root == null || semanticModel == null)
+            return null;
+
+        var expectedNamespace = GetNamespaceName(typeDecl);
+        var match = TypeDeclarationHelpers.CollectTopLevelTypes(root).FirstOrDefault(t =>
+            t.Identifier.Text == typeName &&
+            GetNamespaceName(t) == expectedNamespace);
+        if (match == null)
+            return null;
+
+        if (semanticModel.GetDeclaredSymbol(match, cancellationToken) is not INamedTypeSymbol symbol)
+            return null;
+
+        if (symbol.ContainingType != null)
+            return null;
+
+        if (IsMultiDeclarationType(symbol))
+            return null;
+
+        return new SymbolResolutionResult
+        {
+            Symbol = symbol,
+            Declaration = match,
+            Document = document
+        };
+    }
+
+    private FileLocationPlan? TryPlanFileLocationUpdate(
+        SymbolResolutionResult resolution,
+        string newNamespace)
+    {
+        try
+        {
+            return PlanFileLocationUpdate(resolution, newNamespace);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+    }
+
+    private List<PendingChange> CreateAllFilesPendingChanges(
+        MoveTypeToNamespaceParams @params,
+        SymbolResolutionResult resolution,
+        FileLocationPlan? filePlan,
+        Solution newSolution)
+    {
+        var pending = new List<PendingChange>
+        {
+            new()
+            {
+                File = resolution.Document.FilePath!,
+                ChangeType = ChangeKind.Modify,
+                Description = BuildAllFilesDescription(
+                    resolution.Symbol.Name, @params.TargetNamespace)
+            }
+        };
+
+        pending.AddRange(CreateConsumerPendingChanges(@params, resolution, newSolution));
+
+        if (filePlan != null)
+        {
+            pending.Add(new PendingChange
+            {
+                File = filePlan.SourceFile,
+                ChangeType = ChangeKind.Delete,
+                Description = $"Move file to match namespace '{@params.TargetNamespace}'"
+            });
+            pending.Add(new PendingChange
+            {
+                File = filePlan.DestinationFile,
+                ChangeType = ChangeKind.Create,
+                Description = $"Move '{filePlan.SourceFile}' to '{filePlan.DestinationFile}'"
+            });
+
+            foreach (var projectPath in filePlan.ProjectTexts.Keys)
+            {
+                pending.Add(new PendingChange
+                {
+                    File = projectPath,
+                    ChangeType = ChangeKind.Modify,
+                    Description = "Update explicit Compile item to the moved file"
+                });
+            }
+        }
+
+        return pending;
     }
 
     private async Task ValidateNamespaceChangeAsync(
@@ -193,6 +602,26 @@ public sealed class MoveTypeToNamespaceOperation
             throw new RefactoringException(
                 ErrorCodes.SameLocation,
                 $"Type is already in namespace '{@params.TargetNamespace}'.");
+        }
+
+        // The target namespace, or one of its parent segments, must not be an existing type's full name:
+        // namespace App.Widget next to class App.Widget gives CS0101 / CS0426 in every consumer (#3034).
+        var segments = @params.TargetNamespace!.Split('.');
+        for (var count = segments.Length; count >= 1; count--)
+        {
+            var prefix = string.Join(".", segments, 0, count);
+            foreach (var project in _context.Solution.Projects)
+            {
+                var compilation = await project.GetCompilationAsync(cancellationToken);
+                var clashing = compilation?.GetTypeByMetadataName(prefix);
+                if (clashing != null && !SymbolEqualityComparer.Default.Equals(clashing, resolution.Symbol))
+                {
+                    throw new RefactoringException(
+                        ErrorCodes.NameCollision,
+                        $"Target namespace '{@params.TargetNamespace}' conflicts with existing type '{prefix}'.",
+                        suggestions: ["Choose a target namespace that is not a type name", "Rename the existing type first"]);
+                }
+            }
         }
 
         // Check for name collision in target namespace
@@ -227,8 +656,19 @@ public sealed class MoveTypeToNamespaceOperation
             newNamespace,
             cancellationToken);
 
-        // Update using directives in all referencing documents
-        foreach (var (docId, _) in references.ReferencesByDocument)
+        // Update using directives in all referencing documents, including
+        // consumers that only mention the type in inactive #if/#else text
+        // (FindReferencesAsync sees the active configuration only, #2939).
+        var documentsToUpdate = new HashSet<DocumentId>(references.ReferencesByDocument.Keys);
+        await AddDocumentsWithInactiveIdentifierAsync(
+            solution,
+            resolution.Symbol.Name,
+            newNamespace,
+            resolution.Document.Id,
+            documentsToUpdate,
+            cancellationToken);
+
+        foreach (var docId in documentsToUpdate)
         {
             var doc = solution.GetDocument(docId);
             if (doc == null) continue;
@@ -311,6 +751,168 @@ public sealed class MoveTypeToNamespaceOperation
         }
 
         return solution.WithDocumentSyntaxRoot(document.Id, newRoot);
+    }
+
+
+    /// <summary>
+    /// Adds documents (in the declaring project or projects referencing it)
+    /// whose disabled preprocessor text contains <paramref name="identifier"/>
+    /// as an identifier token, so a Release-only
+    /// <c>#else</c> / <c>#if !DEBUG</c> use still gets <c>using NewNs</c>.
+    /// </summary>
+    private static async Task AddDocumentsWithInactiveIdentifierAsync(
+        Solution solution,
+        string identifier,
+        string newNamespace,
+        DocumentId declaringDocumentId,
+        HashSet<DocumentId> documentsToUpdate,
+        CancellationToken cancellationToken)
+    {
+        // Only the declaring project and projects that (transitively) reference
+        // it can see the moved type; unrelated projects must not get the using.
+        var declaringProjectId = declaringDocumentId.ProjectId;
+        var candidateProjectIds = new HashSet<ProjectId>(
+            solution.GetProjectDependencyGraph()
+                .GetProjectsThatTransitivelyDependOnThisProject(declaringProjectId))
+        {
+            declaringProjectId
+        };
+
+        foreach (var projectId in candidateProjectIds)
+        {
+            var project = solution.GetProject(projectId);
+            if (project == null)
+                continue;
+
+            foreach (var document in project.Documents)
+            {
+                if (documentsToUpdate.Contains(document.Id) ||
+                    !document.SupportsSyntaxTree)
+                {
+                    continue;
+                }
+
+                var root = await document.GetSyntaxRootAsync(cancellationToken);
+                if (root == null)
+                    continue;
+
+                // In the declaring document, inactive text inside the moved
+                // type's (already renamed) namespace still resolves without a
+                // using; only other namespaces in that file need one.
+                var excludedSpans = document.Id == declaringDocumentId
+                    ? GetMovedNamespaceSpans(root, newNamespace, identifier)
+                    : [];
+
+                if (DisabledTriviaContainsIdentifier(root, identifier, excludedSpans))
+                    documentsToUpdate.Add(document.Id);
+            }
+        }
+    }
+
+    private static List<TextSpan> GetMovedNamespaceSpans(
+        SyntaxNode root,
+        string newNamespace,
+        string identifier)
+    {
+        return root.DescendantNodes()
+            .OfType<BaseNamespaceDeclarationSyntax>()
+            .Where(ns => ns.Name.ToString() == newNamespace &&
+                         ns.Members.OfType<BaseTypeDeclarationSyntax>()
+                             .Any(t => t.Identifier.ValueText == identifier))
+            .Select(ns => ns.FullSpan)
+            .ToList();
+    }
+
+    private static bool DisabledTriviaContainsIdentifier(
+        SyntaxNode root,
+        string identifier,
+        List<TextSpan> excludedSpans)
+    {
+        foreach (var trivia in root.DescendantTrivia(descendIntoTrivia: true))
+        {
+            if (!trivia.IsKind(SyntaxKind.DisabledTextTrivia))
+                continue;
+
+            if (excludedSpans.Any(span => span.Contains(trivia.Span)))
+                continue;
+
+            if (ContainsIdentifierToken(trivia.ToFullString(), identifier))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Lexes inactive text so only identifier tokens match; occurrences inside
+    /// comments or string/char literals are ignored.
+    /// </summary>
+    private static bool ContainsIdentifierToken(string text, string identifier)
+    {
+        if (text.IndexOf(identifier, StringComparison.Ordinal) < 0)
+            return false;
+
+        var previous = default(SyntaxToken);
+        foreach (var token in SyntaxFactory.ParseTokens(text))
+        {
+            // A name after '.', '->' or '::' is a member access or an already
+            // qualified name (e.g. obj.Helper()), which a using cannot affect.
+            if (token.IsKind(SyntaxKind.IdentifierToken) &&
+                string.Equals(token.ValueText, identifier, StringComparison.Ordinal) &&
+                !previous.IsKind(SyntaxKind.DotToken) &&
+                !previous.IsKind(SyntaxKind.MinusGreaterThanToken) &&
+                !previous.IsKind(SyntaxKind.ColonColonToken))
+            {
+                return true;
+            }
+
+            if (token.IsKind(SyntaxKind.InterpolatedStringToken) &&
+                InterpolationHolesContainIdentifier(token.Text, identifier))
+            {
+                return true;
+            }
+
+            previous = token;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// <c>ParseTokens</c> lexes a whole interpolated string (<c>$"…"</c>,
+    /// <c>$@"…"</c>, <c>@$"…"</c>, raw <c>$"""…"""</c> / <c>$$"""…"""</c>) as
+    /// one token, so a use inside a hole was invisible to the scan (#2939).
+    /// Re-parses the token and scans each hole expression and alignment with
+    /// <see cref="ContainsIdentifierToken"/>, which recurses into nested
+    /// interpolated strings. A token that does not re-parse cleanly but whose
+    /// text mentions the identifier counts as a use (an extra using is
+    /// harmless; a missing one breaks the inactive build).
+    /// </summary>
+    private static bool InterpolationHolesContainIdentifier(string tokenText, string identifier)
+    {
+        if (tokenText.IndexOf(identifier, StringComparison.Ordinal) < 0)
+            return false;
+
+        if (SyntaxFactory.ParseExpression(tokenText) is not InterpolatedStringExpressionSyntax interpolated ||
+            interpolated.FullSpan.Length != tokenText.Length ||
+            interpolated.ContainsDiagnostics)
+        {
+            return true;
+        }
+
+        foreach (var hole in interpolated.Contents.OfType<InterpolationSyntax>())
+        {
+            if (ContainsIdentifierToken(hole.Expression.ToString(), identifier))
+                return true;
+
+            if (hole.AlignmentClause != null &&
+                ContainsIdentifierToken(hole.AlignmentClause.Value.ToString(), identifier))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private async Task<(Document, int added, int removed)> UpdateUsingDirectivesAsync(
@@ -501,6 +1103,129 @@ public sealed class MoveTypeToNamespaceOperation
         };
     }
 
+    /// <summary>
+    /// Applies every planned file-location move after namespace text is
+    /// committed. Collision skips happen before this method (claimed
+    /// destinations). Moves are applied together and rolled back if a later
+    /// move or project write fails so Success never reports a half-applied
+    /// filesystem update. Project rewrites are composed per project so
+    /// earlier <c>Compile</c> edits survive.
+    /// </summary>
+    private void ApplyFileLocationUpdates(
+        IReadOnlyList<FileLocationPlan> plans,
+        List<string> filesModified,
+        List<string> filesCreated,
+        List<string> filesDeleted)
+    {
+        if (plans.Count == 0)
+            return;
+
+        var projectUpdates = ComposeProjectUpdates(plans);
+        var moves = plans.Select(p => (p.SourceFile, p.DestinationFile)).ToList();
+
+        try
+        {
+            foreach (var plan in plans)
+            {
+                var destDirectory = Path.GetDirectoryName(plan.DestinationFile);
+                if (string.IsNullOrEmpty(destDirectory))
+                {
+                    throw new RefactoringException(
+                        ErrorCodes.InvalidTargetPath,
+                        $"Destination file has no directory: {plan.DestinationFile}");
+                }
+
+                Directory.CreateDirectory(destDirectory);
+            }
+
+            RenameFileToMatchTypeOperation.ApplyFileMovesOrRollback(moves);
+        }
+        catch (IOException ex)
+        {
+            throw new RefactoringException(
+                ErrorCodes.FilesystemError,
+                $"Failed to move file: {ex.Message}",
+                ex);
+        }
+
+        try
+        {
+            foreach (var (projectPath, projectText) in projectUpdates)
+                TextFileEncoding.WriteAllText(projectPath, projectText);
+        }
+        catch (IOException ex)
+        {
+            RenameFileToMatchTypeOperation.RollbackCompletedMoves(moves);
+            throw new RefactoringException(
+                ErrorCodes.FilesystemError,
+                $"Failed to update project file: {ex.Message}",
+                ex);
+        }
+
+        var updated = _context.Solution;
+        foreach (var plan in plans)
+        {
+            foreach (var documentId in plan.DocumentIds)
+                updated = updated.WithDocumentFilePath(documentId, plan.DestinationFile);
+
+            for (var i = 0; i < filesModified.Count; i++)
+                filesModified[i] = RemapCommittedPath(filesModified[i], plan);
+
+            filesCreated.Add(plan.DestinationFile);
+            filesDeleted.Add(plan.SourceFile);
+        }
+
+        filesModified.AddRange(projectUpdates.Keys);
+        _context.UpdateSolution(updated);
+    }
+
+    /// <summary>
+    /// Applies each plan's project rewrite onto the previous composed text
+    /// so two moves in the same project keep every prior <c>Compile</c>
+    /// edit instead of overwriting from the original on-disk snapshot.
+    /// </summary>
+    internal static Dictionary<string, string> ComposeProjectUpdates(
+        IReadOnlyList<(string ProjectPath, string SourceFile, string DestinationFile)> rewrites)
+    {
+        var originals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (projectPath, sourceFile, destFile) in rewrites)
+        {
+            if (string.IsNullOrWhiteSpace(projectPath) || !File.Exists(projectPath))
+                continue;
+
+            var projectDirectory = Path.GetDirectoryName(projectPath);
+            if (string.IsNullOrEmpty(projectDirectory))
+                continue;
+
+            if (!originals.TryGetValue(projectPath, out var original))
+            {
+                original = File.ReadAllText(projectPath);
+                originals[projectPath] = original;
+            }
+
+            var current = updates.TryGetValue(projectPath, out var pending) ? pending : original;
+            var updated = UpdateProjectTextForFileMove(current, projectDirectory, sourceFile, destFile);
+            if (!string.Equals(current, updated, StringComparison.Ordinal))
+                updates[projectPath] = updated;
+        }
+
+        return updates;
+    }
+
+    private Dictionary<string, string> ComposeProjectUpdates(IReadOnlyList<FileLocationPlan> plans)
+    {
+        var rewrites = new List<(string ProjectPath, string SourceFile, string DestinationFile)>();
+        foreach (var plan in plans)
+        {
+            foreach (var projectPath in plan.ProjectTexts.Keys)
+                rewrites.Add((projectPath, plan.SourceFile, plan.DestinationFile));
+        }
+
+        return ComposeProjectUpdates(rewrites);
+    }
+
     private void ApplyFileLocationUpdate(FileLocationPlan plan)
     {
         var destDirectory = Path.GetDirectoryName(plan.DestinationFile);
@@ -511,10 +1236,12 @@ public sealed class MoveTypeToNamespaceOperation
                 $"Destination file has no directory: {plan.DestinationFile}");
         }
 
+        var moved = false;
         try
         {
             Directory.CreateDirectory(destDirectory);
             RenameFileToMatchTypeOperation.MoveSourceFile(plan.SourceFile, plan.DestinationFile);
+            moved = true;
         }
         catch (IOException ex)
         {
@@ -524,19 +1251,31 @@ public sealed class MoveTypeToNamespaceOperation
                 ex);
         }
 
-        foreach (var (projectPath, projectText) in plan.ProjectTexts)
+        try
         {
-            try
+            foreach (var (projectPath, projectText) in plan.ProjectTexts)
+                TextFileEncoding.WriteAllText(projectPath, projectText);
+        }
+        catch (IOException ex)
+        {
+            if (moved)
             {
-                File.WriteAllText(projectPath, projectText);
+                try
+                {
+                    if (File.Exists(plan.DestinationFile))
+                        RenameFileToMatchTypeOperation.MoveSourceFile(plan.DestinationFile, plan.SourceFile);
+                }
+                catch
+                {
+                    // Best-effort rollback so a failed project write does not
+                    // leave source gone / dest created.
+                }
             }
-            catch (IOException ex)
-            {
-                throw new RefactoringException(
-                    ErrorCodes.FilesystemError,
-                    $"Failed to update project file: {ex.Message}",
-                    ex);
-            }
+
+            throw new RefactoringException(
+                ErrorCodes.FilesystemError,
+                $"Failed to update project file: {ex.Message}",
+                ex);
         }
 
         var updated = _context.Solution;
@@ -661,7 +1400,7 @@ public sealed class MoveTypeToNamespaceOperation
         if (!changed)
             return projectXml;
 
-        return SerializeProjectXml(document, projectXml);
+        return ProjectXmlHelpers.SerializeProjectXml(document, projectXml);
     }
 
     private static bool TryUpdateGlobOrListAttribute(
@@ -796,27 +1535,6 @@ public sealed class MoveTypeToNamespaceOperation
         return sb.ToString();
     }
 
-    private static string SerializeProjectXml(XDocument document, string originalXml)
-    {
-        var writerSettings = new System.Xml.XmlWriterSettings
-        {
-            OmitXmlDeclaration = !originalXml.Contains("<?xml", StringComparison.OrdinalIgnoreCase),
-            NewLineHandling = System.Xml.NewLineHandling.Replace,
-            NewLineChars = originalXml.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n",
-            Indent = false
-        };
-
-        using var writer = new StringWriter();
-        using (var xmlWriter = System.Xml.XmlWriter.Create(writer, writerSettings))
-        {
-            document.Save(xmlWriter);
-        }
-
-        var serialized = writer.ToString();
-        if (originalXml.EndsWith('\n') && !serialized.EndsWith('\n'))
-            serialized += writerSettings.NewLineChars;
-        return serialized;
-    }
 
     private Contracts.Models.SymbolInfo CreateSymbolInfo(
         SymbolResolutionResult resolution,
@@ -824,7 +1542,8 @@ public sealed class MoveTypeToNamespaceOperation
         string? newFilePath = null)
     {
         var oldNamespace = resolution.Symbol.ContainingNamespace.ToDisplayString();
-        var location = resolution.Declaration.GetLocation().GetLineSpan();
+        // Report the type identifier, not the first attribute list / modifier (#3274).
+        var location = resolution.Declaration.Identifier.GetLocation().GetLineSpan();
         var previousFile = resolution.Document.FilePath!;
         var line = location.StartLinePosition.Line + 1;
         var column = location.StartLinePosition.Character + 1;
@@ -851,26 +1570,17 @@ public sealed class MoveTypeToNamespaceOperation
         };
     }
 
-    private static Contracts.Enums.SymbolKind MapSymbolKind(INamedTypeSymbol symbol)
-    {
-        return symbol.TypeKind switch
-        {
-            TypeKind.Class => Contracts.Enums.SymbolKind.Class,
-            TypeKind.Struct => Contracts.Enums.SymbolKind.Struct,
-            TypeKind.Interface => Contracts.Enums.SymbolKind.Interface,
-            TypeKind.Enum => Contracts.Enums.SymbolKind.Enum,
-            TypeKind.Delegate => Contracts.Enums.SymbolKind.Delegate,
-            _ when symbol.IsRecord => Contracts.Enums.SymbolKind.Record,
-            _ => Contracts.Enums.SymbolKind.Class
-        };
-    }
+    private static Contracts.Enums.SymbolKind MapSymbolKind(INamedTypeSymbol symbol) =>
+        NamedTypeSymbolKindHelpers.Map(symbol);
 
     private RefactoringResult CreatePreviewResult(
         Guid operationId,
         MoveTypeToNamespaceParams @params,
         SymbolResolutionResult resolution,
         ChangeStats stats,
-        FileLocationPlan? filePlan)
+        FileLocationPlan? filePlan,
+        Solution newSolution,
+        int referencesUpdated)
     {
         var pendingChanges = new List<PendingChange>
         {
@@ -882,15 +1592,7 @@ public sealed class MoveTypeToNamespaceOperation
             }
         };
 
-        if (stats.UsingsAdded > 0)
-        {
-            pendingChanges.Add(new PendingChange
-            {
-                File = "(multiple files)",
-                ChangeType = ChangeKind.Modify,
-                Description = $"Add using directive for {@params.TargetNamespace} in {stats.UsingsAdded} file(s)"
-            });
-        }
+        pendingChanges.AddRange(CreateConsumerPendingChanges(@params, resolution, newSolution));
 
         if (filePlan != null)
         {
@@ -918,7 +1620,45 @@ public sealed class MoveTypeToNamespaceOperation
             }
         }
 
-        return RefactoringResult.PreviewResult(operationId, pendingChanges);
+        // Report the counts apply would report (they were dropped, #3089).
+        return new RefactoringResult
+        {
+            Success = true,
+            OperationId = operationId,
+            Preview = true,
+            PendingChanges = pendingChanges,
+            ReferencesUpdated = referencesUpdated,
+            UsingDirectivesAdded = stats.UsingsAdded,
+            UsingDirectivesRemoved = stats.UsingsRemoved
+        };
+    }
+
+    /// <summary>
+    /// One Modify entry per consumer file the move edits (usings added / removed, references
+    /// requalified), with its real path instead of a "(multiple files)" pseudo-path (#3089).
+    /// </summary>
+    private List<PendingChange> CreateConsumerPendingChanges(
+        MoveTypeToNamespaceParams @params,
+        SymbolResolutionResult resolution,
+        Solution newSolution)
+    {
+        var sourceFile = resolution.Document.FilePath;
+        var description =
+            $"Update using directives and references for {resolution.Symbol.Name} moved to {@params.TargetNamespace}";
+        return newSolution.GetChanges(_context.Solution)
+            .GetProjectChanges()
+            .SelectMany(project => project.GetChangedDocuments())
+            .Select(id => newSolution.GetDocument(id)?.FilePath)
+            .Where(path => path != null && !string.Equals(path, sourceFile, StringComparison.Ordinal))
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(path => path, StringComparer.Ordinal)
+            .Select(path => new PendingChange
+            {
+                File = path!,
+                ChangeType = ChangeKind.Modify,
+                Description = description
+            })
+            .ToList();
     }
 
     private sealed class ChangeStats

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Hierarchy;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,53 +33,61 @@ public sealed class PushMembersDownTool : IToolHandler
     public string Name => "push_members_down";
 
     /// <inheritdoc />
-    public string Description => "Move selected members from a base type down onto derived types.";
+    public string Description =>
+        "Move members from a base type down onto its derived types. Without allFiles, give sourceFile, typeName and members; allFiles pushes every pushable member of each eligible base type onto all its direct derived types and excludes typeName, line, column, members and targetDerivedTypes.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "typeName", "members" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Base class or interface"),
+            line = Line,
+            column = Column,
+            members = Strings("Members to move; an indexer is Item, this[] or this[int i]"),
+            targetDerivedTypes = Strings("Derived types to push to; omitted = all direct ones"),
+            leaveAbstract = Bool(false, "Keep abstract declarations on the base, add overrides below"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "typeName", "members" }
             },
-            sourceFile = new
+            new
             {
-                type = "string",
-                description = "Absolute path to the source file containing the base type"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the base class or interface"
-            },
-            members = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Names of members to move to derived types"
-            },
-            targetDerivedTypes = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Specific derived type names to push to. Uses all direct derived types if omitted."
-            },
-            leaveAbstract = new
-            {
-                type = "boolean",
-                description = "Leave abstract declarations on the base class and add overrides on derived types",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "typeName" } },
+                        new { required = new[] { "line" } },
+                        new { required = new[] { "column" } },
+                        new { required = new[] { "members" } },
+                        new { required = new[] { "targetDerivedTypes" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -108,8 +117,11 @@ public sealed class PushMembersDownTool : IToolHandler
             var @params = new PushMembersDownParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
-                Members = args.Members ?? new List<string>(),
+                Line = args.Line,
+                Column = args.Column,
+                Members = args.Members,
                 TargetDerivedTypes = args.TargetDerivedTypes,
                 LeaveAbstract = args.LeaveAbstract ?? false,
                 Preview = args.Preview ?? false
@@ -140,8 +152,11 @@ public sealed class PushMembersDownTool : IToolHandler
     private sealed class PushMembersDownArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string TypeName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? TypeName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
         public List<string>? Members { get; init; }
         public List<string>? TargetDerivedTypes { get; init; }
         public bool? LeaveAbstract { get; init; }

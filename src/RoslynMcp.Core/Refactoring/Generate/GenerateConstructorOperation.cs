@@ -1,16 +1,21 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
+using RoslynMcp.Contracts.Enums;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.FileSystem;
 using RoslynMcp.Core.Refactoring.Base;
+using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Workspace;
 
 namespace RoslynMcp.Core.Refactoring.Generate;
 
 /// <summary>
 /// Generates a constructor that initializes fields and/or properties.
+/// Honors optional <c>line</c> / <c>column</c> to disambiguate same-named
+/// types in one file (identifier preferred, then smallest containing type).
 /// Honors <c>includeProperties</c> when auto-collecting members: omitted / true
 /// keeps today's field + settable-property set; false uses instance fields only
 /// unless <c>members</c> names a property (named resolution still considers
@@ -37,14 +42,12 @@ namespace RoslynMcp.Core.Refactoring.Generate;
 /// Structs and record structs reject <c>protected</c> /
 /// <c>protected internal</c> / <c>private protected</c> (CS0666) before any
 /// generate, replace, or preview write. Primary constructors are not replaced.
+/// Optional <c>allFiles</c> walks every C# document (or the optional single
+/// <c>sourceFile</c>) and generates a constructor for every eligible type,
+/// skipping ineligible types rather than throwing.
 /// </summary>
 public sealed class GenerateConstructorOperation : RefactoringOperationBase<GenerateConstructorParams>
 {
-    private static readonly HashSet<string> ValidVisibilities = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "public", "private", "protected", "internal", "protected internal", "private protected"
-    };
-
     private static readonly HashSet<string> ProtectedVisibilities = new(StringComparer.OrdinalIgnoreCase)
     {
         "protected", "protected internal", "private protected"
@@ -77,19 +80,51 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
     /// </summary>
     internal static void Validate(GenerateConstructorParams @params)
     {
+        if (@params.AllFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(@params.TypeName) ||
+                @params.Members != null ||
+                @params.Line.HasValue ||
+                @params.Column.HasValue)
+            {
+                throw new RefactoringException(
+                    ErrorCodes.MissingRequiredParam,
+                    "allFiles cannot be combined with typeName, members, line, or column.");
+            }
+
+            ValidateConstructorShapeFlags(@params);
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(@params.SourceFile))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "sourceFile is required.");
 
         if (string.IsNullOrWhiteSpace(@params.TypeName))
             throw new RefactoringException(ErrorCodes.MissingRequiredParam, "typeName is required.");
 
-        if (!PathResolver.IsAbsolutePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be an absolute path.");
+        var sourceFile = @params.SourceFile!;
 
-        if (!PathResolver.IsValidCSharpFilePath(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.InvalidSourcePath, "sourceFile must be a .cs file.");
+        SourceFilePathHelpers.ValidateSourceFilePath(sourceFile);
 
-        if (!string.IsNullOrWhiteSpace(@params.Visibility) && !ValidVisibilities.Contains(@params.Visibility.Trim()))
+        if (@params.Line.HasValue && @params.Line.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidLineNumber, "Line number must be >= 1.");
+
+        if (@params.Column.HasValue && @params.Column.Value < 1)
+            throw new RefactoringException(ErrorCodes.InvalidColumnNumber, "column must be >= 1.");
+
+        ValidateConstructorShapeFlags(@params);
+
+        if (!File.Exists(sourceFile))
+            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {sourceFile}");
+    }
+
+    /// <summary>
+    /// Visibility and constructor-shape flag combos stay valid with
+    /// <c>allFiles</c> and keep today's reject-before-write rules.
+    /// </summary>
+    private static void ValidateConstructorShapeFlags(GenerateConstructorParams @params)
+    {
+        if (!string.IsNullOrWhiteSpace(@params.Visibility) && !VisibilityTokenHelpers.IsValidVisibility(@params.Visibility.Trim()))
             throw new RefactoringException(ErrorCodes.InvalidVisibility, $"Invalid visibility: {@params.Visibility}");
 
         if (@params.ClassBaseCopy && !@params.CopyConstructor)
@@ -105,9 +140,6 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                 ErrorCodes.CallBaseConflictsWithCopyConstructor,
                 "callBase cannot be combined with copyConstructor. Use classBaseCopy for copy-mode class chaining.");
         }
-
-        if (!File.Exists(@params.SourceFile))
-            throw new RefactoringException(ErrorCodes.SourceFileNotFound, $"Source file not found: {@params.SourceFile}");
     }
 
     /// <inheritdoc />
@@ -116,7 +148,10 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         GenerateConstructorParams @params,
         CancellationToken cancellationToken)
     {
-        var document = GetDocumentOrThrow(@params.SourceFile);
+        if (@params.AllFiles)
+            return await ExecuteAllFilesAsync(operationId, @params, cancellationToken);
+
+        var document = GetDocumentOrThrow(@params.SourceFile!);
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
 
@@ -125,10 +160,8 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
         }
 
-        // Find the type declaration
-        var typeDeclaration = root.DescendantNodes()
-            .OfType<TypeDeclarationSyntax>()
-            .FirstOrDefault(t => t.Identifier.Text == @params.TypeName);
+        // Find the type declaration (optional line/column disambiguates same-named types)
+        var typeDeclaration = TypeDeclarationHelpers.FindTypeDeclaration(root, @params.TypeName!, @params.Line, @params.Column);
 
         if (typeDeclaration == null)
         {
@@ -187,6 +220,13 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             throw new RefactoringException(
                 ErrorCodes.MemberNotFound,
                 "No members found to initialize in constructor.");
+        }
+
+        if (FindConditionallyDeclaredAssignedMember(typeSymbol, members, typeDeclaration) is { } conditional)
+        {
+            throw new RefactoringException(
+                ErrorCodes.CompilationError,
+                $"Cannot generate a constructor that assigns '{conditional.Name}' because it is declared under a preprocessor directive; the assignment would sit outside the directive (CS0117 / CS1061).");
         }
 
         // callBase prefix-matching uses generated parameter order. Inherited
@@ -284,19 +324,35 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                 @params.AddNullChecks && typeSymbol.IsReferenceType,
                 visibility,
                 addClassBaseCopy)
-            : GenerateConstructor(members, bodyMembers, typeDeclaration, @params.AddNullChecks, visibility, callBase.Initializer);
+            : GenerateConstructor(members, bodyMembers, typeDeclaration, typeSymbol, @params.AddNullChecks, visibility, callBase.Initializer);
         var replacing = exactMatch != null;
 
         // If preview mode, return without applying (but include generated constructor code)
         if (@params.Preview)
         {
             return await CreatePreviewResultAsync(
-                operationId, @params, bodyMembers, constructor, exactMatch, document.Project.Solution, copyParameterName, addClassBaseCopy, callBase, cancellationToken);
+                operationId, @params, bodyMembers, constructor, exactMatch, document.Project.Solution, copyParameterName, addClassBaseCopy, callBase, typeDeclaration, cancellationToken);
         }
 
         var solution = document.Project.Solution;
+        // Fresh instance per execution. A static annotation is shared
+        // across operations; after CommitChanges the in-memory solution
+        // can still carry it, so a later replaceExisting on another type
+        // would recover the stale node via FirstOrDefault.
+        SyntaxAnnotation? targetTypeAnnotation = null;
         if (replacing)
         {
+            // Annotate before the rewrite. Removing a constructor from an
+            // earlier same-file partial shifts both SpanStart and the
+            // physical line of a later selected partial — do not re-find
+            // with those stale values.
+            targetTypeAnnotation = new SyntaxAnnotation("generate-constructor-target-type");
+            root = root.ReplaceNode(
+                typeDeclaration,
+                typeDeclaration.WithAdditionalAnnotations(targetTypeAnnotation));
+            document = document.WithSyntaxRoot(root);
+            solution = document.Project.Solution;
+
             solution = await RemoveExistingConstructorAcrossPartialsAsync(
                 solution, typeSymbol, exactMatch!, cancellationToken);
             document = solution.GetDocument(document.Id)
@@ -305,14 +361,19 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                     $"Could not locate the document for type '{@params.TypeName}'.");
             root = await document.GetSyntaxRootAsync(cancellationToken)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
-            typeDeclaration = FindTypeDeclaration(root, @params.TypeName, typeDeclaration.SpanStart)
+            typeDeclaration = root.GetAnnotatedNodes(targetTypeAnnotation)
+                .OfType<TypeDeclarationSyntax>()
+                .FirstOrDefault()
                 ?? throw new RefactoringException(
                     ErrorCodes.TypeNotFound,
                     $"Type '{@params.TypeName}' not found in file.");
         }
 
-        // Add constructor to type
+        // Add constructor to type. Strip the per-execution annotation
+        // so it does not linger in the workspace after commit.
         var newTypeDeclaration = InsertConstructor(typeDeclaration, constructor);
+        if (targetTypeAnnotation != null)
+            newTypeDeclaration = (TypeDeclarationSyntax)newTypeDeclaration.WithoutAnnotations(targetTypeAnnotation);
         var newRoot = root.ReplaceNode(typeDeclaration, newTypeDeclaration);
 
         var newDocument = document.WithSyntaxRoot(newRoot);
@@ -330,12 +391,492 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             },
             new Contracts.Models.SymbolInfo
             {
-                Name = @params.TypeName,
-                FullyQualifiedName = @params.TypeName,
+                Name = @params.TypeName!,
+                FullyQualifiedName = @params.TypeName!,
                 Kind = Contracts.Enums.SymbolKind.Class
             },
             0,
             0);
+    }
+
+    /// <summary>
+    /// Walks every C# document (<c>FilePath</c> ends with <c>.cs</c>; same
+    /// document filter as <c>FormatDocumentOperation.ExecuteAllFilesAsync</c>
+    /// / <c>InlineConstantOperation.ExecuteAllFilesAsync</c> /
+    /// <c>MakeStaticOperation.ExecuteAllFilesAsync</c> /
+    /// <c>MakeNonStaticOperation.ExecuteAllFilesAsync</c> /
+    /// <c>EncapsulateFieldOperation.ExecuteAllFilesAsync</c>) and generates
+    /// a constructor for every eligible <see cref="TypeDeclarationSyntax"/>
+    /// (class / struct / record / record struct, including nested — same
+    /// node kind as <see cref="TypeDeclarationHelpers.FindTypeDeclaration"/>). Optional
+    /// <see cref="GenerateConstructorParams.SourceFile"/> limits via
+    /// <see cref="AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile"/>. Interface,
+    /// static, no-member, <c>ConstructorExists</c>, uneditable, CS0666,
+    /// CS8878, primary-constructor exact match, and otherwise ineligible
+    /// types are skipped rather than failing the walk. When a later
+    /// rewrite conflicts with an earlier one, the later claim is skipped.
+    /// When every type is a no-op, succeeds with empty changes.
+    /// </summary>
+    private async Task<RefactoringResult> ExecuteAllFilesAsync(
+        Guid operationId,
+        GenerateConstructorParams @params,
+        CancellationToken cancellationToken)
+    {
+        var originalSolution = Context.Solution;
+        var currentSolution = originalSolution;
+        var allDocuments = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        if (!string.IsNullOrWhiteSpace(@params.SourceFile))
+            allDocuments = AllFilesDocumentHelpers.FilterAllFilesDocumentsBySourceFile(allDocuments, @params.SourceFile!);
+
+        var generatedCountByDoc = new Dictionary<DocumentId, int>();
+        var processedTypes = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var document in allDocuments)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+                continue;
+
+            while (true)
+            {
+                var currentDocument = currentSolution.GetDocument(document.Id);
+                if (currentDocument == null || !DocumentEditableHelpers.IsDocumentEditable(currentDocument, Context.Workspace))
+                    break;
+
+                var root = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                var semanticModel = await currentDocument.GetSemanticModelAsync(cancellationToken);
+                if (root == null || semanticModel == null)
+                    break;
+
+                Solution? updated = null;
+                foreach (var typeDeclaration in TypeDeclarationHelpers.CollectTypeDeclarations(root))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var typeSymbol = semanticModel.GetDeclaredSymbol(typeDeclaration, cancellationToken) as INamedTypeSymbol;
+                    if (typeSymbol == null)
+                        continue;
+
+                    var typeKey = TypeWalkKeyHelpers.TypeWalkKey(currentDocument.Project.Id, typeSymbol);
+                    if (!processedTypes.Add(typeKey))
+                        continue;
+
+                    try
+                    {
+                        updated = await TryGenerateOneAsync(
+                            currentDocument,
+                            typeDeclaration,
+                            typeSymbol,
+                            @params,
+                            cancellationToken);
+                    }
+                    catch (RefactoringException)
+                    {
+                        // Skip interface / static / no-members /
+                        // ConstructorExists / uneditable / CS0666 /
+                        // CS8878 / primary-constructor / callBase
+                        // conflicts rather than failing the walk.
+                        updated = null;
+                    }
+
+                    if (updated != null)
+                        break;
+                }
+
+                if (updated == null)
+                    break;
+
+                currentSolution = updated;
+                generatedCountByDoc[document.Id] =
+                    generatedCountByDoc.GetValueOrDefault(document.Id) + 1;
+            }
+        }
+
+        var documentsToCompare = AllFilesDocumentHelpers.EnumerateCsharpDocuments(originalSolution);
+
+        var allPendingChanges = new List<PendingChange>();
+        var anyChanged = false;
+
+        foreach (var document in documentsToCompare)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var originalDocument = originalSolution.GetDocument(document.Id);
+            var currentDocument = currentSolution.GetDocument(document.Id);
+            if (originalDocument == null || currentDocument == null)
+                continue;
+
+            var beforeText = await originalDocument.GetTextAsync(cancellationToken);
+            var afterText = await currentDocument.GetTextAsync(cancellationToken);
+            if (beforeText.ContentEquals(afterText))
+                continue;
+
+            if (@params.Preview)
+            {
+                var originalRoot = await originalDocument.GetSyntaxRootAsync(cancellationToken);
+                var currentRoot = await currentDocument.GetSyntaxRootAsync(cancellationToken);
+                if (originalRoot == null || currentRoot == null)
+                    continue;
+
+                var span = originalRoot.GetLocation().GetLineSpan();
+                var generatedCount = generatedCountByDoc.GetValueOrDefault(document.Id);
+                allPendingChanges.Add(new PendingChange
+                {
+                    File = originalDocument.FilePath!,
+                    ChangeType = ChangeKind.Modify,
+                    Description = generatedCount > 0
+                        ? BuildAllFilesDescription(generatedCount)
+                        : "Update constructors generated in other files",
+                    BeforeSnippet = originalRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    AfterSnippet = currentRoot.NormalizeWhitespace().ToFullString().Trim(),
+                    StartLine = span.StartLinePosition.Line + 1,
+                    EndLine = span.EndLinePosition.Line + 1
+                });
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (@params.Preview)
+            return RefactoringResult.PreviewResult(operationId, allPendingChanges);
+
+        if (anyChanged)
+        {
+            var commitResult = await CommitChangesAsync(currentSolution, cancellationToken);
+            return RefactoringResult.Succeeded(operationId,
+                new FileChanges
+                {
+                    FilesModified = commitResult.FilesModified,
+                    FilesCreated = commitResult.FilesCreated,
+                    FilesDeleted = commitResult.FilesDeleted
+                },
+                null, 0, 0);
+        }
+
+        return RefactoringResult.Succeeded(operationId,
+            new FileChanges { FilesModified = [], FilesCreated = [], FilesDeleted = [] },
+            null, 0, 0);
+    }
+
+    /// <summary>
+    /// Preview description for a file that generated
+    /// <paramref name="generatedCount"/> constructors.
+    /// </summary>
+    internal static string BuildAllFilesDescription(int generatedCount) =>
+        generatedCount == 1
+            ? "Generate constructor"
+            : $"Generate {generatedCount} constructors";
+
+    private async Task<Solution?> TryGenerateOneAsync(
+        Document document,
+        TypeDeclarationSyntax typeDeclaration,
+        INamedTypeSymbol typeSymbol,
+        GenerateConstructorParams @params,
+        CancellationToken cancellationToken)
+    {
+        if (!DocumentEditableHelpers.IsDocumentEditable(document, Context.Workspace))
+            return null;
+
+        // Interfaces have no instance fields to initialize; skip rather
+        // than inventing a constructor (CS0526).
+        if (typeSymbol.TypeKind == TypeKind.Interface || typeDeclaration is InterfaceDeclarationSyntax)
+            return null;
+
+        if (typeSymbol.IsStatic)
+            return null;
+
+        var visibility = ResolveVisibility(@params.Visibility);
+        if (typeSymbol.TypeKind == TypeKind.Struct && ProtectedVisibilities.Contains(visibility))
+            return null;
+
+        if (@params.CopyConstructor &&
+            typeSymbol.IsRecord &&
+            !typeSymbol.IsSealed &&
+            !UnsealedRecordCopyVisibilities.Contains(visibility))
+        {
+            return null;
+        }
+
+        List<ISymbol> members;
+        try
+        {
+            members = GetMembersToInitialize(
+                typeSymbol,
+                requestedMembers: null,
+                @params.IncludeProperties,
+                @params.IncludeInheritedMembers,
+                @params.CopyConstructor);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        if (members.Count == 0)
+            return null;
+
+        if (FindConditionallyDeclaredAssignedMember(typeSymbol, members, typeDeclaration) != null)
+            return null;
+
+        if (@params.CallBase && !@params.CopyConstructor && IsEligibleForCallBase(typeSymbol))
+            members = OrderMembersForCallBase(members, typeSymbol);
+
+        var parameterTypes = @params.CopyConstructor
+            ? new List<ITypeSymbol> { typeSymbol }
+            : members.Select(GetMemberType).ToList();
+        var newParamCount = parameterTypes.Count;
+        var copyParameterName = @params.CopyConstructor ? ChooseCopyParameterName(typeSymbol) : null;
+        IMethodSymbol? exactMatch = null;
+
+        foreach (var ctor in typeSymbol.Constructors.Where(c => !c.IsImplicitlyDeclared))
+        {
+            if (HasExactSignature(ctor, parameterTypes))
+            {
+                if (@params.ReplaceExisting && !IsPrimaryConstructor(ctor))
+                {
+                    exactMatch = ctor;
+                    continue;
+                }
+
+                return null;
+            }
+
+            var requiredParams = ctor.Parameters.TakeWhile(p => !p.IsOptional).ToList();
+
+            if (requiredParams.Count <= newParamCount && ctor.Parameters.Length >= newParamCount)
+            {
+                if (ParametersMatchGeneratedSignature(ctor.Parameters.Take(newParamCount), parameterTypes))
+                    return null;
+            }
+
+            if (requiredParams.Count == newParamCount &&
+                ParametersMatchGeneratedSignature(requiredParams, parameterTypes))
+            {
+                return null;
+            }
+        }
+
+        var addClassBaseCopy = @params.CopyConstructor
+            && @params.ClassBaseCopy
+            && TryGetClassBaseCopyInitializer(typeSymbol);
+
+        CallBaseResolution callBase;
+        try
+        {
+            callBase = @params.CallBase && !@params.CopyConstructor
+                ? ResolveCallBaseInitializer(typeSymbol, members)
+                : CallBaseResolution.None;
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+
+        var bodyMembers = addClassBaseCopy
+            ? members.Where(m => SymbolEqualityComparer.Default.Equals(m.ContainingType, typeSymbol)).ToList()
+            : callBase.PassedThroughCount > 0
+                ? members.Skip(callBase.PassedThroughCount).ToList()
+                : members;
+
+        var constructor = @params.CopyConstructor
+            ? GenerateCopyConstructor(
+                bodyMembers,
+                typeDeclaration,
+                typeSymbol,
+                copyParameterName!,
+                @params.AddNullChecks && typeSymbol.IsReferenceType,
+                visibility,
+                addClassBaseCopy)
+            : GenerateConstructor(members, bodyMembers, typeDeclaration, typeSymbol, @params.AddNullChecks, visibility, callBase.Initializer);
+
+        try
+        {
+            return await ApplyConstructorToSolutionAsync(
+                document.Project.Solution,
+                document,
+                typeDeclaration,
+                typeSymbol,
+                constructor,
+                exactMatch,
+                typeSymbol.Name,
+                cancellationToken);
+        }
+        catch (RefactoringException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<Solution> ApplyConstructorToSolutionAsync(
+        Solution solution,
+        Document document,
+        TypeDeclarationSyntax typeDeclaration,
+        INamedTypeSymbol typeSymbol,
+        ConstructorDeclarationSyntax constructor,
+        IMethodSymbol? exactMatch,
+        string typeName,
+        CancellationToken cancellationToken)
+    {
+        var root = await document.GetSyntaxRootAsync(cancellationToken)
+            ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+        SyntaxAnnotation? targetTypeAnnotation = null;
+        if (exactMatch != null)
+        {
+            targetTypeAnnotation = new SyntaxAnnotation("generate-constructor-target-type");
+            root = root.ReplaceNode(
+                typeDeclaration,
+                typeDeclaration.WithAdditionalAnnotations(targetTypeAnnotation));
+            document = document.WithSyntaxRoot(root);
+            solution = document.Project.Solution;
+
+            solution = await RemoveExistingConstructorAcrossPartialsAsync(
+                solution, typeSymbol, exactMatch, cancellationToken);
+            document = solution.GetDocument(document.Id)
+                ?? throw new RefactoringException(
+                    ErrorCodes.DocumentNotEditable,
+                    $"Could not locate the document for type '{typeName}'.");
+            root = await document.GetSyntaxRootAsync(cancellationToken)
+                ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
+            typeDeclaration = root.GetAnnotatedNodes(targetTypeAnnotation)
+                .OfType<TypeDeclarationSyntax>()
+                .FirstOrDefault()
+                ?? throw new RefactoringException(
+                    ErrorCodes.TypeNotFound,
+                    $"Type '{typeName}' not found in file.");
+        }
+
+        var newTypeDeclaration = InsertConstructor(typeDeclaration, constructor);
+        if (targetTypeAnnotation != null)
+            newTypeDeclaration = (TypeDeclarationSyntax)newTypeDeclaration.WithoutAnnotations(targetTypeAnnotation);
+        var newRoot = root.ReplaceNode(typeDeclaration, newTypeDeclaration);
+        return document.WithSyntaxRoot(newRoot).Project.Solution;
+    }
+
+    /// <summary>
+    /// A member (or leftover struct field / field-like event that must be
+    /// assigned by name) declared under <c>#if</c> / <c>#elif</c> /
+    /// <c>#else</c> cannot safely be assigned by a constructor that sits
+    /// outside that directive (CS0117 / CS1061 in other configurations).
+    /// A leftover is only a problem when the struct would emit
+    /// <c>this.M = default;</c> rather than <c>: this()</c> — i.e. when it
+    /// has a member initializer or a user-declared parameterless constructor.
+    /// #3481
+    /// </summary>
+    private static ISymbol? FindConditionallyDeclaredAssignedMember(
+        INamedTypeSymbol typeSymbol,
+        IReadOnlyList<ISymbol> members,
+        TypeDeclarationSyntax typeDeclaration)
+    {
+        var originStart = GetConditionalOrigin(typeDeclaration);
+        foreach (var member in members)
+        {
+            if (IsDeclaredUnderConditionalDirective(member, typeDeclaration, originStart))
+                return member;
+        }
+
+        // : this() zero-initializes leftovers without naming them, so a
+        // leftover under #if is safe unless that path is not used.
+        if (RequiresStructDefiniteAssignment(typeSymbol, typeDeclaration.SyntaxTree)
+            && MustAssignStructLeftoversByName(typeSymbol))
+        {
+            foreach (var leftover in GetUnassignedStructMembers(typeSymbol, members))
+            {
+                if (IsDeclaredUnderConditionalDirective(leftover, typeDeclaration, originStart))
+                    return leftover;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool MustAssignStructLeftoversByName(INamedTypeSymbol typeSymbol) =>
+        HasUserDeclaredParameterlessInstanceConstructor(typeSymbol)
+        || HasInstanceMemberInitializers(typeSymbol);
+
+    private static bool IsDeclaredUnderConditionalDirective(
+        ISymbol member,
+        TypeDeclarationSyntax typeDeclaration,
+        int originStart)
+    {
+        foreach (var syntaxRef in member.DeclaringSyntaxReferences)
+        {
+            var node = syntaxRef.GetSyntax();
+            if (IsInsideConditionalDirectiveRegion(
+                    node, typeDeclaration.SyntaxTree, originStart))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="node"/> is inside a conditional directive
+    /// region that does not also wrap the constructor insertion point.
+    /// <c>#if</c> blocks that wrap the whole type, namespace, or an outer
+    /// type are ignored when the constructor would be inserted in the same
+    /// region. A member in a different syntax tree is refused whenever any
+    /// <c>#if</c> wraps it. <c>#region</c> is ignored.
+    /// </summary>
+    internal static bool IsInsideConditionalDirectiveRegion(
+        SyntaxNode node,
+        SyntaxTree originTree,
+        int originStart)
+    {
+        var openAtMember = GetOpenConditionalDirectives(node.SyntaxTree, node.SpanStart);
+        if (openAtMember.Count == 0)
+            return false;
+
+        if (node.SyntaxTree != originTree)
+            return true;
+
+        var openAtOrigin = GetOpenConditionalDirectives(originTree, originStart);
+        return openAtMember.Any(directive =>
+            openAtOrigin.All(origin => !ReferenceEquals(origin, directive)));
+    }
+
+    private static List<DirectiveTriviaSyntax> GetOpenConditionalDirectives(
+        SyntaxTree tree, int position)
+    {
+        var open = new List<DirectiveTriviaSyntax>();
+        for (var directive = tree.GetRoot().GetFirstDirective();
+             directive != null && directive.SpanStart <= position;
+             directive = directive.GetNextDirective())
+        {
+            switch (directive.Kind())
+            {
+                case SyntaxKind.IfDirectiveTrivia:
+                    open.Add(directive);
+                    break;
+                case SyntaxKind.EndIfDirectiveTrivia:
+                    if (open.Count > 0)
+                        open.RemoveAt(open.Count - 1);
+                    break;
+            }
+        }
+
+        return open;
+    }
+
+    /// <summary>
+    /// Origin for <see cref="IsInsideConditionalDirectiveRegion"/>: the
+    /// start of the type body, so <c>#if</c> wrappers around the type,
+    /// namespace, or an outer type are shared with the constructor, while
+    /// directives that open after the opening brace are not. Constructor
+    /// insertion itself is placed after the closing <c>#endif</c> of any
+    /// member-level region that contains the last field or constructor
+    /// (<see cref="InsertConstructor"/>, #2585).
+    /// </summary>
+    private static int GetConditionalOrigin(TypeDeclarationSyntax typeDeclaration)
+    {
+        if (!typeDeclaration.OpenBraceToken.IsMissing)
+            return typeDeclaration.OpenBraceToken.Span.End;
+
+        return typeDeclaration.SpanStart;
     }
 
     private static List<ISymbol> GetMembersToInitialize(
@@ -349,13 +890,14 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         var hasRequestedMembers = requestedMembers != null && requestedMembers.Count > 0;
 
         CollectDeclaredMembers(
-            typeSymbol, typeSymbol, allMembers, includeProperties, hasRequestedMembers, requireAccessible: false);
+            typeSymbol, typeSymbol, allMembers, includeProperties, hasRequestedMembers, requireAccessible: false,
+            includeGetOnlyAutoProperties: copyConstructor);
 
         if (includeInheritedMembers)
         {
             for (var baseType = typeSymbol.BaseType; baseType != null; baseType = baseType.BaseType)
             {
-                if (IsObjectOrValueType(baseType))
+                if (NamedTypeHelpers.IsObjectOrValueType(baseType))
                     break;
 
                 CollectDeclaredMembers(
@@ -444,7 +986,8 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         List<ISymbol> members,
         bool includeProperties,
         bool hasRequestedMembers,
-        bool requireAccessible)
+        bool requireAccessible,
+        bool includeGetOnlyAutoProperties = false)
     {
         foreach (var field in declaringType.GetMembers().OfType<IFieldSymbol>())
         {
@@ -455,7 +998,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                 continue;
             if (requireAccessible && !IsAccessibleFrom(field, fromType))
                 continue;
-            if (requireAccessible && IsHiddenFrom(field, fromType))
+            if (requireAccessible && MemberHidingHelpers.IsHiddenFrom(field, fromType))
                 continue;
             members.Add(field);
         }
@@ -467,44 +1010,27 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         {
             foreach (var prop in declaringType.GetMembers().OfType<IPropertySymbol>())
             {
-                if (prop.IsStatic || prop.IsReadOnly || prop.SetMethod == null || prop.IsImplicitlyDeclared || prop.IsIndexer)
+                // A copy constructor of the declaring type can assign its own get-only auto-properties
+                // (this.Id = other.Id); skipping them silently lost their state in every copy (#3170).
+                var isOwnGetOnlyAutoProperty = includeGetOnlyAutoProperties && !requireAccessible &&
+                    !prop.IsStatic && !prop.IsIndexer && !prop.IsImplicitlyDeclared && prop.SetMethod == null &&
+                    IsAutoProperty(prop, declaringType);
+                if (!isOwnGetOnlyAutoProperty &&
+                    (prop.IsStatic || prop.IsReadOnly || prop.SetMethod == null || prop.IsImplicitlyDeclared || prop.IsIndexer))
                     continue;
                 if (requireAccessible && !IsAccessibleFrom(prop, fromType))
                     continue;
-                if (requireAccessible && IsHiddenFrom(prop, fromType))
+                if (requireAccessible && MemberHidingHelpers.IsHiddenFrom(prop, fromType))
                     continue;
                 members.Add(prop);
             }
         }
     }
 
-    private static bool IsObjectOrValueType(INamedTypeSymbol type) =>
-        type.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType;
-
-    /// <summary>
-    /// True when a closer type hides or overrides <paramref name="member"/> so
-    /// <c>this.Name</c> would bind to that closer member (or fail to compile)
-    /// instead of the inherited one. Any non-implicit closer member with the
-    /// same name counts as a hider, including methods and nested types.
-    /// Implicit members (for example auto-property backing fields) are ignored.
-    /// </summary>
-    private static bool IsHiddenFrom(ISymbol member, INamedTypeSymbol fromType)
-    {
-        var declaring = member.ContainingType;
-        for (var current = fromType;
-             current != null && !SymbolEqualityComparer.Default.Equals(current, declaring);
-             current = current.BaseType)
-        {
-            foreach (var candidate in current.GetMembers(member.Name))
-            {
-                if (candidate.IsImplicitlyDeclared)
-                    continue;
-                return true;
-            }
-        }
-
-        return false;
-    }
+    private static bool IsAutoProperty(IPropertySymbol property, INamedTypeSymbol declaringType) =>
+        declaringType.GetMembers()
+            .OfType<IFieldSymbol>()
+            .Any(f => SymbolEqualityComparer.Default.Equals(f.AssociatedSymbol, property));
 
     /// <summary>
     /// True when <paramref name="member"/> can be assigned as <c>this.Name</c> from
@@ -516,35 +1042,10 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
     {
         var accessibility = member.DeclaredAccessibility;
         if (member is IPropertySymbol { SetMethod: { } setter })
-            accessibility = MoreRestrictive(accessibility, setter.DeclaredAccessibility);
+            accessibility = MoreRestrictiveAccessibilityHelpers.MoreRestrictive(accessibility, setter.DeclaredAccessibility);
 
-        return accessibility switch
-        {
-            Accessibility.Public => true,
-            Accessibility.Protected => true,
-            Accessibility.ProtectedOrInternal => true,
-            Accessibility.Internal => SameAssembly(member, fromType),
-            Accessibility.ProtectedAndInternal => SameAssembly(member, fromType),
-            _ => false
-        };
+        return MoreRestrictiveAccessibilityHelpers.IsAccessibilityVisibleFrom(accessibility, member, fromType);
     }
-
-    private static Accessibility MoreRestrictive(Accessibility left, Accessibility right) =>
-        AccessibilityRank(left) <= AccessibilityRank(right) ? left : right;
-
-    private static int AccessibilityRank(Accessibility accessibility) => accessibility switch
-    {
-        Accessibility.Private => 0,
-        Accessibility.ProtectedAndInternal => 1,
-        Accessibility.Internal => 2,
-        Accessibility.Protected => 3,
-        Accessibility.ProtectedOrInternal => 4,
-        Accessibility.Public => 5,
-        _ => 0
-    };
-
-    private static bool SameAssembly(ISymbol member, INamedTypeSymbol fromType) =>
-        SymbolEqualityComparer.Default.Equals(member.ContainingAssembly, fromType.ContainingAssembly);
 
     /// <summary>
     /// Copy mode emits <c>other.Member</c>, so the member must be readable.
@@ -566,15 +1067,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
     }
 
     private static bool IsAccessorAccessibleFrom(IMethodSymbol accessor, INamedTypeSymbol fromType) =>
-        accessor.DeclaredAccessibility switch
-        {
-            Accessibility.Public => true,
-            Accessibility.Protected => true,
-            Accessibility.ProtectedOrInternal => true,
-            Accessibility.Internal => SameAssembly(accessor, fromType),
-            Accessibility.ProtectedAndInternal => SameAssembly(accessor, fromType),
-            _ => false
-        };
+        MoreRestrictiveAccessibilityHelpers.IsAccessibilityVisibleFrom(accessor.DeclaredAccessibility, accessor, fromType);
 
     /// <summary>
     /// True when <paramref name="constructor"/> has the same parameter count, types
@@ -670,19 +1163,23 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
 
         foreach (var (tree, byPart) in membersByTreeAndPart)
         {
-            var document = solution.GetDocument(tree)
-                ?? throw new RefactoringException(
-                    ErrorCodes.DocumentNotEditable,
-                    $"Could not locate a declaring document for type '{typeSymbol.Name}'.");
+            var document = DocumentForTreeHelpers.GetDocumentForTree(solution, tree, typeSymbol.Name);
             var root = await document.GetSyntaxRootAsync(cancellationToken)
                 ?? throw new RefactoringException(ErrorCodes.RoslynError, "Could not parse file.");
 
             var replacements = new Dictionary<TypeDeclarationSyntax, TypeDeclarationSyntax>();
             foreach (var reference in typeSymbol.DeclaringSyntaxReferences)
             {
-                if (reference.SyntaxTree != tree)
+                if (!TypePartRematch.SameSyntaxTree(reference.SyntaxTree, tree))
                     continue;
-                if (await reference.GetSyntaxAsync(cancellationToken) is not TypeDeclarationSyntax part)
+                if (await reference.GetSyntaxAsync(cancellationToken) is not TypeDeclarationSyntax originalPart)
+                    continue;
+                // The solution root may already carry a target-type
+                // annotation (new tree). Rematch by span — annotation does
+                // not change SpanStart — so ReplaceNodes sees nodes from
+                // this root and keeps the annotation on the selected type.
+                var part = TypePartRematch.RematchTypeDeclaration(root, originalPart);
+                if (part == null)
                     continue;
                 if (!byPart.TryGetValue(part.SpanStart, out var keys) || keys.Count == 0)
                     continue;
@@ -703,14 +1200,6 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         return solution;
     }
 
-    private static TypeDeclarationSyntax? FindTypeDeclaration(SyntaxNode root, string typeName, int preferredSpanStart)
-    {
-        var matches = root.DescendantNodes().OfType<TypeDeclarationSyntax>()
-            .Where(t => t.Identifier.Text == typeName)
-            .ToList();
-        return matches.FirstOrDefault(t => t.SpanStart == preferredSpanStart) ?? matches.FirstOrDefault();
-    }
-
     private static ITypeSymbol GetMemberType(ISymbol member)
     {
         return member switch
@@ -728,6 +1217,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         List<ISymbol> parameterMembers,
         List<ISymbol> bodyMembers,
         TypeDeclarationSyntax typeDeclaration,
+        INamedTypeSymbol typeSymbol,
         bool addNullChecks,
         string visibility,
         ConstructorInitializerSyntax? initializer)
@@ -740,7 +1230,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             var type = GetMemberType(member);
             var paramName = ToCamelCase(member.Name);
 
-            var parameter = SyntaxFactory.Parameter(SyntaxFactory.Identifier(paramName))
+            var parameter = SyntaxFactory.Parameter(SyntaxGenerationHelper.EscapedIdentifier(paramName))
                 .WithType(SyntaxFactory.ParseTypeName(type.ToDisplayString()).WithTrailingTrivia(SyntaxFactory.Space));
 
             parameters.Add(parameter);
@@ -776,28 +1266,27 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             if (member.Name == paramName || member.Name.Equals(paramName, StringComparison.OrdinalIgnoreCase))
             {
                 // Need to disambiguate with "this."
-                left = SyntaxFactory.MemberAccessExpression(
-                    SyntaxKind.SimpleMemberAccessExpression,
-                    SyntaxFactory.ThisExpression(),
-                    SyntaxFactory.IdentifierName(member.Name));
+                left = SyntaxGenerationHelper.ThisMemberAccess(member.Name);
             }
             else
             {
-                left = SyntaxFactory.IdentifierName(member.Name);
+                left = SyntaxGenerationHelper.CreateEscapedIdentifierName(member.Name);
             }
 
             var assignment = SyntaxFactory.ExpressionStatement(
                 SyntaxFactory.AssignmentExpression(
                     SyntaxKind.SimpleAssignmentExpression,
                     left,
-                    SyntaxFactory.IdentifierName(paramName)));
+                    SyntaxGenerationHelper.CreateEscapedIdentifierName(paramName)));
 
             statements.Add(assignment);
         }
 
+        initializer = ApplyStructDefiniteAssignment(typeSymbol, typeDeclaration, bodyMembers, statements, initializer);
+
         // Build constructor
         var constructor = SyntaxFactory.ConstructorDeclaration(typeDeclaration.Identifier)
-            .WithModifiers(SyntaxFactory.TokenList(ParseVisibilityTokens(visibility)))
+            .WithModifiers(SyntaxFactory.TokenList(VisibilityTokenHelpers.ParseVisibilityTokens(visibility)))
             .WithParameterList(SyntaxFactory.ParameterList(SyntaxFactory.SeparatedList(parameters)))
             .WithBody(SyntaxFactory.Block(statements));
 
@@ -828,8 +1317,8 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         string visibility,
         bool addClassBaseCopy)
     {
-        var selfTypeName = GetSelfTypeName(typeDeclaration);
-        var parameter = SyntaxFactory.Parameter(SyntaxFactory.Identifier(parameterName))
+        var selfTypeName = TypeDeclarationHelpers.GetSelfTypeName(typeDeclaration);
+        var parameter = SyntaxFactory.Parameter(SyntaxGenerationHelper.EscapedIdentifier(parameterName))
             .WithType(SyntaxFactory.ParseTypeName(selfTypeName).WithTrailingTrivia(SyntaxFactory.Space));
 
         var statements = new List<StatementSyntax>();
@@ -839,14 +1328,11 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
 
         foreach (var member in members)
         {
-            var left = SyntaxFactory.MemberAccessExpression(
-                SyntaxKind.SimpleMemberAccessExpression,
-                SyntaxFactory.ThisExpression(),
-                SyntaxFactory.IdentifierName(member.Name));
+            var left = SyntaxGenerationHelper.ThisMemberAccess(member.Name);
             var right = SyntaxFactory.MemberAccessExpression(
                 SyntaxKind.SimpleMemberAccessExpression,
-                SyntaxFactory.IdentifierName(parameterName),
-                SyntaxFactory.IdentifierName(member.Name));
+                SyntaxGenerationHelper.CreateEscapedIdentifierName(parameterName),
+                SyntaxGenerationHelper.CreateEscapedIdentifierName(member.Name));
 
             statements.Add(SyntaxFactory.ExpressionStatement(
                 SyntaxFactory.AssignmentExpression(
@@ -855,27 +1341,213 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                     right)));
         }
 
+        ConstructorInitializerSyntax? initializer = null;
+        if (RequiresRecordBaseCopyInitializer(typeSymbol) || addClassBaseCopy)
+        {
+            initializer = SyntaxFactory.ConstructorInitializer(
+                SyntaxKind.BaseConstructorInitializer,
+                SyntaxFactory.ArgumentList(
+                    SyntaxFactory.SingletonSeparatedList(
+                        SyntaxFactory.Argument(
+                            CreateBaseCopyInitializerArgument(
+                                typeSymbol, parameterName, addClassBaseCopy)))));
+        }
+
+        initializer = ApplyStructDefiniteAssignment(typeSymbol, typeDeclaration, members, statements, initializer);
+
         var constructor = SyntaxFactory.ConstructorDeclaration(typeDeclaration.Identifier)
-            .WithModifiers(SyntaxFactory.TokenList(ParseVisibilityTokens(visibility)))
+            .WithModifiers(SyntaxFactory.TokenList(VisibilityTokenHelpers.ParseVisibilityTokens(visibility)))
             .WithParameterList(SyntaxFactory.ParameterList(SyntaxFactory.SingletonSeparatedList(parameter)))
             .WithBody(SyntaxFactory.Block(statements));
 
-        // Record language rule (CS8868) keeps : base(other). Class base-copy
-        // casts to the immediate base type so Base(Base) wins over Base(IFoo)
-        // / a more-specific inaccessible Base(Derived).
-        if (RequiresRecordBaseCopyInitializer(typeSymbol) || addClassBaseCopy)
-        {
-            constructor = constructor.WithInitializer(
-                SyntaxFactory.ConstructorInitializer(
-                    SyntaxKind.BaseConstructorInitializer,
-                    SyntaxFactory.ArgumentList(
-                        SyntaxFactory.SingletonSeparatedList(
-                            SyntaxFactory.Argument(
-                                CreateBaseCopyInitializerArgument(
-                                    typeSymbol, parameterName, addClassBaseCopy))))));
-        }
+        if (initializer != null)
+            constructor = constructor.WithInitializer(initializer);
 
         return constructor.NormalizeWhitespace();
+    }
+
+    /// <summary>
+    /// On a struct compiled with LangVersion &lt; 11, a constructor must
+    /// definitely assign every instance field and auto-property (CS0171 /
+    /// CS0843). Prefer <c>: this()</c> when the struct has no user-declared
+    /// parameterless constructor; otherwise assign leftover members to
+    /// <c>default</c>. C# 11+ auto-default structs are left unchanged (#3271).
+    /// </summary>
+    private static ConstructorInitializerSyntax? ApplyStructDefiniteAssignment(
+        INamedTypeSymbol typeSymbol,
+        TypeDeclarationSyntax typeDeclaration,
+        IReadOnlyList<ISymbol> assignedMembers,
+        List<StatementSyntax> statements,
+        ConstructorInitializerSyntax? initializer)
+    {
+        if (!RequiresStructDefiniteAssignment(typeSymbol, typeDeclaration.SyntaxTree))
+            return initializer;
+
+        var leftovers = GetUnassignedStructMembers(typeSymbol, assignedMembers);
+        if (leftovers.Count == 0)
+            return initializer;
+
+        // : this() on a struct without a user-declared parameterless ctor calls the
+        // implicit zero-initializer, which skips declaration initializers, so fall
+        // back to explicit default assignments whenever any initializer must run.
+        if (initializer == null
+            && !HasUserDeclaredParameterlessInstanceConstructor(typeSymbol)
+            && !HasInstanceMemberInitializers(typeSymbol))
+        {
+            return SyntaxFactory.ConstructorInitializer(
+                SyntaxKind.ThisConstructorInitializer,
+                SyntaxFactory.ArgumentList());
+        }
+
+        foreach (var leftover in leftovers)
+            statements.Add(CreateDefaultAssignment(leftover));
+
+        return initializer;
+    }
+
+    private static bool HasInstanceMemberInitializers(INamedTypeSymbol typeSymbol)
+    {
+        foreach (var field in typeSymbol.GetMembers().OfType<IFieldSymbol>())
+        {
+            if (field.IsStatic || field.IsConst)
+                continue;
+
+            ISymbol member = field.IsImplicitlyDeclared && field.AssociatedSymbol is IPropertySymbol property
+                ? property
+                : field;
+            if (HasDeclarationInitializer(member))
+                return true;
+        }
+
+        foreach (var eventSymbol in typeSymbol.GetMembers().OfType<IEventSymbol>())
+        {
+            if (!eventSymbol.IsStatic && HasDeclarationInitializer(eventSymbol))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool RequiresStructDefiniteAssignment(INamedTypeSymbol typeSymbol, SyntaxTree tree)
+    {
+        if (typeSymbol.TypeKind != TypeKind.Struct)
+            return false;
+        if (tree.Options is not CSharpParseOptions parseOptions)
+            return false;
+
+        return parseOptions.LanguageVersion.MapSpecifiedToEffectiveVersion() < LanguageVersion.CSharp11;
+    }
+
+    private static bool HasUserDeclaredParameterlessInstanceConstructor(INamedTypeSymbol typeSymbol)
+    {
+        foreach (var constructor in typeSymbol.InstanceConstructors)
+        {
+            if (!constructor.IsImplicitlyDeclared && constructor.Parameters.Length == 0)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static List<ISymbol> GetUnassignedStructMembers(
+        INamedTypeSymbol typeSymbol,
+        IReadOnlyList<ISymbol> assignedMembers)
+    {
+        var assigned = new HashSet<ISymbol>(assignedMembers, SymbolEqualityComparer.Default);
+        var leftovers = new List<ISymbol>();
+
+        foreach (var field in typeSymbol.GetMembers().OfType<IFieldSymbol>())
+        {
+            if (field.IsStatic || field.IsConst)
+                continue;
+
+            if (field.IsImplicitlyDeclared)
+            {
+                if (field.AssociatedSymbol is IPropertySymbol property
+                    && !property.IsIndexer
+                    && !assigned.Contains(property)
+                    && !HasDeclarationInitializer(property))
+                {
+                    leftovers.Add(property);
+                }
+
+                continue;
+            }
+
+            if (!assigned.Contains(field) && !HasDeclarationInitializer(field))
+                leftovers.Add(field);
+        }
+
+        // A field-like event (`public event Action E;`) has a compiler-generated
+        // backing field that must also be definitely assigned (CS0171). Its
+        // backing field is not surfaced as an ordinary field above, so look at
+        // the events themselves; `this.E = default;` assigns that field.
+        foreach (var eventSymbol in typeSymbol.GetMembers().OfType<IEventSymbol>())
+        {
+            if (eventSymbol.IsStatic
+                || !IsFieldLikeEvent(eventSymbol)
+                || assigned.Contains(eventSymbol)
+                || HasDeclarationInitializer(eventSymbol))
+            {
+                continue;
+            }
+
+            leftovers.Add(eventSymbol);
+        }
+
+        return leftovers;
+    }
+
+    /// <summary>
+    /// True for a field-like event (<c>event Action E;</c>), which owns an
+    /// implicit backing field; false for events with explicit
+    /// <c>add</c>/<c>remove</c> accessors, which store nothing in the struct.
+    /// </summary>
+    private static bool IsFieldLikeEvent(IEventSymbol eventSymbol)
+    {
+        if (eventSymbol.IsAbstract || eventSymbol.IsExtern)
+            return false;
+
+        foreach (var reference in eventSymbol.DeclaringSyntaxReferences)
+        {
+            if (reference.GetSyntax() is VariableDeclaratorSyntax
+                { Parent: VariableDeclarationSyntax { Parent: EventFieldDeclarationSyntax } })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when the member's declaration carries an initializer
+    /// (<c>int _x = 42;</c> / <c>int P { get; } = 42;</c>); the initializer
+    /// already definitely assigns it, so it must not be overwritten with
+    /// <c>default</c>.
+    /// </summary>
+    private static bool HasDeclarationInitializer(ISymbol member)
+    {
+        foreach (var reference in member.DeclaringSyntaxReferences)
+        {
+            var syntax = reference.GetSyntax();
+            if (syntax is VariableDeclaratorSyntax { Initializer: not null }
+                or PropertyDeclarationSyntax { Initializer: not null })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static StatementSyntax CreateDefaultAssignment(ISymbol member)
+    {
+        return SyntaxFactory.ExpressionStatement(
+            SyntaxFactory.AssignmentExpression(
+                SyntaxKind.SimpleAssignmentExpression,
+                SyntaxGenerationHelper.ThisMemberAccess(member.Name),
+                SyntaxFactory.LiteralExpression(SyntaxKind.DefaultLiteralExpression)));
     }
 
     /// <summary>
@@ -889,7 +1561,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             return false;
 
         var baseType = typeSymbol.BaseType;
-        if (baseType == null || IsObjectOrValueType(baseType))
+        if (baseType == null || NamedTypeHelpers.IsObjectOrValueType(baseType))
             return false;
 
         return baseType.IsRecord;
@@ -906,7 +1578,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         string parameterName,
         bool addClassBaseCopy)
     {
-        var parameter = SyntaxFactory.IdentifierName(parameterName);
+        var parameter = SyntaxGenerationHelper.CreateEscapedIdentifierName(parameterName);
         if (!addClassBaseCopy || typeSymbol.BaseType == null)
             return parameter;
 
@@ -932,7 +1604,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             return false;
 
         var baseType = typeSymbol.BaseType;
-        if (baseType == null || IsObjectOrValueType(baseType))
+        if (baseType == null || NamedTypeHelpers.IsObjectOrValueType(baseType))
             return false;
         if (baseType.IsRecord || baseType.TypeKind != TypeKind.Class)
             return false;
@@ -962,15 +1634,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
     /// when the same assembly.
     /// </summary>
     private static bool IsConstructorAccessibleFrom(IMethodSymbol constructor, INamedTypeSymbol fromType) =>
-        constructor.DeclaredAccessibility switch
-        {
-            Accessibility.Public => true,
-            Accessibility.Protected => true,
-            Accessibility.ProtectedOrInternal => true,
-            Accessibility.Internal => SameAssembly(constructor, fromType),
-            Accessibility.ProtectedAndInternal => SameAssembly(constructor, fromType),
-            _ => false
-        };
+        MoreRestrictiveAccessibilityHelpers.IsAccessibilityVisibleFrom(constructor.DeclaredAccessibility, constructor, fromType);
 
     /// <summary>
     /// Result of resolving a non-copy <c>callBase</c> initializer.
@@ -999,7 +1663,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             return false;
 
         var baseType = typeSymbol.BaseType;
-        if (baseType == null || IsObjectOrValueType(baseType))
+        if (baseType == null || NamedTypeHelpers.IsObjectOrValueType(baseType))
             return false;
         if (baseType.IsRecord || baseType.TypeKind != TypeKind.Class)
             return false;
@@ -1020,7 +1684,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             return false;
 
         var baseType = typeSymbol.BaseType;
-        if (baseType == null || IsObjectOrValueType(baseType))
+        if (baseType == null || NamedTypeHelpers.IsObjectOrValueType(baseType))
             return false;
         if (baseType.TypeKind != TypeKind.Class)
             return false;
@@ -1080,7 +1744,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         var selected = SelectCallBaseCandidate(candidates, generatedNames, baseType);
         var count = selected.Parameters.Length;
         var arguments = generatedNames.Take(count)
-            .Select(name => SyntaxFactory.Argument(SyntaxFactory.IdentifierName(name)));
+            .Select(name => SyntaxFactory.Argument(SyntaxGenerationHelper.CreateEscapedIdentifierName(name)));
         var initializer = SyntaxFactory.ConstructorInitializer(
             SyntaxKind.BaseConstructorInitializer,
             SyntaxFactory.ArgumentList(SyntaxFactory.SeparatedList(arguments)));
@@ -1178,26 +1842,12 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         return $"other{suffix}";
     }
 
-    /// <summary>
-    /// Same constructed self-type spelling as generate_equals_hashcode
-    /// (<c>Widget</c>, <c>Box&lt;T&gt;</c>).
-    /// </summary>
-    private static string GetSelfTypeName(TypeDeclarationSyntax typeDecl)
-    {
-        var identifier = typeDecl.Identifier.Text;
-        if (typeDecl.TypeParameterList == null || typeDecl.TypeParameterList.Parameters.Count == 0)
-            return identifier;
-
-        var arguments = string.Join(", ", typeDecl.TypeParameterList.Parameters.Select(p => p.Identifier.Text));
-        return $"{identifier}<{arguments}>";
-    }
-
     private static IfStatementSyntax CreateArgumentNullCheck(string paramName)
     {
         return SyntaxFactory.IfStatement(
             SyntaxFactory.BinaryExpression(
                 SyntaxKind.EqualsExpression,
-                SyntaxFactory.IdentifierName(paramName),
+                SyntaxGenerationHelper.CreateEscapedIdentifierName(paramName),
                 SyntaxFactory.LiteralExpression(SyntaxKind.NullLiteralExpression)),
             SyntaxFactory.ThrowStatement(
                 SyntaxFactory.ObjectCreationExpression(
@@ -1210,45 +1860,19 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                             .WithArgumentList(SyntaxFactory.ArgumentList(
                                 SyntaxFactory.SingletonSeparatedList(
                                     SyntaxFactory.Argument(
-                                        SyntaxFactory.IdentifierName(paramName)))))))))));
+                                        SyntaxGenerationHelper.CreateEscapedIdentifierName(paramName)))))))))));
     }
-
-    /// <summary>
-    /// Same token split as generate_property / generate_method_stub: one token
-    /// per whitespace-separated keyword so <c>protected internal</c> and
-    /// <c>private protected</c> emit both modifiers.
-    /// </summary>
-    private static IEnumerable<SyntaxToken> ParseVisibilityTokens(string visibility)
-    {
-        var tokens = visibility
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(ParseVisibilityKeyword)
-            .ToList();
-
-        if (tokens.Count == 0)
-            tokens.Add(SyntaxFactory.Token(SyntaxKind.PublicKeyword));
-
-        return tokens;
-    }
-
-    private static SyntaxToken ParseVisibilityKeyword(string keyword) => keyword.ToLowerInvariant() switch
-    {
-        "public" => SyntaxFactory.Token(SyntaxKind.PublicKeyword),
-        "private" => SyntaxFactory.Token(SyntaxKind.PrivateKeyword),
-        "protected" => SyntaxFactory.Token(SyntaxKind.ProtectedKeyword),
-        "internal" => SyntaxFactory.Token(SyntaxKind.InternalKeyword),
-        _ => SyntaxFactory.Token(SyntaxKind.PublicKeyword)
-    };
 
     private static TypeDeclarationSyntax InsertConstructor(
         TypeDeclarationSyntax typeDeclaration,
         ConstructorDeclarationSyntax constructor)
     {
-        // Find insertion point: after fields, before methods
+        // After the last field or existing constructor, then (if that
+        // point is still inside a member-level #if) after the #endif
+        // that closes every open conditional, so the new constructor
+        // is never left inside the region (#2585).
         var members = typeDeclaration.Members.ToList();
         var insertIndex = 0;
-
-        // Find last field or existing constructor
         for (int i = 0; i < members.Count; i++)
         {
             if (members[i] is FieldDeclarationSyntax ||
@@ -1258,11 +1882,147 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
             }
         }
 
+        (typeDeclaration, members, insertIndex) = PlaceConstructorOutsideConditionals(
+            typeDeclaration,
+            members,
+            insertIndex);
+
         members.Insert(insertIndex, constructor
             .WithLeadingTrivia(SyntaxFactory.CarriageReturnLineFeed, SyntaxFactory.CarriageReturnLineFeed)
             .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed));
 
         return typeDeclaration.WithMembers(SyntaxFactory.List(members));
+    }
+
+    /// <summary>
+    /// If the insertion point after the last field or constructor is
+    /// still inside a member-level <c>#if</c>, move the trivia that
+    /// closes that region (including nested <c>#if</c> / <c>#region</c>
+    /// / <c>#pragma</c> / <c>#nullable</c>) onto the last member inside
+    /// it and return an index after the <c>#endif</c>. Throws rather
+    /// than emit a constructor that would stay inside an open
+    /// conditional (#2585).
+    /// </summary>
+    private static (TypeDeclarationSyntax Type, List<MemberDeclarationSyntax> Members, int InsertIndex)
+        PlaceConstructorOutsideConditionals(
+            TypeDeclarationSyntax typeDeclaration,
+            List<MemberDeclarationSyntax> members,
+            int insertIndex)
+    {
+        var depth = ApplyDirectiveDepth(0, typeDeclaration.OpenBraceToken.TrailingTrivia);
+        var lastHostIndex = insertIndex - 1;
+        for (var i = 0; i < insertIndex && i < members.Count; i++)
+        {
+            depth = ApplyDirectiveDepth(depth, members[i].GetLeadingTrivia());
+            depth = ApplyDirectiveDepth(depth, members[i].GetTrailingTrivia());
+        }
+
+        if (depth == 0)
+            return (typeDeclaration, members, insertIndex);
+
+        var lastInsideIndex = lastHostIndex;
+        for (var i = insertIndex; i < members.Count; i++)
+        {
+            var leading = members[i].GetLeadingTrivia();
+            var depthAfterLeading = ApplyDirectiveDepth(depth, leading);
+            if (depthAfterLeading == 0)
+            {
+                var (closing, remainder) = SplitUntilConditionalClosed(leading, depth);
+                if (closing.Count == 0)
+                    throw CannotPlaceConstructorOutsideConditional();
+
+                if (i == 0)
+                    throw CannotPlaceConstructorOutsideConditional();
+
+                members[i - 1] = members[i - 1].WithTrailingTrivia(
+                    members[i - 1].GetTrailingTrivia().AddRange(closing));
+                members[i] = members[i].WithLeadingTrivia(remainder);
+                return (typeDeclaration, members, i);
+            }
+
+            depth = ApplyDirectiveDepth(depthAfterLeading, members[i].GetTrailingTrivia());
+            lastInsideIndex = i;
+            if (depth == 0)
+                return (typeDeclaration, members, i + 1);
+        }
+
+        var closeLeading = typeDeclaration.CloseBraceToken.LeadingTrivia;
+        var (closeClosing, closeRemainder) = SplitUntilConditionalClosed(closeLeading, depth);
+        if (closeClosing.Count == 0 || lastInsideIndex < 0)
+            throw CannotPlaceConstructorOutsideConditional();
+
+        members[lastInsideIndex] = members[lastInsideIndex].WithTrailingTrivia(
+            members[lastInsideIndex].GetTrailingTrivia().AddRange(closeClosing));
+        typeDeclaration = typeDeclaration
+            .WithMembers(SyntaxFactory.List(members))
+            .WithCloseBraceToken(typeDeclaration.CloseBraceToken.WithLeadingTrivia(closeRemainder));
+        return (typeDeclaration, typeDeclaration.Members.ToList(), lastInsideIndex + 1);
+    }
+
+    private static RefactoringException CannotPlaceConstructorOutsideConditional() =>
+        new(
+            ErrorCodes.CompilationError,
+            "Cannot insert the constructor outside a preprocessor region that starts after the last field or constructor; the closing #endif could not be placed so the constructor would remain inside the region.");
+
+    private static int ApplyDirectiveDepth(int depth, SyntaxTriviaList trivia)
+    {
+        foreach (var item in trivia)
+            depth = ApplyDirectiveDepth(depth, item);
+        return depth;
+    }
+
+    private static int ApplyDirectiveDepth(int depth, SyntaxTrivia trivia)
+    {
+        if (!trivia.IsDirective || trivia.GetStructure() is not DirectiveTriviaSyntax directive)
+            return depth;
+
+        return directive.Kind() switch
+        {
+            SyntaxKind.IfDirectiveTrivia => depth + 1,
+            SyntaxKind.EndIfDirectiveTrivia => depth > 0 ? depth - 1 : 0,
+            _ => depth
+        };
+    }
+
+    /// <summary>
+    /// Prefix of <paramref name="leading"/> that brings <paramref name="startingDepth"/>
+    /// back to 0, walking through nested <c>#if</c>, <c>#else</c> / <c>#elif</c>,
+    /// <c>#region</c>, <c>#pragma</c>, <c>#nullable</c>, comments, and
+    /// disabled text (#2585).
+    /// </summary>
+    private static (SyntaxTriviaList Closing, SyntaxTriviaList Remainder) SplitUntilConditionalClosed(
+        SyntaxTriviaList leading,
+        int startingDepth)
+    {
+        if (startingDepth <= 0)
+            return (SyntaxFactory.TriviaList(), leading);
+
+        var depth = startingDepth;
+        var lastZero = -1;
+        for (var i = 0; i < leading.Count; i++)
+        {
+            depth = ApplyDirectiveDepth(depth, leading[i]);
+            if (depth == 0)
+            {
+                lastZero = i;
+                break;
+            }
+        }
+
+        if (lastZero < 0)
+            return (SyntaxFactory.TriviaList(), leading);
+
+        var end = lastZero + 1;
+        while (end < leading.Count
+            && (leading[end].IsKind(SyntaxKind.WhitespaceTrivia)
+                || leading[end].IsKind(SyntaxKind.EndOfLineTrivia)))
+        {
+            end++;
+        }
+
+        return (
+            SyntaxFactory.TriviaList(leading.Take(end)),
+            SyntaxFactory.TriviaList(leading.Skip(end)));
     }
 
     /// <summary>
@@ -1396,6 +2156,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         string? copyParameterName,
         bool addClassBaseCopy,
         CallBaseResolution callBase,
+        TypeDeclarationSyntax typeDeclaration,
         CancellationToken cancellationToken)
     {
         var replacing = exactMatch != null;
@@ -1417,14 +2178,16 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
                 ? $" with callBase : base({FormatCallBaseArguments(callBase)}) initializer ({FormatBaseConstructor(callBase.BaseConstructor)})"
                 : " (no callBase initializer was added)";
 
-        // Show the generated constructor as the "after" snippet
-        var afterSnippet = constructor.NormalizeWhitespace().ToFullString();
+        // Run the same InsertConstructor / PlaceConstructorOutsideConditionals
+        // path as apply so the snippet is indented and, when the last field
+        // sits under #if, appears after the closing #endif (#3628).
+        var afterSnippet = BuildConstructorPreviewSnippet(typeDeclaration, constructor);
 
         var pendingChanges = new List<PendingChange>
         {
             new()
             {
-                File = @params.SourceFile,
+                File = @params.SourceFile!,
                 ChangeType = Contracts.Enums.ChangeKind.Modify,
                 Description = $"{verb} {mode}{inherited} for {@params.TypeName} initializing: {memberNames} ({visibility}){classBaseCopyNote}{callBaseNote}",
                 BeforeSnippet = replacing
@@ -1436,7 +2199,7 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
 
         if (exactMatch != null)
         {
-            var sourcePath = PathResolver.NormalizePath(@params.SourceFile);
+            var sourcePath = PathResolver.NormalizePath(@params.SourceFile!);
             foreach (var reference in exactMatch.DeclaringSyntaxReferences)
             {
                 var syntax = await reference.GetSyntaxAsync(cancellationToken);
@@ -1462,6 +2225,125 @@ public sealed class GenerateConstructorOperation : RefactoringOperationBase<Gene
         }
 
         return RefactoringResult.PreviewResult(operationId, pendingChanges);
+    }
+
+    /// <summary>
+    /// After-snippet for preview: the constructor as it would be inserted,
+    /// including trailing <c>#endif</c> trivia moved by
+    /// <see cref="PlaceConstructorOutsideConditionals"/> and indented to
+    /// match existing members. The file is not written.
+    /// </summary>
+    private static string BuildConstructorPreviewSnippet(
+        TypeDeclarationSyntax typeDeclaration,
+        ConstructorDeclarationSyntax constructor)
+    {
+        var previewType = InsertConstructor(typeDeclaration, constructor);
+        var inserted = FindInsertedConstructor(previewType, constructor)
+            ?? constructor;
+        var indent = GetMemberIndent(typeDeclaration);
+
+        var prefix = "";
+        var members = previewType.Members;
+        var index = members.IndexOf(inserted);
+        if (index > 0)
+        {
+            var trailing = members[index - 1].GetTrailingTrivia().ToFullString()
+                .Replace("\r\n", "\n", StringComparison.Ordinal);
+            if (trailing.Contains("#endif", StringComparison.Ordinal) ||
+                trailing.Contains("#else", StringComparison.Ordinal) ||
+                trailing.Contains("#endregion", StringComparison.Ordinal))
+            {
+                prefix = trailing;
+            }
+        }
+
+        var ctorText = inserted.NormalizeWhitespace().ToFullString()
+            .Replace("\r\n", "\n", StringComparison.Ordinal);
+        return prefix + IndentPreviewLines(ctorText, indent);
+    }
+
+    private static ConstructorDeclarationSyntax? FindInsertedConstructor(
+        TypeDeclarationSyntax typeDeclaration,
+        ConstructorDeclarationSyntax template)
+    {
+        var templateParams = NormalizeParameterList(template.ParameterList);
+        ConstructorDeclarationSyntax? last = null;
+        foreach (var ctor in typeDeclaration.Members.OfType<ConstructorDeclarationSyntax>())
+        {
+            if (NormalizeParameterList(ctor.ParameterList) == templateParams)
+                last = ctor;
+        }
+
+        return last ?? typeDeclaration.Members.OfType<ConstructorDeclarationSyntax>().LastOrDefault();
+    }
+
+    private static string NormalizeParameterList(ParameterListSyntax list) =>
+        string.Join(",", list.Parameters.Select(p => p.Identifier.ValueText));
+
+    private static string GetMemberIndent(TypeDeclarationSyntax typeDeclaration)
+    {
+        foreach (var member in typeDeclaration.Members)
+        {
+            var text = member.GetLeadingTrivia().ToFullString()
+                .Replace("\r\n", "\n", StringComparison.Ordinal);
+            var newline = text.LastIndexOf('\n');
+            var suffix = newline >= 0 ? text[(newline + 1)..] : text;
+            if (suffix.Length > 0 && suffix.All(ch => ch is ' ' or '\t'))
+                return suffix;
+        }
+
+        return "    ";
+    }
+
+    private static string IndentPreviewLines(string text, string indent)
+    {
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var minIndent = int.MaxValue;
+        foreach (var line in lines)
+        {
+            var leading = LeadingWhitespaceLength(line);
+            if (leading == line.Length)
+                continue;
+
+            if (line[leading] == '#')
+                continue;
+
+            if (leading < minIndent)
+                minIndent = leading;
+        }
+
+        if (minIndent == int.MaxValue)
+            minIndent = 0;
+
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            var leading = LeadingWhitespaceLength(line);
+            if (leading == line.Length)
+            {
+                lines[i] = "";
+                continue;
+            }
+
+            var content = line[leading..];
+            if (content.StartsWith('#'))
+            {
+                lines[i] = content;
+                continue;
+            }
+
+            lines[i] = indent + line[minIndent..];
+        }
+
+        return string.Join("\n", lines);
+    }
+
+    private static int LeadingWhitespaceLength(string line)
+    {
+        var i = 0;
+        while (i < line.Length && line[i] is ' ' or '\t')
+            i++;
+        return i;
     }
 
     private static string FormatCallBaseArguments(CallBaseResolution callBase)

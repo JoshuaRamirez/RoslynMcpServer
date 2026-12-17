@@ -63,6 +63,53 @@ public sealed class RefactoringResult
     public IReadOnlyList<PendingChange>? PendingChanges { get; init; }
 
     /// <summary>
+    /// Original if-statement condition text (invert_if).
+    /// </summary>
+    public string? OriginalCondition { get; init; }
+
+    /// <summary>
+    /// Inverted if-statement condition text (invert_if).
+    /// </summary>
+    public string? InvertedCondition { get; init; }
+
+    /// <summary>
+    /// Number of control-statement bodies that received or lost braces
+    /// (add_braces / remove_braces).
+    /// </summary>
+    public int StatementsModified { get; init; }
+
+    /// <summary>
+    /// Scope of the add_braces / remove_braces / simplify_name operation
+    /// (<c>statement</c>, <c>file</c>, <c>type</c>, or <c>location</c>).
+    /// </summary>
+    public string? Scope { get; init; }
+
+    /// <summary>
+    /// Number of names that were simplified (simplify_name).
+    /// </summary>
+    public int SimplificationsApplied { get; init; }
+
+    /// <summary>
+    /// Number of names that were skipped (simplify_name).
+    /// </summary>
+    public int SimplificationsSkipped { get; init; }
+
+    /// <summary>
+    /// Reasons for skipped simplifications (simplify_name).
+    /// </summary>
+    public IReadOnlyList<SkippedSimplification>? SkippedReasons { get; init; }
+
+    /// <summary>
+    /// Number of call sites updated to await the converted method (convert_to_async).
+    /// </summary>
+    public int CallersUpdated { get; init; }
+
+    /// <summary>
+    /// Call sites that were not awaited when <c>updateCallers</c> was true (convert_to_async).
+    /// </summary>
+    public IReadOnlyList<SkippedCaller>? CallersSkipped { get; init; }
+
+    /// <summary>
     /// Creates a successful result.
     /// </summary>
     public static RefactoringResult Succeeded(

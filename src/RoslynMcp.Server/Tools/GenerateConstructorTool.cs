@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,90 +33,36 @@ public sealed class GenerateConstructorTool : IToolHandler
     public string Name => "generate_constructor";
 
     /// <inheritdoc />
-    public string Description => "Generate a constructor that initializes fields and/or properties of a type.";
+    public string Description => "Generate a constructor that initializes a type's fields and/or properties. Without allFiles, sourceFile is required; allFiles generates one for every eligible type and excludes typeName, members, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "typeName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the type to add constructor to"
-            },
-            members = new
-            {
-                type = "array",
-                items = new { type = "string" },
-                description = "Names of fields/properties to initialize. If not specified, uses instance fields and (when includeProperties is true) settable properties. When includeInheritedMembers is true, listed names also resolve against accessible inherited members. Listed names still resolve against fields and settable properties even if includeProperties is false."
-            },
-            includeProperties = new
-            {
-                type = "boolean",
-                description = "Include settable instance properties as constructor parameters. When false, only instance fields are used unless members names a property",
-                @default = true
-            },
-            includeInheritedMembers = new
-            {
-                type = "boolean",
-                description = "Also collect accessible instance fields (and settable properties when includeProperties is true) declared on base types",
-                @default = false
-            },
-            addNullChecks = new
-            {
-                type = "boolean",
-                description = "Add null checks for reference type parameters",
-                @default = false
-            },
-            replaceExisting = new
-            {
-                type = "boolean",
-                description = "Replace an existing constructor with the exact same signature instead of failing. Optional-parameter / required-parameter ambiguity still fails",
-                @default = false
-            },
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to add the constructor to"),
+            line = Line,
+            column = Column,
+            members = Strings("Fields/properties to initialize; omitted = instance fields plus settable properties"),
+            includeProperties = Bool(true, "Include settable instance properties"),
+            includeInheritedMembers = Bool(false, "Also include accessible members declared on base types"),
+            addNullChecks = Bool(false, "Null-check reference type parameters"),
+            replaceExisting = Bool(false, "Replace a constructor with the same signature instead of failing"),
             visibility = new
             {
                 type = "string",
-                description = "Accessibility of the generated constructor. Valid values: public, private, protected, internal, protected internal, private protected. Structs and record structs reject the three protected forms",
+                description = "public, private, protected, internal, protected internal or private protected; structs reject protected forms",
                 @default = "public"
             },
-            copyConstructor = new
-            {
-                type = "boolean",
-                description = "Generate a single-parameter copy constructor of the target type that assigns each selected member from that parameter, instead of one parameter per member",
-                @default = false
-            },
-            classBaseCopy = new
-            {
-                type = "boolean",
-                description = "When copyConstructor is true, emit : base((Base)<copyParameter>) on an ordinary class whose immediate base has an accessible copy constructor of the base type. Requires copyConstructor. Records, structs, and record structs ignore this flag",
-                @default = false
-            },
-            callBase = new
-            {
-                type = "boolean",
-                description = "When copyConstructor is false, emit : base(...) on an ordinary class or record class by matching an accessible immediate-base constructor whose parameter types are a prefix of the generated constructor. Conflicts with copyConstructor. Record structs and structs ignore this flag",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            copyConstructor = Bool(false, "Generate a copy constructor taking one instance of the type"),
+            classBaseCopy = Bool(false, "With copyConstructor, on a class also call the base copy constructor"),
+            callBase = Bool(false, "On a class or record class, call a matching base(...); conflicts with copyConstructor"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -146,7 +93,10 @@ public sealed class GenerateConstructorTool : IToolHandler
             var @params = new GenerateConstructorParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
+                Line = args.Line,
+                Column = args.Column,
                 Members = args.Members,
                 IncludeProperties = args.IncludeProperties ?? true,
                 IncludeInheritedMembers = args.IncludeInheritedMembers ?? false,
@@ -184,8 +134,11 @@ public sealed class GenerateConstructorTool : IToolHandler
     private sealed class GenerateConstructorArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string TypeName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? TypeName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
         public List<string>? Members { get; init; }
         public bool? IncludeProperties { get; init; }
         public bool? IncludeInheritedMembers { get; init; }

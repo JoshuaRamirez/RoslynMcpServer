@@ -6,6 +6,7 @@ using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
+using RoslynMcp.Core.Refactoring.Utilities;
 using RoslynMcp.Core.Workspace;
 using Xunit;
 
@@ -13,7 +14,7 @@ namespace RoslynMcp.Core.Tests.Refactoring.Generate;
 
 /// <summary>
 /// Operation-level tests for <see cref="GenerateMethodStubOperation"/>,
-/// including <c>throwNotImplemented</c> and <c>replaceExisting</c>.
+/// including <c>throwNotImplemented</c>, <c>replaceExisting</c>, and <c>allFiles</c>.
 /// </summary>
 public class GenerateMethodStubOperationTests
 {
@@ -140,10 +141,10 @@ public class GenerateMethodStubOperationTests
     [Fact]
     public void IsValidIdentifier_ReservedKeyword_IsFalse()
     {
-        Assert.False(GenerateMethodStubOperation.IsValidIdentifier("class"));
-        Assert.False(GenerateMethodStubOperation.IsValidIdentifier("namespace"));
-        Assert.True(GenerateMethodStubOperation.IsValidIdentifier("DoWork"));
-        Assert.True(GenerateMethodStubOperation.IsValidIdentifier("@class"));
+        Assert.False(SyntaxIdentifierValidation.IsValidIdentifier("class"));
+        Assert.False(SyntaxIdentifierValidation.IsValidIdentifier("namespace"));
+        Assert.True(SyntaxIdentifierValidation.IsValidIdentifier("DoWork"));
+        Assert.True(SyntaxIdentifierValidation.IsValidIdentifier("@class"));
     }
 
     [Fact]
@@ -1471,6 +1472,144 @@ public class GenerateMethodStubOperationTests
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    [SkippableTheory]
+    [InlineData("var (a, b) = Split(\"x\");", false)]
+    [InlineData("var (a, b) = Split(\"x\");", true)]
+    [InlineData("(var a, int b) = Split(\"x\");", false)]
+    [InlineData("(var a, int b) = Split(\"x\");", true)]
+    public async Task GenerateMethodStub_ImplicitlyTypedDeconstruction_ThrowsCannotInferReturnType(string statement, bool preview)
+    {
+        var source = $$"""
+            namespace TestApp;
+
+            public class Worker
+            {
+                public void Run()
+                {
+                    {{statement}}
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Split");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateMethodStubParams
+            {
+                SourceFile = workspace.SourcePath,
+                Line = line,
+                Column = column,
+                Preview = preview
+            }));
+
+        Assert.Equal(ErrorCodes.CannotInferReturnType, ex.ErrorCode);
+        Assert.Contains("returnType", ex.Message);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_ImplicitlyTypedDeconstruction_SkipsCallSite()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public void Run()
+                {
+                    var (a, b) = Split("x");
+                    (var c, int d) = Pair(1);
+                    Log("ok");
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            AllFiles = true,
+            SourceFile = workspace.SourcePath
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private void Log(string arg1)", updated);
+        Assert.DoesNotContain(" Split(", updated.Replace("= Split(", string.Empty, StringComparison.Ordinal));
+        Assert.DoesNotContain(" Pair(", updated.Replace("= Pair(", string.Empty, StringComparison.Ordinal));
+        Assert.DoesNotContain("(var a, var b) Split", updated);
+        Assert.DoesNotContain("(var c, int d) Pair", updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_ImplicitlyTypedDeconstruction_ExplicitReturnTypeSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public void Run()
+                {
+                    var (a, b) = Split("x");
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Split");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ReturnType = "(int, string)"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private (int, string) Split(string arg1)", updated);
+        Assert.DoesNotContain("var a, var b", updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_TypedDeconstructionAssignment_InfersTupleReturnType()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public void Run()
+                {
+                    int a; string b;
+                    (a, b) = Split("x");
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Split");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private (int a, string b) Split(string arg1)", updated);
+    }
+
     [SkippableFact]
     public async Task GenerateMethodStub_ExternalTarget_Throws()
     {
@@ -1512,7 +1651,7 @@ public class GenerateMethodStubOperationTests
         var document = workspace.AddDocument(project.Id, "Generated.cs", SourceText.From("class C {}"));
 
         var ex = Assert.Throws<RefactoringException>(() =>
-            GenerateMethodStubOperation.ValidateDocumentIsEditable(document, workspace));
+            DocumentEditableHelpers.ValidateDocumentIsEditable(document, workspace));
 
         Assert.Equal(ErrorCodes.DocumentNotEditable, ex.ErrorCode);
     }
@@ -1547,6 +1686,96 @@ public class GenerateMethodStubOperationTests
         Assert.True(result.Success);
         var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
         Assert.Contains("private int Mystery()", updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_ExplicitVoidReturnType_ConditionalAccessCall_GeneratesVoidStub()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class C
+            {
+            }
+
+            public static class P
+            {
+                public static void Main()
+                {
+                    C? c = new C();
+                    c?.Run();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Run");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ReturnType = "void"
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public void Run()", updated);
+        AssertCompiles("#nullable enable\n" + updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_ExplicitVoidReturnType_ActionLambdaCall_GeneratesVoidStub()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public static class P
+            {
+                public static void Main()
+                {
+                    System.Action a = () => Helper();
+                    a();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Helper");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ReturnType = "void",
+            ThrowNotImplemented = false
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private static void Helper()", updated);
+        AssertCompiles(updated);
+    }
+
+    [Theory]
+    [InlineData("void")]
+    [InlineData(" void ")]
+    public void GenerateMethodStub_IsValidTypeName_AcceptsVoid(string typeName)
+    {
+        Assert.True(GenerateMethodStubOperation.IsValidTypeName(typeName));
+    }
+
+    [Theory]
+    [InlineData("void[]")]
+    [InlineData("void?")]
+    [InlineData("List<void>")]
+    public void GenerateMethodStub_IsValidTypeName_RejectsVoidCompositions(string typeName)
+    {
+        Assert.False(GenerateMethodStubOperation.IsValidTypeName(typeName));
     }
 
     #endregion
@@ -2563,7 +2792,779 @@ public class GenerateMethodStubOperationTests
 
     #endregion
 
+    #region AllFiles
+
+    private const string StubEligibleFileA = """
+        namespace TestApp;
+
+        public class FileA
+        {
+            public void Run()
+            {
+                MissingA();
+            }
+        }
+        """;
+
+    private const string StubEligibleFileB = """
+        namespace TestApp;
+
+        public class FileB
+        {
+            public void Run()
+            {
+                MissingB();
+            }
+        }
+        """;
+
+    private const string StubAlreadyResolved = """
+        namespace TestApp;
+
+        public class AlreadyHas
+        {
+            public void Run()
+            {
+                Existing();
+            }
+
+            private void Existing()
+            {
+            }
+        }
+        """;
+
+    [Fact]
+    public void Validate_AllFilesFalse_WithoutSourceFile_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateMethodStubOperation.Validate(new GenerateMethodStubParams
+            {
+                AllFiles = false,
+                Line = 1,
+                Column = 1
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("sourceFile", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesFalse_WithoutLine_Throws()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateMethodStubAllFilesLine.cs");
+        File.WriteAllText(path, "class C {}");
+        try
+        {
+            var ex = Assert.Throws<RefactoringException>(() =>
+                GenerateMethodStubOperation.Validate(new GenerateMethodStubParams
+                {
+                    AllFiles = false,
+                    SourceFile = path,
+                    Column = 1
+                }));
+
+            Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+            Assert.Contains("line", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithoutLineColumn_DoesNotThrow()
+    {
+        GenerateMethodStubOperation.Validate(new GenerateMethodStubParams
+        {
+            AllFiles = true
+        });
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithLine_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateMethodStubOperation.Validate(new GenerateMethodStubParams
+            {
+                AllFiles = true,
+                Line = 8
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("line", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithColumn_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateMethodStubOperation.Validate(new GenerateMethodStubParams
+            {
+                AllFiles = true,
+                Column = 4
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("column", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Validate_AllFilesTrue_WithMethodName_Throws()
+    {
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GenerateMethodStubOperation.Validate(new GenerateMethodStubParams
+            {
+                AllFiles = true,
+                MethodName = "Renamed"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("methodName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BuildAllFilesDescription_SingularAndPlural()
+    {
+        Assert.Equal("Generate method stub", GenerateMethodStubOperation.BuildAllFilesDescription(1));
+        Assert.Equal("Generate 2 method stubs", GenerateMethodStubOperation.BuildAllFilesDescription(2));
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesFalse_GeneratesOnlySpecifiedCallSite()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("FileA.cs", StubEligibleFileA),
+            ("FileB.cs", StubEligibleFileB));
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var pathA = workspace.PathFor("FileA.cs");
+        var pathB = workspace.PathFor("FileB.cs");
+        var (line, column) = FindIdentifier(StubEligibleFileA, "MissingA");
+        var beforeB = await File.ReadAllTextAsync(pathB);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            AllFiles = false,
+            SourceFile = pathA,
+            Line = line,
+            Column = column
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(pathA));
+        Assert.Contains("private void MissingA()", updatedA, StringComparison.Ordinal);
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(pathB));
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_OmittedAllFiles_KeepsSingleSiteGenerate()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(StubEligibleFileA, "FileA.cs");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var (line, column) = FindIdentifier(StubEligibleFileA, "MissingA");
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private void MissingA()", updated, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_GeneratesEligibleCallSitesAcrossFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("FileA.cs", StubEligibleFileA),
+            ("FileB.cs", StubEligibleFileB),
+            ("Already.cs", StubAlreadyResolved));
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var pathA = workspace.PathFor("FileA.cs");
+        var pathB = workspace.PathFor("FileB.cs");
+        var pathAlready = workspace.PathFor("Already.cs");
+        var beforeAlready = await File.ReadAllTextAsync(pathAlready);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        Assert.False(result.Preview);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(pathA));
+        var updatedB = NormalizeNewlines(await File.ReadAllTextAsync(pathB));
+        Assert.Contains("private void MissingA()", updatedA, StringComparison.Ordinal);
+        Assert.Contains("private void MissingB()", updatedB, StringComparison.Ordinal);
+        Assert.Equal(beforeAlready, await File.ReadAllTextAsync(pathAlready));
+        Assert.Equal(2, result.Changes!.FilesModified.Count);
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, pathA));
+        Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, pathB));
+        Assert.DoesNotContain(result.Changes.FilesModified, p => PathEquals(p, pathAlready));
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_WithLine_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(StubEligibleFileA, "FileA.cs");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateMethodStubParams
+            {
+                AllFiles = true,
+                Line = 8
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("line", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_WithColumn_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(StubEligibleFileA, "FileA.cs");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateMethodStubParams
+            {
+                AllFiles = true,
+                Column = 4
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("column", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_WithMethodName_Rejects()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(StubEligibleFileA, "FileA.cs");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateMethodStubParams
+            {
+                AllFiles = true,
+                MethodName = "Renamed"
+            }));
+
+        Assert.Equal(ErrorCodes.MissingRequiredParam, ex.ErrorCode);
+        Assert.Contains("methodName", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_OptionalSourceFile_LimitsWalk()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("FileA.cs", StubEligibleFileA),
+            ("FileB.cs", StubEligibleFileB));
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var pathA = workspace.PathFor("FileA.cs");
+        var pathB = workspace.PathFor("FileB.cs");
+        var beforeB = await File.ReadAllTextAsync(pathB);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            AllFiles = true,
+            SourceFile = pathA
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(pathA));
+        Assert.Contains("private void MissingA()", updatedA, StringComparison.Ordinal);
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(pathB));
+        Assert.Contains(result.Changes!.FilesModified, p => PathEquals(p, pathA));
+        Assert.DoesNotContain(result.Changes.FilesModified, p => PathEquals(p, pathB));
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_OptionalSourceFile_MatchesIgnoreCase()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("FileA.cs", StubEligibleFileA),
+            ("FileB.cs", StubEligibleFileB));
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var pathA = workspace.PathFor("FileA.cs");
+        var pathB = workspace.PathFor("FileB.cs");
+        var beforeB = await File.ReadAllTextAsync(pathB);
+        var flipped = FlipPathCasing(pathA);
+
+        // Shared AllFilesDocumentHelpers default path returns ignore-case workspace
+        // matches even when File.Exists(flipped) is false (case-sensitive volumes).
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            AllFiles = true,
+            SourceFile = flipped
+        });
+
+        Assert.True(result.Success);
+        var updatedA = NormalizeNewlines(await File.ReadAllTextAsync(pathA));
+        Assert.Contains("private void MissingA()", updatedA, StringComparison.Ordinal);
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(pathB));
+        Assert.Contains(result.Changes!.FilesModified, p => PathEquals(p, pathA));
+        Assert.DoesNotContain(result.Changes.FilesModified, p => PathEquals(p, pathB));
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_OptionalSourceFile_OutsideWorkspace_Throws()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("FileA.cs", StubEligibleFileA),
+            ("FileB.cs", StubEligibleFileB));
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var outsideDir = Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateMethodStub_Outside_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outsideDir);
+        var outsidePath = Path.Combine(outsideDir, "Outside.cs");
+
+        try
+        {
+            await File.WriteAllTextAsync(outsidePath, "namespace TestApp; public class Outside { public void Run() { Missing(); } }");
+
+            var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+                operation.ExecuteAsync(new GenerateMethodStubParams
+                {
+                    AllFiles = true,
+                    SourceFile = outsidePath
+                }));
+
+            Assert.Equal(ErrorCodes.SourceNotInWorkspace, ex.ErrorCode);
+        }
+        finally
+        {
+            Directory.Delete(outsideDir, recursive: true);
+        }
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_OptionalSourceFile_MissingPath_ThrowsSourceFileNotFound()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("FileA.cs", StubEligibleFileA),
+            ("FileB.cs", StubEligibleFileB));
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var missing = Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateMethodStub_Missing_" + Guid.NewGuid().ToString("N"), "Missing.cs");
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GenerateMethodStubParams
+            {
+                AllFiles = true,
+                SourceFile = missing
+            }));
+
+        Assert.Equal(ErrorCodes.SourceFileNotFound, ex.ErrorCode);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_PreviewAllFiles_AggregatesChangedFilesAndWritesNothing()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("FileA.cs", StubEligibleFileA),
+            ("FileB.cs", StubEligibleFileB),
+            ("Already.cs", StubAlreadyResolved));
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var pathA = workspace.PathFor("FileA.cs");
+        var pathB = workspace.PathFor("FileB.cs");
+        var pathAlready = workspace.PathFor("Already.cs");
+        var beforeA = await File.ReadAllTextAsync(pathA);
+        var beforeB = await File.ReadAllTextAsync(pathB);
+        var beforeAlready = await File.ReadAllTextAsync(pathAlready);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            AllFiles = true,
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.NotNull(result.PendingChanges);
+        Assert.Contains(result.PendingChanges, c => PathEquals(c.File, pathA));
+        Assert.Contains(result.PendingChanges, c => PathEquals(c.File, pathB));
+        Assert.DoesNotContain(result.PendingChanges, c => PathEquals(c.File, pathAlready));
+        Assert.Equal(beforeA, await File.ReadAllTextAsync(pathA));
+        Assert.Equal(beforeB, await File.ReadAllTextAsync(pathB));
+        Assert.Equal(beforeAlready, await File.ReadAllTextAsync(pathAlready));
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_EveryFileIneligible_SucceedsWithEmptyChanges()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("Already.cs", StubAlreadyResolved));
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        Assert.Empty(result.Changes!.FilesModified);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_PrefersTypedCallSiteOverVoidSibling()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Widget
+            {
+                public void Run()
+                {
+                    Shared();
+                    int value = Shared();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private int Shared()", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("private void Shared()", updated, StringComparison.Ordinal);
+        AssertCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_AllFilesTrue_DedupesSameSignatureAcrossCallSites()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Widget
+            {
+                public void Run()
+                {
+                    Shared();
+                    Shared();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            AllFiles = true
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Equal(1, CountOccurrences(updated, "private void Shared()"));
+        AssertCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_CallInNonStaticLocalFunctionOfStaticMethod_EmitsStaticStub()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            class Program
+            {
+                static void Main()
+                {
+                    void Report(int x)
+                    {
+                        int doubled = Twice(x);
+                    }
+
+                    Report(21);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Twice");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ThrowNotImplemented = false
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private static int Twice(int x)", updated, StringComparison.Ordinal);
+        AssertCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_CallInNonStaticLocalFunctionOfStaticConstructor_EmitsStaticStub()
+    {
+        const string source = """
+            namespace TestApp;
+
+            class Settings
+            {
+                static Settings()
+                {
+                    int Pick()
+                    {
+                        int port = LoadPort();
+                        return port;
+                    }
+
+                    _ = Pick();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "LoadPort");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ThrowNotImplemented = false
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private static int LoadPort()", updated, StringComparison.Ordinal);
+        AssertCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_CallInNonStaticLocalFunctionOfStaticPropertyGetter_EmitsStaticStub()
+    {
+        const string source = """
+            namespace TestApp;
+
+            class Settings
+            {
+                public static string Label
+                {
+                    get
+                    {
+                        string Build()
+                        {
+                            string name = LoadName();
+                            return name;
+                        }
+
+                        return Build();
+                    }
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "LoadName");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ThrowNotImplemented = false
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private static string LoadName()", updated, StringComparison.Ordinal);
+        AssertCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_CallDirectlyInStaticMethod_StillEmitsStaticStub()
+    {
+        const string source = """
+            namespace TestApp;
+
+            class Program
+            {
+                static void Main()
+                {
+                    int doubled = Twice(21);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Twice");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ThrowNotImplemented = false
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private static int Twice(int arg1)", updated, StringComparison.Ordinal);
+        AssertCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_CallInStaticLocalFunctionOfStaticMethod_EmitsStaticStub()
+    {
+        const string source = """
+            namespace TestApp;
+
+            class Program
+            {
+                static void Main()
+                {
+                    static void Report(int x)
+                    {
+                        int doubled = Twice(x);
+                    }
+
+                    Report(21);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Twice");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ThrowNotImplemented = false
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private static int Twice(int x)", updated, StringComparison.Ordinal);
+        AssertCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_CallInNonStaticLocalFunctionOfInstanceMethod_EmitsInstanceStub()
+    {
+        const string source = """
+            namespace TestApp;
+
+            class Program
+            {
+                void Run()
+                {
+                    void Show(int x)
+                    {
+                        int tripled = Triple(x);
+                    }
+
+                    Show(7);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Triple");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ThrowNotImplemented = false
+        });
+
+        Assert.True(result.Success);
+        var updated = NormalizeNewlines(await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("private int Triple(int x)", updated, StringComparison.Ordinal);
+        Assert.DoesNotContain("private static int Triple", updated, StringComparison.Ordinal);
+        AssertCompiles(updated);
+    }
+
+    [SkippableFact]
+    public async Task GenerateMethodStub_Preview_CallInNonStaticLocalFunctionOfStaticMethod_DescribesStaticStub()
+    {
+        const string source = """
+            namespace TestApp;
+
+            class Program
+            {
+                static void Main()
+                {
+                    void Report(int x)
+                    {
+                        int doubled = Twice(x);
+                    }
+
+                    Report(21);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var (line, column) = FindIdentifier(source, "Twice");
+        var operation = new GenerateMethodStubOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var result = await operation.ExecuteAsync(new GenerateMethodStubParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = line,
+            Column = column,
+            ThrowNotImplemented = false,
+            Preview = true
+        });
+
+        Assert.True(result.Success);
+        Assert.True(result.Preview);
+        Assert.Contains("private static int Twice(int x)", result.PendingChanges![0].AfterSnippet, StringComparison.Ordinal);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    #endregion
+
     #region Helpers
+
+    private static string FlipPathCasing(string path)
+    {
+        var chars = path.ToCharArray();
+        for (var i = chars.Length - 1; i >= 0; i--)
+        {
+            if (char.IsLetter(chars[i]))
+            {
+                chars[i] = char.IsUpper(chars[i])
+                    ? char.ToLowerInvariant(chars[i])
+                    : char.ToUpperInvariant(chars[i]);
+                break;
+            }
+        }
+
+        return new string(chars);
+    }
+
+    private static bool PathEquals(string left, string right) =>
+        string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
 
     private static string AbsoluteTestPath() =>
         Path.Combine(Path.GetTempPath(), "RoslynMcpGenerateMethodStubMissing.cs");

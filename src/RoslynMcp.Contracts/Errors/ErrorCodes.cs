@@ -279,6 +279,13 @@ public static class ErrorCodes
     /// <summary>Cannot convert iterator method to async.</summary>
     public const string CannotConvertIterator = "3082";
 
+    /// <summary>
+    /// An inserted <c>await</c> would sit inside a <c>using</c> statement/declaration
+    /// holding a ref-like resource, or inside a <c>foreach</c> over a ref-like
+    /// collection or ref-struct enumerator (CS4007). #3358
+    /// </summary>
+    public const string AwaitInsideRefLikeScope = "3083";
+
     // --------------------------------------------
     // Inline/Variable Errors (3090-3099)
     // --------------------------------------------
@@ -306,6 +313,9 @@ public static class ErrorCodes
 
     /// <summary>No call sites found for the method.</summary>
     public const string NoCallSitesFound = "3097";
+
+    /// <summary>Method body contains preprocessor directives that cannot be safely inlined.</summary>
+    public const string CannotInlineDirectives = "3098";
 
     /// <summary>Field is not a const or compile-time constant (inline spec 3055 NOT_A_CONSTANT).</summary>
     public const string NotAConstant = "3055";
@@ -497,6 +507,43 @@ public static class ErrorCodes
     /// Two existing overrides share a name and none matches the selected signature.
     /// </summary>
     public const string OverrideExists = "3152";
+
+    // --------------------------------------------
+    // Invert If Errors (3153-3154)
+    // --------------------------------------------
+
+    /// <summary>No if statement found at the specified location (if keyword line / optional column).</summary>
+    public const string NoIfStatementAtLocation = "3153";
+
+    /// <summary>Condition cannot be safely inverted (for example it introduces a pattern or out variable).</summary>
+    public const string ConditionNotInvertible = "3154";
+
+    // --------------------------------------------
+    // Add / Remove Braces Errors (3155-3158)
+    // Spec UC-A5 / UC-A6 list 3119-3122; those codes already ship for
+    // safe-delete / make-static. invert_if used 3153-3154 for the same reason.
+    // --------------------------------------------
+
+    /// <summary>No control statement found at the specified location (statement scope).</summary>
+    public const string NoControlStatement = "3155";
+
+    /// <summary>The targeted control statement already has braces (statement scope).</summary>
+    public const string AlreadyHasBraces = "3156";
+
+    /// <summary>The targeted control statement has no braces to remove (statement scope).</summary>
+    public const string NoBracesToRemove = "3157";
+
+    /// <summary>The targeted block does not contain exactly one statement (statement scope).</summary>
+    public const string MultipleStatementsInBlock = "3158";
+
+    // --------------------------------------------
+    // Simplify Name Errors (3159)
+    // Spec UC-A8 lists 3123; that code already ships as NoValidInstanceReceiver.
+    // invert_if / add_braces / remove_braces used 3153-3158 for the same reason.
+    // --------------------------------------------
+
+    /// <summary>No names can be simplified in the requested scope.</summary>
+    public const string NoSimplifiableNames = "3159";
 
     // ============================================
     // System Errors (4xxx)

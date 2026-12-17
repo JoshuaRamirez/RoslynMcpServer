@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Generate;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -33,69 +34,28 @@ public sealed class GeneratePropertyTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Generate a property on a C# type. Creates an auto-property { get; set; }, an init-only property { get; init; }, or a backing-field property { get => field; set => field = value; } when a field is the target. replaceExisting (default false) replaces an existing property of the same name instead of failing.";
+        "Generate an auto-property, or with fieldName a property wrapping that field. Give propertyName and propertyType unless fieldName is set. Without allFiles, give sourceFile and typeName; line/column pick among same-named types. allFiles applies to every eligible type and excludes typeName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "typeName" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file containing the type"
-            },
-            typeName = new
-            {
-                type = "string",
-                description = "Name of the type to add the property to"
-            },
-            propertyName = new
-            {
-                type = "string",
-                description = "Name of the property to generate. Derived from fieldName when omitted."
-            },
-            propertyType = new
-            {
-                type = "string",
-                description = "C# type of the property. Required for auto-properties; inferred from the field when fieldName is set."
-            },
-            fieldName = new
-            {
-                type = "string",
-                description = "Optional field to wrap with a backing-field property"
-            },
-            visibility = new
-            {
-                type = "string",
-                description = "Accessibility of the generated property",
-                @default = "public"
-            },
-            initOnly = new
-            {
-                type = "boolean",
-                description = "Generate an init-only setter ({ get; init; })",
-                @default = false
-            },
-            replaceExisting = new
-            {
-                type = "boolean",
-                description = "Replace an existing property of the same name instead of failing. Fields and methods of the same name are left alone. Default false.",
-                @default = false
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            typeName = Str("Type to add the property to"),
+            line = Line,
+            column = Column,
+            propertyName = Str("Property name; derived from fieldName when omitted"),
+            propertyType = Str("Property type; inferred from fieldName when set"),
+            fieldName = Str("Field to wrap; with allFiles, types without it are skipped"),
+            visibility = new { type = "string", description = "Accessibility of the property", @default = "public" },
+            initOnly = Bool(false, "Generate { get; init; }"),
+            replaceExisting = Bool(false, "Replace a same-named property instead of failing"),
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -124,7 +84,10 @@ public sealed class GeneratePropertyTool : IToolHandler
             var @params = new GeneratePropertyParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 TypeName = args.TypeName,
+                Line = args.Line,
+                Column = args.Column,
                 PropertyName = args.PropertyName,
                 PropertyType = args.PropertyType,
                 FieldName = args.FieldName,
@@ -159,8 +122,11 @@ public sealed class GeneratePropertyTool : IToolHandler
     private sealed class GeneratePropertyArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string TypeName { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? TypeName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
         public string? PropertyName { get; init; }
         public string? PropertyType { get; init; }
         public string? FieldName { get; init; }

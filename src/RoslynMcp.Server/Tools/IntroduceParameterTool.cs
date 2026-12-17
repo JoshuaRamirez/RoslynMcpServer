@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Extract;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,42 +33,23 @@ public sealed class IntroduceParameterTool : IToolHandler
     public string Name => "introduce_parameter";
 
     /// <inheritdoc />
-    public string Description => "Promote a local variable to a method parameter and update all call sites.";
+    public string Description =>
+        "Promote a local variable to a parameter of its method and update every call site. Single-site needs sourceFile and line; variableName or column picks the local, and with column the line may be a continuation line. allFiles promotes every eligible local and excludes variableName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "variableName", "line" },
+        required = new[] { "solutionPath" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file"
-            },
-            variableName = new
-            {
-                type = "string",
-                description = "Name of the local variable to promote to a parameter"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number where the variable is declared",
-                minimum = 1
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            variableName = Str("Local to promote"),
+            line = LineOf("the local's declaration"),
+            column = Column,
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -96,8 +78,10 @@ public sealed class IntroduceParameterTool : IToolHandler
             var @params = new IntroduceParameterParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 VariableName = args.VariableName,
                 Line = args.Line,
+                Column = args.Column,
                 Preview = args.Preview ?? false
             };
 
@@ -126,9 +110,11 @@ public sealed class IntroduceParameterTool : IToolHandler
     private sealed class IntroduceParameterArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
-        public string VariableName { get; init; } = "";
-        public int Line { get; init; }
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
+        public string? VariableName { get; init; }
+        public int? Line { get; init; }
+        public int? Column { get; init; }
         public bool? Preview { get; init; }
     }
 }

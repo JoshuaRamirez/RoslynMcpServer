@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Rename;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,70 +33,61 @@ public sealed class RenameSymbolTool : IToolHandler
     public string Name => "rename_symbol";
 
     /// <inheritdoc />
-    public string Description => "Rename any C# symbol (type, method, property, field, variable, etc.) with automatic reference updates across the solution.";
+    public string Description =>
+        "Rename a C# symbol and update every reference in the solution. Single-site needs sourceFile. allFiles applies to every eligible declaration named symbolName and excludes line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "symbolName", "newName" },
+        required = new[] { "solutionPath", "symbolName", "newName" },
         properties = new
         {
-            solutionPath = new
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            symbolName = Str("Current name"),
+            newName = Str("New name"),
+            line = Line,
+            column = Column,
+            renameOverloads = Bool(false, "Rename all overloads of a method"),
+            renameImplementations = Bool(true, "Rename interface implementations"),
+            renameFile = Bool(true, "Rename a type's file when it matches the type name"),
+            renameInComments = Bool(false, "Also rename matching text in comments"),
+            renameInStrings = Bool(false, "Also rename matching text in string literals"),
+            preview = Preview
+        },
+        oneOf = new object[]
+        {
+            new
             {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @enum = new[] { false }
+                    }
+                },
+                required = new[] { "solutionPath", "sourceFile", "symbolName", "newName" }
             },
-            sourceFile = new
+            new
             {
-                type = "string",
-                description = "Absolute path to the source file containing the symbol"
-            },
-            symbolName = new
-            {
-                type = "string",
-                description = "Current name of the symbol to rename"
-            },
-            newName = new
-            {
-                type = "string",
-                description = "New name for the symbol"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "1-based line number for disambiguation if multiple symbols match",
-                minimum = 1
-            },
-            column = new
-            {
-                type = "integer",
-                description = "1-based column number for disambiguation",
-                minimum = 1
-            },
-            renameOverloads = new
-            {
-                type = "boolean",
-                description = "Rename all overloads of a method",
-                @default = false
-            },
-            renameImplementations = new
-            {
-                type = "boolean",
-                description = "Rename interface implementations",
-                @default = true
-            },
-            renameFile = new
-            {
-                type = "boolean",
-                description = "Rename the file if renaming a type that matches the filename",
-                @default = true
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
+                properties = new
+                {
+                    allFiles = new
+                    {
+                        @const = true
+                    }
+                },
+                required = new[] { "solutionPath", "allFiles", "symbolName", "newName" },
+                not = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { required = new[] { "line" } },
+                        new { required = new[] { "column" } }
+                    }
+                }
             }
         },
         additionalProperties = false
@@ -117,16 +109,15 @@ public sealed class RenameSymbolTool : IToolHandler
                 return ToolResult.Error("Failed to parse arguments");
             }
 
-            // Create workspace context
             using var context = await _workspaceProvider.CreateContextAsync(
                 args.SolutionPath,
                 cancellationToken);
 
-            // Execute operation
             var operation = new RenameSymbolOperation(context);
             var @params = new RenameSymbolParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 SymbolName = args.SymbolName,
                 NewName = args.NewName,
                 Line = args.Line,
@@ -134,6 +125,8 @@ public sealed class RenameSymbolTool : IToolHandler
                 RenameOverloads = args.RenameOverloads ?? false,
                 RenameImplementations = args.RenameImplementations ?? true,
                 RenameFile = args.RenameFile ?? true,
+                RenameInComments = args.RenameInComments ?? false,
+                RenameInStrings = args.RenameInStrings ?? false,
                 Preview = args.Preview ?? false
             };
 
@@ -162,7 +155,8 @@ public sealed class RenameSymbolTool : IToolHandler
     private sealed class RenameSymbolArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
         public string SymbolName { get; init; } = "";
         public string NewName { get; init; } = "";
         public int? Line { get; init; }
@@ -170,6 +164,8 @@ public sealed class RenameSymbolTool : IToolHandler
         public bool? RenameOverloads { get; init; }
         public bool? RenameImplementations { get; init; }
         public bool? RenameFile { get; init; }
+        public bool? RenameInComments { get; init; }
+        public bool? RenameInStrings { get; init; }
         public bool? Preview { get; init; }
     }
 }

@@ -4,6 +4,7 @@ using RoslynMcp.Core.Refactoring;
 using RoslynMcp.Core.Refactoring.Convert;
 using RoslynMcp.Core.Workspace;
 using RoslynMcp.Server.Transport;
+using static RoslynMcp.Server.Tools.SchemaParts;
 
 namespace RoslynMcp.Server.Tools;
 
@@ -32,47 +33,24 @@ public sealed class ConvertExpressionBodyTool : IToolHandler
     public string Name => "convert_expression_body";
 
     /// <inheritdoc />
-    public string Description => "Convert a C# member between expression body (=>) and block body forms.";
+    public string Description =>
+        "Convert a member between expression body (=>) and block body. Without allFiles, give sourceFile and memberName or line; column picks among members on that line. allFiles applies to every eligible member and excludes memberName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
     {
         type = "object",
-        required = new[] { "solutionPath", "sourceFile", "direction" },
+        required = new[] { "solutionPath", "direction" },
         properties = new
         {
-            solutionPath = new
-            {
-                type = "string",
-                description = "Absolute path to the .sln or .csproj file"
-            },
-            sourceFile = new
-            {
-                type = "string",
-                description = "Absolute path to the source file"
-            },
-            direction = new
-            {
-                type = "string",
-                description = "Conversion direction: 'ToExpressionBody' or 'ToBlockBody'"
-            },
-            memberName = new
-            {
-                type = "string",
-                description = "Name of the member to convert"
-            },
-            line = new
-            {
-                type = "integer",
-                description = "Line number for disambiguation if multiple members have the same name (1-based)",
-                minimum = 1
-            },
-            preview = new
-            {
-                type = "boolean",
-                description = "Return computed changes without applying",
-                @default = false
-            }
+            solutionPath = SolutionPath,
+            sourceFile = SourceFileOrAll,
+            allFiles = AllFiles,
+            direction = Str("ToExpressionBody or ToBlockBody"),
+            memberName = Str("Member to convert"),
+            line = Line,
+            column = Column,
+            preview = Preview
         },
         additionalProperties = false
     };
@@ -101,9 +79,11 @@ public sealed class ConvertExpressionBodyTool : IToolHandler
             var @params = new ConvertExpressionBodyParams
             {
                 SourceFile = args.SourceFile,
+                AllFiles = args.AllFiles ?? false,
                 Direction = args.Direction,
                 MemberName = args.MemberName,
                 Line = args.Line,
+                Column = args.Column,
                 Preview = args.Preview ?? false
             };
 
@@ -132,10 +112,12 @@ public sealed class ConvertExpressionBodyTool : IToolHandler
     private sealed class ConvertExpressionBodyArgs
     {
         public string SolutionPath { get; init; } = "";
-        public string SourceFile { get; init; } = "";
+        public string? SourceFile { get; init; }
+        public bool? AllFiles { get; init; }
         public string Direction { get; init; } = "";
         public string? MemberName { get; init; }
         public int? Line { get; init; }
+        public int? Column { get; init; }
         public bool? Preview { get; init; }
     }
 }
