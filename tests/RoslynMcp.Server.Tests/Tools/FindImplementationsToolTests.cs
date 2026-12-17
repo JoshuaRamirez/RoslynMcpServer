@@ -23,6 +23,21 @@ public class FindImplementationsToolTests
     #region GetDefinition Tests
 
     [Fact]
+    public void GetDefinition_Summary_IsOptionalBooleanDefaultFalse()
+    {
+        var doc = JsonDocument.Parse(JsonSerializer.Serialize(_tool.InputSchema));
+        var summary = doc.RootElement.GetProperty("properties").GetProperty("summary");
+
+        Assert.Equal("boolean", summary.GetProperty("type").GetString());
+        Assert.False(summary.GetProperty("default").GetBoolean());
+        Assert.Contains("maxResults does not apply", summary.GetProperty("description").GetString(), StringComparison.Ordinal);
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("summary", required);
+        Assert.Contains("summary returns per-file counts", _tool.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
         // Assert

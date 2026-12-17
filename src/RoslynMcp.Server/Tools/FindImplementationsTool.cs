@@ -33,7 +33,7 @@ public sealed class FindImplementationsTool : IToolHandler
     public string Name => "find_implementations";
 
     /// <inheritdoc />
-    public string Description => "Find the source implementations of a C# interface or interface member across the solution; class targets and overridden class members return nothing. Filters judge each implementation itself (for a member target, the implementing member), combine with AND and apply before maxResults. Metadata implementers are not listed but count toward totalCount.";
+    public string Description => "Find the source implementations of a C# interface or interface member across the solution; class targets and overridden class members return nothing. Filters judge each implementation itself (for a member target, the implementing member), combine with AND and apply before maxResults. Metadata implementers are not listed but count toward totalCount. summary returns per-file counts (files, fileCount, metadataCount) instead of rows and ignores maxResults.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -56,7 +56,8 @@ public sealed class FindImplementationsTool : IToolHandler
             kindFilter = KindFilter,
             nameFilter = NameFilter,
             staticFilter = StaticFilter,
-            abstractFilter = AbstractFilter
+            abstractFilter = AbstractFilter,
+            summary = Bool(false, "Counts per file over all matches, no rows; maxResults does not apply")
         },
         additionalProperties = false
     };
@@ -91,7 +92,8 @@ public sealed class FindImplementationsTool : IToolHandler
                 KindFilter = args.KindFilter,
                 NameFilter = args.NameFilter,
                 StaticFilter = args.StaticFilter,
-                AbstractFilter = args.AbstractFilter
+                AbstractFilter = args.AbstractFilter,
+                Summary = args.Summary
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -132,5 +134,6 @@ public sealed class FindImplementationsTool : IToolHandler
         public string? NameFilter { get; init; }
         public bool? StaticFilter { get; init; }
         public bool? AbstractFilter { get; init; }
+        public bool? Summary { get; init; }
     }
 }

@@ -190,6 +190,46 @@ public sealed class FindImplementationsOperation : QueryOperationBase<FindImplem
             });
         }
 
+        if (@params.Summary == true)
+        {
+            // Summary mode: count every listed implementation per file; maxResults does not apply.
+            // The first implementation of a file uses the same order as the row list. Implementations
+            // counted but not listed (no in-source location, i.e. metadata implementers) are reported
+            // as metadataCount, so the file counts plus metadataCount add up to totalCount.
+            var files = implementations
+                .GroupBy(i => i.File, StringComparer.Ordinal)
+                .Select(g =>
+                {
+                    var first = g
+                        .OrderBy(i => i.Line)
+                        .ThenBy(i => i.Column)
+                        .ThenBy(i => i.FullyQualifiedName, StringComparer.Ordinal)
+                        .First();
+                    return new ImplementationFileSummary
+                    {
+                        File = g.Key,
+                        Count = g.Count(),
+                        Line = first.Line,
+                        Column = first.Column
+                    };
+                })
+                .OrderByDescending(f => f.Count)
+                .ThenBy(f => f.File, StringComparer.Ordinal)
+                .ToList();
+
+            return QueryResult<FindImplementationsResult>.Succeeded(operationId, new FindImplementationsResult
+            {
+                SymbolName = symbol.Name,
+                FullyQualifiedName = symbol.ToDisplayString(),
+                Implementations = [],
+                TotalCount = totalCount,
+                Truncated = false,
+                Files = files,
+                FileCount = files.Count,
+                MetadataCount = totalCount - implementations.Count
+            });
+        }
+
         // SymbolFinder.FindImplementationsAsync makes no ordering promise (the order changes from run
         // to run), so sort deterministically before maxResults keeps the first N (#3041): file path
         // (ordinal), then line, then column, then fully qualified name.

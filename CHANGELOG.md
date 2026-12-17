@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-17
+
+`find_implementations` can count per file instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `find_implementations` takes `summary` (CLI `find-implementations --summary`, default `false`) (#3712). With `summary: true` the result has no rows (`implementations` is empty). Instead, `files` has one entry per source file holding an implementation: `file`, `count` (implementations reported in that file), and the first implementation's `line` and `column` (same order as the row list). Entries are sorted most implementations first, ties by file path (ordinal). `fileCount` is the number of files. `metadataCount` is the number of matching implementations with no in-source location (metadata implementers, counted in `totalCount` but not listed), so the file counts plus `metadataCount` add up to `totalCount`. All cover every implementation that passes the filters, and `totalCount` is unchanged. `maxResults` does not apply, so `truncated` is `false`. Every filter (`implementationFile`, `projectPath`, `transitive`, `namespaceFilter`, `accessibilityFilter`, `kindFilter`, `nameFilter`, `staticFilter`, `abstractFilter`) still applies. Without `summary`, or with `false`, the result is unchanged and the new fields are left out of the JSON. Use it to see where the implementations of a widely implemented interface live before asking for the rows of one file with `implementationFile`.
+
+### Changed
+
+- CI workflows use `actions/checkout` 7 and `actions/setup-dotnet` 6 (#146, #147). No change to the packages.
+
 ## [0.24.0] - 2026-12-15
 
 `search_symbols` can count per kind instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
