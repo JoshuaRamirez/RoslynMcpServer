@@ -2162,4 +2162,15 @@ public class ArgsToJsonConverterTests
         // A bare --summary is a boolean flag, not an option missing its value.
         Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(FindReferencesParams)));
     }
+
+    [Fact]
+    public void SearchSymbols_Summary_BindsAsBooleanFlag()
+    {
+        var dict = new Dictionary<string, string> { ["query"] = "Foo", ["summary"] = "true" };
+        var json = ArgsToJsonConverter.Convert(dict, typeof(SearchSymbolsParams));
+        var p = JsonSerializer.Deserialize<SearchSymbolsParams>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(p.Summary);
+
+        Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(SearchSymbolsParams)));
+    }
 }
