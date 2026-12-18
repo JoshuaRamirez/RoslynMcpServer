@@ -234,4 +234,15 @@ public sealed class FindImplementationsParams
     /// other than <c>true</c> / <c>false</c> (case-insensitive) is rejected.
     /// </summary>
     public bool? AbstractFilter { get; init; }
+
+    /// <summary>
+    /// When <c>true</c>, return counts per file instead of rows: <see cref="FindImplementationsResult.Implementations"/>
+    /// is empty, <see cref="FindImplementationsResult.Files"/> has one entry per source file holding an
+    /// implementation, <see cref="FindImplementationsResult.FileCount"/> is the number of files and
+    /// <see cref="FindImplementationsResult.MetadataCount"/> is the number of matching implementations with no
+    /// in-source location (metadata implementers, counted in <c>TotalCount</c> but not listed). All are computed
+    /// over every implementation that passes the filters; <see cref="MaxResults"/> does not apply, so
+    /// <c>Truncated</c> is <c>false</c>. Omit or <c>false</c> for the usual list. CLI: bare <c>--summary</c> = <c>true</c>.
+    /// </summary>
+    public bool? Summary { get; init; }
 }

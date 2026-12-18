@@ -3310,6 +3310,223 @@ public class FindImplementationsOperationTests
 
     #endregion
 
+    #region summary
+
+    [Fact]
+    public void Summary_DefaultsToNull()
+    {
+        var @params = new FindImplementationsParams { SourceFile = "/tmp/x.cs", SymbolName = "IFoo" };
+        Assert.Null(@params.Summary);
+    }
+
+    [SkippableFact]
+    public async Task Summary_CountsPerFile_MostFirstThenPath_NoRows()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindImplementationsOperation(workspace.Context);
+
+        var rows = await operation.ExecuteAsync(new FindImplementationsParams
+        {
+            SourceFile = workspace.PathOf("IRunner.cs"),
+            SymbolName = "IRunner"
+        });
+        var result = await operation.ExecuteAsync(new FindImplementationsParams
+        {
+            SourceFile = workspace.PathOf("IRunner.cs"),
+            SymbolName = "IRunner",
+            Summary = true
+        });
+
+        Assert.True(rows.Success, rows.Error?.Message);
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Empty(data.Implementations);
+        Assert.Equal(4, data.TotalCount);
+        Assert.Equal(rows.Data!.TotalCount, data.TotalCount);
+        Assert.False(data.Truncated);
+        Assert.Equal(0, data.MetadataCount);
+        var files = data.Files!;
+        Assert.Equal(files.Count, data.FileCount);
+        Assert.Equal(data.TotalCount, files.Sum(f => f.Count) + data.MetadataCount);
+
+        // ImplA.cs has A1 and A2, so it comes first; the other files have one implementation each.
+        Assert.True(SamePath(files[0].File, workspace.PathOf("ImplA.cs")));
+        Assert.Equal(2, files[0].Count);
+        Assert.Equal(1, files[0].Line);
+        Assert.All(files.Skip(1), f => Assert.Equal(1, f.Count));
+        var rest = files.Skip(1).Select(f => f.File).ToList();
+        Assert.Equal(rest.OrderBy(f => f, StringComparer.Ordinal), rest);
+        Assert.Contains(files, f => SamePath(f.File, workspace.PathOf("ImplB.cs")));
+
+        // Each entry agrees with the row list: same files, same counts, first line/column.
+        var byFile = rows.Data.Implementations.GroupBy(i => i.File, StringComparer.Ordinal).ToList();
+        Assert.Equal(byFile.Count, files.Count);
+        foreach (var group in byFile)
+        {
+            var entry = Assert.Single(files, f => f.File == group.Key);
+            Assert.Equal(group.Count(), entry.Count);
+            var first = group.OrderBy(i => i.Line).ThenBy(i => i.Column).ThenBy(i => i.FullyQualifiedName, StringComparer.Ordinal).First();
+            Assert.Equal(first.Line, entry.Line);
+            Assert.Equal(first.Column, entry.Column);
+        }
+    }
+
+    [SkippableFact]
+    public async Task Summary_IgnoresMaxResults()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindImplementationsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new FindImplementationsParams
+        {
+            SourceFile = workspace.PathOf("IRunner.cs"),
+            SymbolName = "IRunner",
+            MaxResults = 1,
+            Summary = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Empty(data.Implementations);
+        Assert.Equal(4, data.TotalCount);
+        Assert.False(data.Truncated);
+        Assert.Equal(4, data.Files!.Sum(f => f.Count));
+    }
+
+    [SkippableFact]
+    public async Task Summary_AppliesFilters()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindImplementationsOperation(workspace.Context);
+
+        var named = await operation.ExecuteAsync(new FindImplementationsParams
+        {
+            SourceFile = workspace.PathOf("IRunner.cs"),
+            SymbolName = "IRunner",
+            NameFilter = "A",
+            Summary = true
+        });
+
+        Assert.True(named.Success, named.Error?.Message);
+        Assert.Equal(2, named.Data!.TotalCount);
+        Assert.Equal(1, named.Data.FileCount);
+        var only = Assert.Single(named.Data.Files!);
+        Assert.True(SamePath(only.File, workspace.PathOf("ImplA.cs")));
+        Assert.Equal(2, only.Count);
+
+        var inFile = await operation.ExecuteAsync(new FindImplementationsParams
+        {
+            SourceFile = workspace.PathOf("IRunner.cs"),
+            SymbolName = "IRunner",
+            ImplementationFile = workspace.PathOf("ImplB.cs"),
+            Summary = true
+        });
+
+        Assert.True(inFile.Success, inFile.Error?.Message);
+        Assert.Equal(1, inFile.Data!.TotalCount);
+        Assert.Equal(1, inFile.Data.FileCount);
+        Assert.Equal(0, inFile.Data.MetadataCount);
+        Assert.True(SamePath(Assert.Single(inFile.Data.Files!).File, workspace.PathOf("ImplB.cs")));
+    }
+
+    [SkippableFact]
+    public async Task Summary_NoMatch_GivesEmptyFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindImplementationsOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new FindImplementationsParams
+        {
+            SourceFile = workspace.PathOf("IRunner.cs"),
+            SymbolName = "IRunner",
+            ImplementationFile = workspace.PathOf("Empty.cs"),
+            Summary = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Equal(0, data.TotalCount);
+        Assert.Empty(data.Implementations);
+        Assert.NotNull(data.Files);
+        Assert.Empty(data.Files);
+        Assert.Equal(0, data.FileCount);
+        Assert.Equal(0, data.MetadataCount);
+    }
+
+    [SkippableFact]
+    public async Task Summary_MetadataImplementers_AreCountedInMetadataCount()
+    {
+        const string source = """
+            namespace App.Meta
+            {
+                public class Disp : System.IDisposable { public void Dispose() { } }
+            }
+            """;
+        await using var workspace = await TempWorkspace.CreateAsync(
+            new Dictionary<string, string> { ["Meta.cs"] = source });
+        var operation = new FindImplementationsOperation(workspace.Context);
+        var column = source.Split('\n')[2].IndexOf("IDisposable", StringComparison.Ordinal) + 1;
+
+        var rows = await operation.ExecuteAsync(new FindImplementationsParams
+        {
+            SourceFile = workspace.PathOf("Meta.cs"),
+            Line = 3,
+            Column = column
+        });
+        var result = await operation.ExecuteAsync(new FindImplementationsParams
+        {
+            SourceFile = workspace.PathOf("Meta.cs"),
+            Line = 3,
+            Column = column,
+            Summary = true
+        });
+
+        Assert.True(rows.Success, rows.Error?.Message);
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Equal(rows.Data!.TotalCount, data.TotalCount);
+        Assert.Empty(data.Implementations);
+        Assert.False(data.Truncated);
+        Assert.Equal(1, data.FileCount);
+        var only = Assert.Single(data.Files!);
+        Assert.True(SamePath(only.File, workspace.PathOf("Meta.cs")));
+        Assert.Equal(1, only.Count);
+        Assert.True(data.MetadataCount > 0);
+        Assert.Equal(data.TotalCount, only.Count + data.MetadataCount);
+    }
+
+    [SkippableFact]
+    public async Task Summary_OmittedOrFalse_KeepsRows_AndSerializesWithoutSummaryFields()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new FindImplementationsOperation(workspace.Context);
+        var json = new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase };
+
+        foreach (var summary in new bool?[] { null, false })
+        {
+            var result = await operation.ExecuteAsync(new FindImplementationsParams
+            {
+                SourceFile = workspace.PathOf("IRunner.cs"),
+                SymbolName = "IRunner",
+                Summary = summary
+            });
+
+            Assert.True(result.Success, result.Error?.Message);
+            var data = result.Data!;
+            Assert.Equal(4, data.Implementations.Count);
+            Assert.Null(data.Files);
+            Assert.Null(data.FileCount);
+            Assert.Null(data.MetadataCount);
+
+            var text = System.Text.Json.JsonSerializer.Serialize(data, json);
+            Assert.DoesNotContain("\"files\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"fileCount\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"metadataCount\"", text, StringComparison.Ordinal);
+        }
+    }
+
+    #endregion
+
     private static List<string> SortedNames(IEnumerable<ImplementationInfo> implementations) =>
         implementations.Select(i => i.Name).OrderBy(n => n, StringComparer.Ordinal).ToList();
 
