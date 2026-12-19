@@ -329,6 +329,43 @@ public sealed class FindCallersOperation : QueryOperationBase<FindCallersParams,
             }
         }
 
+        if (@params.Summary == true)
+        {
+            // Summary mode: count every matching call site per file without reading snippets; maxResults
+            // does not apply. The first call site of a file uses the same order as the row list.
+            var files = candidates
+                .GroupBy(c => c.File, StringComparer.Ordinal)
+                .Select(g =>
+                {
+                    var first = g
+                        .OrderBy(c => c.Line)
+                        .ThenBy(c => c.Column)
+                        .ThenBy(c => c.CallerFullyQualifiedName, StringComparer.Ordinal)
+                        .First();
+                    return new CallerFileSummary
+                    {
+                        File = g.Key,
+                        Count = g.Count(),
+                        Line = first.Line,
+                        Column = first.Column
+                    };
+                })
+                .OrderByDescending(f => f.Count)
+                .ThenBy(f => f.File, StringComparer.Ordinal)
+                .ToList();
+
+            return QueryResult<FindCallersResult>.Succeeded(operationId, new FindCallersResult
+            {
+                SymbolName = symbol.Name,
+                FullyQualifiedName = symbol.ToDisplayString(),
+                Callers = [],
+                TotalCount = totalCount,
+                Truncated = false,
+                Files = files,
+                FileCount = files.Count
+            });
+        }
+
         // SymbolFinder.FindCallersAsync makes no ordering promise (the order changes from run to run), so
         // sort every matching call site deterministically before maxResults keeps the first N (#3044):
         // file path (ordinal), then line, then column, then the caller's fully qualified name. Snippets

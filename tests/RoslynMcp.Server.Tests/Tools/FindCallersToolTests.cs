@@ -120,7 +120,34 @@ public class FindCallersToolTests
     }
 
     [Fact]
-    public async Task ExecuteAsync_Summary_IsRefusedInCallersMode()
+    public void GetDefinition_Summary_IsOptionalBooleanDefaultFalse()
+    {
+        var doc = JsonDocument.Parse(JsonSerializer.Serialize(_tool.InputSchema));
+        var summary = doc.RootElement.GetProperty("properties").GetProperty("summary");
+
+        Assert.Equal("boolean", summary.GetProperty("type").GetString());
+        Assert.False(summary.GetProperty("default").GetBoolean());
+        Assert.Contains("maxResults does not apply", summary.GetProperty("description").GetString(), StringComparison.Ordinal);
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("summary", required);
+        Assert.Contains("summary returns per-file counts", _tool.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Backend_Schema_AcceptsSummary()
+    {
+        var backend = new FindCallersTool(new ThrowingWorkspaceProvider());
+        var json = JsonSerializer.Serialize(backend.InputSchema);
+        var summary = JsonDocument.Parse(json).RootElement.GetProperty("properties").GetProperty("summary");
+
+        Assert.Equal("boolean", summary.GetProperty("type").GetString());
+        Assert.False(summary.GetProperty("default").GetBoolean());
+        Assert.Contains("summary returns per-file counts", backend.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_Summary_IsAcceptedInCallersMode()
     {
         var args = JsonDocument.Parse(@"{
             ""solutionPath"": ""C:/test/test.sln"",
@@ -133,8 +160,7 @@ public class FindCallersToolTests
 
         Assert.True(result.IsError);
         var text = result.Content.FirstOrDefault()?.Text ?? "";
-        Assert.Contains("summary does not apply when mode is callers.", text);
-        Assert.DoesNotContain("Workspace creation should not have been attempted", text);
+        Assert.Contains("Workspace creation should not have been attempted", text);
     }
 
     [Fact]

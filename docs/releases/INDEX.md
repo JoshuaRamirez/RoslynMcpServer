@@ -1,5 +1,6 @@
 # Release Notes Index
 
+- [`v0.26.0` — 2026-12-19 (find_callers summary: caller counts per file instead of rows)](v0.26.0.md)
 - [`v0.25.0` — 2026-12-17 (find_implementations summary: implementation counts per file instead of rows)](v0.25.0.md)
 - [`v0.24.0` — 2026-12-15 (search_symbols summary: symbol counts per kind instead of rows)](v0.24.0.md)
 - [`v0.23.0` — 2026-12-13 (find_references summary: reference counts per file instead of rows)](v0.23.0.md)
