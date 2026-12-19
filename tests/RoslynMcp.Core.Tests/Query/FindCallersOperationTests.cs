@@ -1,3 +1,4 @@
+using System.Text.Json;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Query;
@@ -2253,6 +2254,198 @@ public partial class FindCallersOperationTests
                 result.Data!.Callers.Select(s => $"{Path.GetFileName(s.File)}:{s.Line}:{s.Column}"));
             Assert.Equal(16, result.Data.TotalCount);
             Assert.True(result.Data.Truncated);
+        }
+    }
+
+    [Fact]
+    public void Summary_DefaultsToNull()
+    {
+        var @params = new FindCallersParams { SourceFile = "/tmp/x.cs", SymbolName = "Foo" };
+        Assert.Null(@params.Summary);
+    }
+
+    [SkippableFact]
+    public async Task Summary_CountsPerFile_MostFirstThenPath_NoRows()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(new Dictionary<string, string>
+        {
+            ["Target.cs"] = TargetSource,
+            ["CallerA.cs"] = CallerASource,
+            ["CallerB.cs"] = CallerBSource,
+            ["CallerC.cs"] = """
+                public class CallerC
+                {
+                    public void Fourth(Target t) { t.Run(); }
+                }
+                """,
+            ["Empty.cs"] = EmptySource
+        });
+        var operation = new FindCallersOperation(workspace.Context);
+        var sourceFile = workspace.PathOf("Target.cs");
+
+        var rows = await operation.ExecuteAsync(new FindCallersParams
+        {
+            SourceFile = sourceFile,
+            SymbolName = "Run"
+        });
+        var result = await operation.ExecuteAsync(new FindCallersParams
+        {
+            SourceFile = sourceFile,
+            SymbolName = "Run",
+            Summary = true
+        });
+
+        Assert.True(rows.Success, rows.Error?.Message);
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Empty(data.Callers);
+        Assert.Equal(4, data.TotalCount);
+        Assert.Equal(rows.Data!.TotalCount, data.TotalCount);
+        Assert.False(data.Truncated);
+
+        var files = data.Files!;
+        Assert.Equal(3, data.FileCount);
+        Assert.Equal(files.Count, data.FileCount);
+        Assert.Equal(data.TotalCount, files.Sum(f => f.Count));
+
+        // Most call sites first: CallerA.cs (2) precedes CallerB.cs (1) and CallerC.cs (1).
+        Assert.True(SamePath(files[0].File, workspace.PathOf("CallerA.cs")));
+        Assert.Equal(2, files[0].Count);
+        Assert.All(files.Skip(1), f => Assert.Equal(1, f.Count));
+
+        // Ties ordered by file path (ordinal).
+        var tied = files.Skip(1).Select(f => f.File).ToList();
+        Assert.Equal(tied.OrderBy(f => f, StringComparer.Ordinal), tied);
+        Assert.True(SamePath(files[1].File, workspace.PathOf("CallerB.cs")));
+        Assert.True(SamePath(files[2].File, workspace.PathOf("CallerC.cs")));
+
+        // Per-file counts and first line/column agree with the full row list.
+        var byFile = rows.Data.Callers.GroupBy(c => c.File, StringComparer.Ordinal).ToList();
+        Assert.Equal(byFile.Count, files.Count);
+        foreach (var group in byFile)
+        {
+            var entry = Assert.Single(files, f => f.File == group.Key);
+            var first = group
+                .OrderBy(c => c.Line)
+                .ThenBy(c => c.Column)
+                .ThenBy(c => c.CallerFullyQualifiedName, StringComparer.Ordinal)
+                .First();
+            Assert.Equal(group.Count(), entry.Count);
+            Assert.Equal(first.Line, entry.Line);
+            Assert.Equal(first.Column, entry.Column);
+        }
+    }
+
+    [SkippableFact]
+    public async Task Summary_IgnoresMaxResults()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync();
+        var operation = new FindCallersOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new FindCallersParams
+        {
+            SourceFile = workspace.PathOf("Target.cs"),
+            SymbolName = "Run",
+            MaxResults = 1,
+            Summary = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Empty(data.Callers);
+        Assert.Equal(3, data.TotalCount);
+        Assert.False(data.Truncated);
+        Assert.Equal(2, data.FileCount);
+        Assert.Equal(3, data.Files!.Sum(f => f.Count));
+    }
+
+    [SkippableFact]
+    public async Task Summary_AppliesFilters()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync();
+        var operation = new FindCallersOperation(workspace.Context);
+        var sourceFile = workspace.PathOf("Target.cs");
+
+        var named = await operation.ExecuteAsync(new FindCallersParams
+        {
+            SourceFile = sourceFile,
+            SymbolName = "Run",
+            NameFilter = "First",
+            Summary = true
+        });
+        Assert.True(named.Success, named.Error?.Message);
+        Assert.Empty(named.Data!.Callers);
+        Assert.Equal(1, named.Data.TotalCount);
+        Assert.Equal(1, named.Data.FileCount);
+        var namedFile = Assert.Single(named.Data.Files!);
+        Assert.True(SamePath(namedFile.File, workspace.PathOf("CallerA.cs")));
+        Assert.Equal(1, namedFile.Count);
+
+        var inFile = await operation.ExecuteAsync(new FindCallersParams
+        {
+            SourceFile = sourceFile,
+            SymbolName = "Run",
+            CallerFile = workspace.PathOf("CallerB.cs"),
+            Summary = true
+        });
+        Assert.True(inFile.Success, inFile.Error?.Message);
+        Assert.Empty(inFile.Data!.Callers);
+        Assert.Equal(1, inFile.Data.TotalCount);
+        Assert.Equal(1, inFile.Data.FileCount);
+        var only = Assert.Single(inFile.Data.Files!);
+        Assert.True(SamePath(only.File, workspace.PathOf("CallerB.cs")));
+        Assert.Equal(1, only.Count);
+    }
+
+    [SkippableFact]
+    public async Task Summary_NoMatch_GivesEmptyFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync();
+        var operation = new FindCallersOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new FindCallersParams
+        {
+            SourceFile = workspace.PathOf("Target.cs"),
+            SymbolName = "Run",
+            NameFilter = "NoSuchCaller",
+            Summary = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Equal(0, data.TotalCount);
+        Assert.False(data.Truncated);
+        Assert.Empty(data.Callers);
+        Assert.NotNull(data.Files);
+        Assert.Empty(data.Files);
+        Assert.Equal(0, data.FileCount);
+    }
+
+    [SkippableFact]
+    public async Task Summary_OmittedOrFalse_KeepsRows_AndSerializesWithoutSummaryFields()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync();
+        var operation = new FindCallersOperation(workspace.Context);
+        var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+        foreach (var flag in new bool?[] { null, false })
+        {
+            var result = await operation.ExecuteAsync(new FindCallersParams
+            {
+                SourceFile = workspace.PathOf("Target.cs"),
+                SymbolName = "Run",
+                Summary = flag
+            });
+
+            Assert.True(result.Success, result.Error?.Message);
+            var data = result.Data!;
+            Assert.Equal(3, data.Callers.Count);
+            Assert.Null(data.Files);
+            Assert.Null(data.FileCount);
+
+            var text = JsonSerializer.Serialize(data, jsonOptions);
+            Assert.DoesNotContain("\"files\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"fileCount\"", text, StringComparison.Ordinal);
         }
     }
 

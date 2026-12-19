@@ -36,7 +36,7 @@ public static class ConsolidatedTools
                 nameFilter = NameFilter,
                 staticFilter = StaticFilter,
                 maxResults = MaxResults,
-                summary = Bool(false, "references mode: counts per file over all matches, no rows; maxResults does not apply")
+                summary = Bool(false, "Counts per file over all matches, no rows; maxResults does not apply")
             },
             additionalProperties = false
         },
@@ -48,7 +48,7 @@ public static class ConsolidatedTools
             ["callers"] = new(
                 new FindCallersTool(provider),
                 Renames: new Dictionary<string, string> { ["referenceFile"] = "callerFile" },
-                NotAllowed: ["includeDeclaration", "summary"])
+                NotAllowed: ["includeDeclaration"])
         });
 
     /// <summary>
