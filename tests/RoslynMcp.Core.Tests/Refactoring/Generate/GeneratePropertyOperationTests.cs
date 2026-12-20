@@ -1829,6 +1829,8 @@ public class GeneratePropertyOperationTests
     [InlineData("public")]
     [InlineData("internal")]
     [InlineData("protected")]
+    [InlineData("protected internal")]
+    [InlineData("private protected")]
     public async Task GenerateProperty_NonPrivateField_IsRefusedWithoutWriting(string accessibility)
     {
         var source = $$"""
@@ -1854,6 +1856,7 @@ public class GeneratePropertyOperationTests
 
         Assert.Equal(ErrorCodes.InvalidSymbolKind, ex.ErrorCode);
         Assert.Contains("not private", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains($"Field '_count' is {accessibility} (not private)", ex.Message, StringComparison.Ordinal);
         Assert.Contains("encapsulate_field", ex.Message, StringComparison.Ordinal);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
@@ -1917,6 +1920,69 @@ public class GeneratePropertyOperationTests
 
         Assert.True(result.Success);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GenerateProperty_AllFilesTrue_PublicFieldSkipped_PrivateFieldSiblingStillWrapped(bool preview)
+    {
+        const string exposed = """
+            namespace TestApp;
+
+            public class Exposed
+            {
+                public int _count = 5;
+            }
+            """;
+        const string hidden = """
+            namespace TestApp;
+
+            public class Hidden
+            {
+                private int _count;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("Exposed.cs", exposed),
+            ("Hidden.cs", hidden));
+        var operation = new GeneratePropertyOperation(workspace.Context);
+        var pathExposed = workspace.PathFor("Exposed.cs");
+        var pathHidden = workspace.PathFor("Hidden.cs");
+        var beforeExposed = await File.ReadAllTextAsync(pathExposed);
+        var beforeHidden = await File.ReadAllTextAsync(pathHidden);
+
+        var result = await operation.ExecuteAsync(new GeneratePropertyParams
+        {
+            AllFiles = true,
+            Preview = preview,
+            FieldName = "_count"
+        });
+
+        Assert.True(result.Success);
+        Assert.Equal(preview, result.Preview);
+        Assert.Equal(beforeExposed, await File.ReadAllTextAsync(pathExposed));
+
+        if (preview)
+        {
+            Assert.NotNull(result.PendingChanges);
+            Assert.Single(result.PendingChanges);
+            Assert.Contains(result.PendingChanges, c => PathEquals(c.File, pathHidden));
+            Assert.DoesNotContain(result.PendingChanges, c => PathEquals(c.File, pathExposed));
+            Assert.Equal(beforeHidden, await File.ReadAllTextAsync(pathHidden));
+        }
+        else
+        {
+            var updatedHidden = NormalizeNewlines(await File.ReadAllTextAsync(pathHidden));
+            Assert.Contains("private int _count;", updatedHidden, StringComparison.Ordinal);
+            Assert.Contains("public int Count", updatedHidden, StringComparison.Ordinal);
+            Assert.Contains("get => _count;", updatedHidden, StringComparison.Ordinal);
+            Assert.Contains("set => _count = value;", updatedHidden, StringComparison.Ordinal);
+            Assert.Single(result.Changes!.FilesModified);
+            Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, pathHidden));
+            Assert.DoesNotContain(result.Changes.FilesModified, p => PathEquals(p, pathExposed));
+        }
     }
 
     #endregion

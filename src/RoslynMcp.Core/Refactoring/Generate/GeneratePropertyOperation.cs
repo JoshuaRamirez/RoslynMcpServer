@@ -605,7 +605,9 @@ public sealed class GeneratePropertyOperation : RefactoringOperationBase<Generat
 
         if (field.DeclaredAccessibility != Accessibility.Private)
         {
-            var accessibility = field.DeclaredAccessibility.ToString().ToLowerInvariant();
+            // SyntaxFacts gives the C# keywords ("protected internal", "private protected"),
+            // not the enum names (ProtectedOrInternal, ProtectedAndInternal).
+            var accessibility = SyntaxFacts.GetText(field.DeclaredAccessibility);
             throw new RefactoringException(
                 ErrorCodes.InvalidSymbolKind,
                 $"Field '{field.Name}' is {accessibility} (not private) and cannot be wrapped; wrapping it would expose a second serialized member. Use encapsulate_field instead.");
