@@ -600,7 +600,7 @@ public sealed class GeneratePropertyOperation : RefactoringOperationBase<Generat
         {
             throw new RefactoringException(
                 ErrorCodes.InvalidSymbolKind,
-                $"Field '{field.Name}' carries serialization attribute '{serializationAttribute.AttributeClass?.Name}' and cannot be wrapped; wrapping it would expose a second serialized member. Use encapsulate_field instead.");
+                $"Field '{field.Name}' carries serialization attribute '{serializationAttribute.AttributeClass?.Name}' and cannot be wrapped; wrapping it would expose a second serialized member.");
         }
 
         if (field.DeclaredAccessibility != Accessibility.Private)
@@ -634,9 +634,11 @@ public sealed class GeneratePropertyOperation : RefactoringOperationBase<Generat
             if (ns == "System" && attributeClass.Name == "NonSerializedAttribute")
                 return attribute;
 
-            // Attribute symbols can be unresolved in an incomplete workspace; the
-            // simple name still identifies the serialization attribute.
-            if ((attributeClass.ContainingNamespace == null || attributeClass.ContainingNamespace.IsGlobalNamespace))
+            // Attribute symbols can be unresolved in an incomplete workspace; only then
+            // does the simple name identify the serialization attribute. A resolved global
+            // type with the same name is unrelated metadata, not a framework attribute.
+            if (attributeClass.TypeKind == TypeKind.Error
+                && (attributeClass.ContainingNamespace == null || attributeClass.ContainingNamespace.IsGlobalNamespace))
             {
                 var name = attributeClass.Name;
                 if (name.EndsWith("Attribute", StringComparison.Ordinal))

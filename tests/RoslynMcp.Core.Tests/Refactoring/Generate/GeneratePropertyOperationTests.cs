@@ -1774,6 +1774,55 @@ public class GeneratePropertyOperationTests
 
         Assert.Equal(ErrorCodes.InvalidSymbolKind, ex.ErrorCode);
         Assert.Contains("serialization", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("encapsulate_field", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ValidateFieldCanBeWrapped_UnresolvedSerializationAttribute_Throws()
+    {
+        var type = CompileType("""
+            namespace TestApp
+            {
+                public class Account
+                {
+                    [JsonIgnore] private string _value = "secret";
+                }
+            }
+            """, "Account");
+
+        var field = (IFieldSymbol)type.GetMembers("_value").Single();
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GeneratePropertyOperation.ValidateFieldCanBeWrapped(field, initOnly: false));
+
+        Assert.Equal(ErrorCodes.InvalidSymbolKind, ex.ErrorCode);
+        Assert.Contains("serialization", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ValidateFieldCanBeWrapped_ResolvedGlobalSerializationNamedAttribute_DoesNotThrow()
+    {
+        var type = CompileType("""
+            [System.AttributeUsage(System.AttributeTargets.Field)]
+            public sealed class JsonIgnoreAttribute : System.Attribute { }
+
+            [System.AttributeUsage(System.AttributeTargets.Field)]
+            public sealed class DataMemberAttribute : System.Attribute { }
+
+            namespace TestApp
+            {
+                public class Account
+                {
+                    [JsonIgnore] private string _value = "secret";
+                    [DataMember] private string _other = "secret";
+                }
+            }
+            """, "Account");
+
+        foreach (var name in new[] { "_value", "_other" })
+        {
+            var field = (IFieldSymbol)type.GetMembers(name).Single();
+            GeneratePropertyOperation.ValidateFieldCanBeWrapped(field, initOnly: false);
+        }
     }
 
     [SkippableTheory]
@@ -1840,7 +1889,7 @@ public class GeneratePropertyOperationTests
 
         Assert.Equal(ErrorCodes.InvalidSymbolKind, ex.ErrorCode);
         Assert.Contains("serialization", ex.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("encapsulate_field", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("encapsulate_field", ex.Message, StringComparison.Ordinal);
         Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
