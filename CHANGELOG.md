@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-19
+
+`find_callers` (and `find_references` with `mode: "callers"`) can count per file instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `find_callers` (and `find_references` with `mode: "callers"`) takes `summary` (CLI `find-callers --summary`, default `false`) (#3716). With `summary: true` the result has no rows (`callers` is empty) and no context snippets are read. Instead, `files` has one entry per file holding a matching call site: `file`, `count` (matching call sites in that file), and the first call site's `line` and `column` (same order as the row list). Entries are sorted most call sites first, ties by file path (ordinal). `fileCount` is the number of files. Both cover every call site that passes the filters, and `totalCount` is unchanged (`files` counts add up to `totalCount`). `maxResults` does not apply, so `truncated` is `false`. Every filter (`callerFile` / `referenceFile`, `projectPath`, `namespaceFilter`, `accessibilityFilter`, `nameFilter`, `kindFilter`, `staticFilter`) still applies. Without `summary`, or with `false`, the result is unchanged and the new fields are left out of the JSON. Use it to see where a widely called method is invoked before asking for the rows of one file with `callerFile` / `referenceFile`.
+
 ## [0.25.0] - 2026-12-17
 
 `find_implementations` can count per file instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.

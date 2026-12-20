@@ -2184,4 +2184,15 @@ public class ArgsToJsonConverterTests
 
         Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(FindImplementationsParams)));
     }
+
+    [Fact]
+    public void FindCallers_Summary_BindsAsBooleanFlag()
+    {
+        var dict = new Dictionary<string, string> { ["source-file"] = "/tmp/x.cs", ["summary"] = "true" };
+        var json = ArgsToJsonConverter.Convert(dict, typeof(FindCallersParams));
+        var p = JsonSerializer.Deserialize<FindCallersParams>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(p.Summary);
+
+        Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(FindCallersParams)));
+    }
 }

@@ -416,6 +416,22 @@ public class ConsolidatedToolsTests
             Assert.False(limited.IsError, Text(limited));
             var limitedNames = CallerNames(Text(limited));
             Assert.Equal(["CallFromSecond"], limitedNames);
+
+            var summary = await tool.ExecuteAsync(Args(new
+            {
+                solutionPath = projectPath,
+                sourceFile,
+                symbolName = "Ping",
+                mode = "callers",
+                summary = true
+            }));
+            Assert.False(summary.IsError, Text(summary));
+            var data = JsonDocument.Parse(Text(summary)).RootElement.GetProperty("data");
+            Assert.Equal(0, data.GetProperty("callers").GetArrayLength());
+            Assert.Equal(2, data.GetProperty("totalCount").GetInt32());
+            Assert.Equal(2, data.GetProperty("fileCount").GetInt32());
+            Assert.Equal(2, data.GetProperty("files").GetArrayLength());
+            Assert.False(data.GetProperty("truncated").GetBoolean());
         });
     }
 

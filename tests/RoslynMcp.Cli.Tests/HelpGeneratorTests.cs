@@ -2957,4 +2957,19 @@ public class HelpGeneratorTests
         Assert.True(optionalIdx >= 0, "OPTIONAL section should exist");
         Assert.Contains("--summary", help[optionalIdx..]);
     }
+
+    [Fact]
+    public void GenerateToolHelp_FindCallers_ShowsSummary()
+    {
+        var registry = ToolRegistry.BuildDefault();
+        var tool = registry.GetTool("find-callers")!;
+        var help = HelpGenerator.GenerateToolHelp(tool);
+
+        Assert.Contains("summary (optional boolean, --summary", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("fileCount", tool.Description, StringComparison.Ordinal);
+
+        var optionalIdx = help.IndexOf("OPTIONAL:");
+        Assert.True(optionalIdx >= 0, "OPTIONAL section should exist");
+        Assert.Contains("--summary", help[optionalIdx..]);
+    }
 }
