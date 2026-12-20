@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- `generate_property` with `fieldName` refuses a field that is not private, and a field that has a serialization attribute, with 2020 InvalidSymbolKind (#3346). This is a behaviour change: a call that wrapped a `public`, `internal`, `protected`, `protected internal` or `private protected` field used to succeed and now fails. The refused attributes are those in `System.Xml.Serialization`, `System.Text.Json.Serialization` and `System.Runtime.Serialization`, and `[NonSerialized]`; an attribute that does not resolve is matched by its simple name (for example `[JsonIgnore]`). Wrapping `public int count;` previously reported success and left the type with two public members for one value, the field and the new property, so a serializer wrote the value twice or failed on the name collision; wrapping `[JsonIgnore] private string _secret;` added a public property that the serializer then wrote, exposing a value that the attribute had excluded. Apply and preview now refuse and write nothing; `allFiles` skips those types and still wraps a private, unattributed field of the same name in another type. Use `encapsulate_field` for a non-private field: it makes the field private and wraps it in one step. Wrapping a private field without a serialization attribute is unchanged.
+
 ## [0.26.0] - 2026-12-19
 
 `find_callers` (and `find_references` with `mode: "callers"`) can count per file instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.

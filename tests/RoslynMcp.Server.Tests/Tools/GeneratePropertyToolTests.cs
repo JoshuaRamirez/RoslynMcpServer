@@ -110,6 +110,20 @@ public class GeneratePropertyToolTests
     }
 
     [Fact]
+    public void GetDefinition_DescriptionAndFieldName_StateWrapRefusal()
+    {
+        Assert.Contains("The field must be private and have no serialization attribute", _tool.Description);
+        Assert.Contains("use encapsulate_field for a non-private field", _tool.Description);
+
+        var json = JsonSerializer.Serialize(_tool.InputSchema);
+        var doc = JsonDocument.Parse(json);
+        var fieldName = doc.RootElement.GetProperty("properties").GetProperty("fieldName");
+        var description = fieldName.GetProperty("description").GetString();
+        Assert.Contains("Private field to wrap", description);
+        Assert.Contains("refused", description);
+    }
+
+    [Fact]
     public void GetDefinition_HasOptionalLine()
     {
         var schema = _tool.InputSchema;

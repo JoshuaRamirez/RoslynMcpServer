@@ -34,7 +34,7 @@ public sealed class GeneratePropertyTool : IToolHandler
 
     /// <inheritdoc />
     public string Description =>
-        "Generate an auto-property, or with fieldName a property wrapping that field. Give propertyName and propertyType unless fieldName is set. Without allFiles, give sourceFile and typeName; line/column pick among same-named types. allFiles applies to every eligible type and excludes typeName, line and column.";
+        "Generate an auto-property, or with fieldName a property wrapping that field. The field must be private and have no serialization attribute; use encapsulate_field for a non-private field. Give propertyName and propertyType unless fieldName is set. Without allFiles, give sourceFile and typeName; line/column pick among same-named types. allFiles applies to every eligible type and excludes typeName, line and column.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -51,7 +51,7 @@ public sealed class GeneratePropertyTool : IToolHandler
             column = Column,
             propertyName = Str("Property name; derived from fieldName when omitted"),
             propertyType = Str("Property type; inferred from fieldName when set"),
-            fieldName = Str("Field to wrap; with allFiles, types without it are skipped"),
+            fieldName = Str("Private field to wrap; a non-private or serialization-attributed field is refused. With allFiles, types without a wrappable field of this name are skipped"),
             visibility = new { type = "string", description = "Accessibility of the property", @default = "public" },
             initOnly = Bool(false, "Generate { get; init; }"),
             replaceExisting = Bool(false, "Replace a same-named property instead of failing"),
