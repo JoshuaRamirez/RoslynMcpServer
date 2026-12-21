@@ -1051,7 +1051,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 continue;
 
             if (checkedLateBoundNames.Add(method.Name))
-                await ValidateLateBoundDynamicCallSitesAsync(method.Name, solution, cancellationToken);
+            {
+                var sameNameMethods = methods
+                    .Where(m => string.Equals(m.Name, method.Name, StringComparison.Ordinal))
+                    .ToList();
+                await ValidateLateBoundDynamicCallSitesAsync(sameNameMethods, solution, cancellationToken);
+            }
 
             await ValidateReferencesForSymbolAsync(method, newReturnType, solution, cancellationToken);
 
@@ -1166,10 +1171,15 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     }
 
     private static async Task ValidateLateBoundDynamicCallSitesAsync(
-        string methodName,
+        IReadOnlyList<IMethodSymbol> methods,
         Solution solution,
         CancellationToken cancellationToken)
     {
+        if (methods.Count == 0)
+            return;
+
+        var methodName = methods[0].Name;
+
         foreach (var project in solution.Projects)
         {
             foreach (var document in project.Documents)
@@ -1218,6 +1228,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     if (IsUnusedInvocation(invocation))
                         continue;
 
+                    if (IsProvablyInapplicableOverload(invocation, methods))
+                        continue;
+
                     var line = invocation.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
                     var file = document.FilePath ?? document.Name;
                     throw new RefactoringException(
@@ -1251,12 +1264,61 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     internal static bool IsUnusedInvocation(InvocationExpressionSyntax invocation)
     {
-        if (invocation.Parent is ExpressionStatementSyntax)
+        SyntaxNode node = invocation;
+        while (node.Parent is ConditionalAccessExpressionSyntax conditional &&
+               conditional.WhenNotNull.Contains(node))
+        {
+            node = conditional;
+        }
+
+        if (node.Parent is ExpressionStatementSyntax)
             return true;
 
-        return invocation.Parent is AssignmentExpressionSyntax assignment &&
+        return node.Parent is AssignmentExpressionSyntax assignment &&
                assignment.Left is IdentifierNameSyntax identifier &&
                identifier.Identifier.ValueText == "_";
+    }
+
+    /// <summary>
+    /// Returns true when an invocation cannot bind to any of the target methods
+    /// (same name) at compile time, for example because its argument count or
+    /// explicit generic arity rules out every candidate. Named arguments are
+    /// treated as applicable to stay conservative.
+    /// </summary>
+    private static bool IsProvablyInapplicableOverload(
+        InvocationExpressionSyntax invocation,
+        IReadOnlyList<IMethodSymbol> methods)
+    {
+        SimpleNameSyntax? name = invocation.Expression switch
+        {
+            MemberAccessExpressionSyntax memberAccess => memberAccess.Name,
+            MemberBindingExpressionSyntax memberBinding => memberBinding.Name,
+            _ => null
+        };
+        if (name == null)
+            return false;
+
+        int explicitTypeArgumentCount = name is GenericNameSyntax genericName
+            ? genericName.TypeArgumentList.Arguments.Count
+            : 0;
+        var arguments = invocation.ArgumentList.Arguments;
+        if (arguments.Any(a => a.NameColon != null))
+            return false;
+
+        int argumentCount = arguments.Count;
+        foreach (var method in methods)
+        {
+            if (explicitTypeArgumentCount > 0 && method.TypeParameters.Length != explicitTypeArgumentCount)
+                continue;
+
+            int requiredCount = method.Parameters.Count(p => !p.IsOptional && !p.IsParams);
+            bool hasParams = method.Parameters.Length > 0 && method.Parameters[method.Parameters.Length - 1].IsParams;
+            int maximumCount = hasParams ? int.MaxValue : method.Parameters.Length;
+            if (argumentCount >= requiredCount && argumentCount <= maximumCount)
+                return false;
+        }
+
+        return true;
     }
 
     internal static bool IsVarInferredAssignment(InvocationExpressionSyntax invocation)
