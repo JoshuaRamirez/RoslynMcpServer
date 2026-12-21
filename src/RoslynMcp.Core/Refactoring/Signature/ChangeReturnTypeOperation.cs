@@ -1044,10 +1044,14 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         CancellationToken cancellationToken)
     {
         var seen = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        var checkedLateBoundNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var method in methods)
         {
             if (!seen.Add(method))
                 continue;
+
+            if (checkedLateBoundNames.Add(method.Name))
+                await ValidateLateBoundDynamicCallSitesAsync(method.Name, solution, cancellationToken);
 
             await ValidateReferencesForSymbolAsync(method, newReturnType, solution, cancellationToken);
 
@@ -1157,6 +1161,69 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 throw new RefactoringException(
                     ErrorCodes.UnsupportedCallSite,
                     $"Method '{method.Name}' is used as a method group or other unsupported reference and cannot be updated automatically.");
+            }
+        }
+    }
+
+    private static async Task ValidateLateBoundDynamicCallSitesAsync(
+        string methodName,
+        Solution solution,
+        CancellationToken cancellationToken)
+    {
+        foreach (var project in solution.Projects)
+        {
+            foreach (var document in project.Documents)
+            {
+                if (document is SourceGeneratedDocument)
+                    continue;
+
+                var root = await document.GetSyntaxRootAsync(cancellationToken);
+                if (root == null)
+                    continue;
+
+                SemanticModel? model = null;
+                foreach (var invocation in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                {
+                    ITypeSymbol? receiverType;
+                    if (invocation.Expression is MemberAccessExpressionSyntax memberAccess &&
+                        string.Equals(memberAccess.Name.Identifier.ValueText, methodName, StringComparison.Ordinal))
+                    {
+                        model ??= await document.GetSemanticModelAsync(cancellationToken);
+                        if (model == null)
+                            break;
+                        receiverType = model.GetTypeInfo(memberAccess.Expression, cancellationToken).Type;
+                    }
+                    else if (invocation.Expression is MemberBindingExpressionSyntax memberBinding &&
+                        string.Equals(memberBinding.Name.Identifier.ValueText, methodName, StringComparison.Ordinal))
+                    {
+                        var conditional = invocation.Ancestors()
+                            .OfType<ConditionalAccessExpressionSyntax>()
+                            .FirstOrDefault(c => c.WhenNotNull.Contains(invocation));
+                        if (conditional == null)
+                            continue;
+
+                        model ??= await document.GetSemanticModelAsync(cancellationToken);
+                        if (model == null)
+                            break;
+                        receiverType = model.GetTypeInfo(conditional.Expression, cancellationToken).Type;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
+                    if (receiverType?.TypeKind != TypeKind.Dynamic)
+                        continue;
+
+                    if (IsUnusedInvocation(invocation))
+                        continue;
+
+                    var line = invocation.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+                    var file = document.FilePath ?? document.Name;
+                    throw new RefactoringException(
+                        ErrorCodes.ReturnTypeIncompatible,
+                        $"New return type is not compatible with the late-bound call site on a dynamic receiver at {file}:{line}.");
+                }
             }
         }
     }
