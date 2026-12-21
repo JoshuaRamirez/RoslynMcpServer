@@ -906,6 +906,119 @@ public class ChangeReturnTypeOperationTests
     }
 
     [SkippableFact]
+    public async Task ChangeReturnType_StaticTargetIgnoredByDynamicReceiverScan_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public static class Helpers
+            {
+                public static int Get() => 7;
+            }
+
+            public class Other
+            {
+                public int Get() => 1;
+            }
+
+            public class Runner
+            {
+                public void Run()
+                {
+                    dynamic d = new Other();
+                    int x = d.Get();
+                    Console.WriteLine(x);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            Line = FindLine(source, "public static int Get()"),
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public static long Get()", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ConditionalDiscardAssignmentToVoid_Throws()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    Worker c = this;
+                    _ = c?.Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "void"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ConditionalAssignmentToRealUnderscoreLocal_Throws()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    int? _ = null;
+                    Worker c = this;
+                    _ = c?.Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "long"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
     public async Task ChangeReturnType_MissingMethod_Throws()
     {
         const string source = """

@@ -1052,10 +1052,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
             if (checkedLateBoundNames.Add(method.Name))
             {
+                // A dynamic instance receiver cannot bind to a static target, so
+                // only instance targets need the receiver-only dynamic scan.
                 var sameNameMethods = methods
-                    .Where(m => string.Equals(m.Name, method.Name, StringComparison.Ordinal))
+                    .Where(m => string.Equals(m.Name, method.Name, StringComparison.Ordinal) && !m.IsStatic)
                     .ToList();
-                await ValidateLateBoundDynamicCallSitesAsync(sameNameMethods, solution, cancellationToken);
+                if (sameNameMethods.Count > 0)
+                    await ValidateLateBoundDynamicCallSitesAsync(sameNameMethods, solution, cancellationToken);
             }
 
             await ValidateReferencesForSymbolAsync(method, newReturnType, solution, cancellationToken);
@@ -1225,7 +1228,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     if (receiverType?.TypeKind != TypeKind.Dynamic)
                         continue;
 
-                    if (IsUnusedInvocation(invocation))
+                    if (IsUnusedInvocation(invocation, model))
                         continue;
 
                     if (IsProvablyInapplicableOverload(invocation, methods))
@@ -1246,7 +1249,21 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         ITypeSymbol newReturnType,
         SemanticModel model)
     {
-        if (IsUnusedInvocation(invocation) || IsVarInferredAssignment(invocation))
+        if (IsExpressionStatementInvocation(invocation))
+            return;
+
+        if (IsDiscardAssignment(invocation, model))
+        {
+            // A discard assignment must still receive a value; only widening
+            // (non-void) return types are safe there.
+            if (newReturnType.SpecialType != SpecialType.System_Void)
+                return;
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type is not compatible with an invocation result context.");
+        }
+
+        if (IsVarInferredAssignment(invocation))
             return;
 
         var converted = model.GetTypeInfo(invocation).ConvertedType;
@@ -1262,7 +1279,31 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             "New return type is not compatible with an invocation result context.");
     }
 
-    internal static bool IsUnusedInvocation(InvocationExpressionSyntax invocation)
+    internal static bool IsUnusedInvocation(InvocationExpressionSyntax invocation, SemanticModel? model = null)
+    {
+        return IsExpressionStatementInvocation(invocation) || IsDiscardAssignment(invocation, model);
+    }
+
+    internal static bool IsExpressionStatementInvocation(InvocationExpressionSyntax invocation)
+    {
+        return UnwrapConditionalAccess(invocation).Parent is ExpressionStatementSyntax;
+    }
+
+    internal static bool IsDiscardAssignment(InvocationExpressionSyntax invocation, SemanticModel? model = null)
+    {
+        if (UnwrapConditionalAccess(invocation).Parent is not AssignmentExpressionSyntax assignment ||
+            assignment.Left is not IdentifierNameSyntax identifier ||
+            identifier.Identifier.ValueText != "_")
+        {
+            return false;
+        }
+
+        // `_` can be a real local or field; only an unbound underscore or a
+        // discard symbol is a discard.
+        return model == null || model.GetSymbolInfo(identifier).Symbol is null or IDiscardSymbol;
+    }
+
+    private static SyntaxNode UnwrapConditionalAccess(InvocationExpressionSyntax invocation)
     {
         SyntaxNode node = invocation;
         while (node.Parent is ConditionalAccessExpressionSyntax conditional &&
@@ -1271,12 +1312,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             node = conditional;
         }
 
-        if (node.Parent is ExpressionStatementSyntax)
-            return true;
-
-        return node.Parent is AssignmentExpressionSyntax assignment &&
-               assignment.Left is IdentifierNameSyntax identifier &&
-               identifier.Identifier.ValueText == "_";
+        return node;
     }
 
     /// <summary>
