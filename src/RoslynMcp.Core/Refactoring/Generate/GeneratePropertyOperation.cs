@@ -594,6 +594,63 @@ public sealed class GeneratePropertyOperation : RefactoringOperationBase<Generat
                 ErrorCodes.InvalidSymbolKind,
                 $"Static readonly field '{field.Name}' cannot be assigned from a property accessor.");
         }
+
+        var serializationAttribute = FindSerializationAttribute(field);
+        if (serializationAttribute != null)
+        {
+            throw new RefactoringException(
+                ErrorCodes.InvalidSymbolKind,
+                $"Field '{field.Name}' carries serialization attribute '{serializationAttribute.AttributeClass?.Name}' and cannot be wrapped; wrapping it would expose a second serialized member.");
+        }
+
+        if (field.DeclaredAccessibility != Accessibility.Private)
+        {
+            // SyntaxFacts gives the C# keywords ("protected internal", "private protected"),
+            // not the enum names (ProtectedOrInternal, ProtectedAndInternal).
+            var accessibility = SyntaxFacts.GetText(field.DeclaredAccessibility);
+            throw new RefactoringException(
+                ErrorCodes.InvalidSymbolKind,
+                $"Field '{field.Name}' is {accessibility} (not private) and cannot be wrapped; wrapping it would expose a second serialized member. Use encapsulate_field instead.");
+        }
+    }
+
+    private static readonly HashSet<string> KnownSerializationAttributeNames = new(StringComparer.Ordinal)
+    {
+        "NonSerialized", "DataMember", "IgnoreDataMember",
+        "XmlElement", "XmlAttribute", "XmlIgnore", "XmlArray", "XmlArrayItem", "XmlText", "XmlEnum", "XmlType", "XmlRoot", "XmlAnyElement", "XmlAnyAttribute", "XmlChoiceIdentifier", "XmlInclude",
+        "JsonPropertyName", "JsonInclude", "JsonIgnore", "JsonExtensionData", "JsonConverter", "JsonNumberHandling", "JsonObjectCreationHandling", "JsonRequired", "JsonUnmappedMemberHandling", "JsonPolymorphic", "JsonDerivedType"
+    };
+
+    private static AttributeData? FindSerializationAttribute(IFieldSymbol field)
+    {
+        foreach (var attribute in field.GetAttributes())
+        {
+            var attributeClass = attribute.AttributeClass;
+            if (attributeClass == null)
+                continue;
+
+            var ns = attributeClass.ContainingNamespace?.ToDisplayString() ?? string.Empty;
+            if (ns is "System.Xml.Serialization" or "System.Text.Json.Serialization" or "System.Runtime.Serialization")
+                return attribute;
+
+            if (ns == "System" && attributeClass.Name == "NonSerializedAttribute")
+                return attribute;
+
+            // Attribute symbols can be unresolved in an incomplete workspace; only then
+            // does the simple name identify the serialization attribute. A resolved global
+            // type with the same name is unrelated metadata, not a framework attribute.
+            if (attributeClass.TypeKind == TypeKind.Error
+                && (attributeClass.ContainingNamespace == null || attributeClass.ContainingNamespace.IsGlobalNamespace))
+            {
+                var name = attributeClass.Name;
+                if (name.EndsWith("Attribute", StringComparison.Ordinal))
+                    name = name[..^"Attribute".Length];
+                if (KnownSerializationAttributeNames.Contains(name))
+                    return attribute;
+            }
+        }
+
+        return null;
     }
 
     internal static void ValidateAutoPropertyAccessors(

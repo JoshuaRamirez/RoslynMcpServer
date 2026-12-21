@@ -64,7 +64,10 @@ public sealed class GeneratePropertyParams
     /// <summary>
     /// Optional field to wrap. When set, generates
     /// <c>{ get =&gt; field; set =&gt; field = value; }</c> instead of an auto-property.
-    /// Valid with <see cref="AllFiles"/> (types without that field are skipped).
+    /// The field must be private and have no serialization attribute; any other
+    /// field is refused with <c>InvalidSymbolKind</c>.
+    /// Valid with <see cref="AllFiles"/> (types without a wrappable field of that
+    /// name are skipped).
     /// </summary>
     public string? FieldName { get; init; }
 

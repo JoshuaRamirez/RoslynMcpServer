@@ -1749,6 +1749,242 @@ public class GeneratePropertyOperationTests
         Assert.Contains("set => _name = value;", updated);
     }
 
+    [Fact]
+    public void ValidateFieldCanBeWrapped_ResolvedSerializationAttribute_Throws()
+    {
+        var type = CompileType("""
+            namespace System.Runtime.Serialization
+            {
+                [System.AttributeUsage(System.AttributeTargets.Field)]
+                public sealed class DataMemberAttribute : System.Attribute { }
+            }
+
+            namespace TestApp
+            {
+                public class Account
+                {
+                    [System.Runtime.Serialization.DataMember] private string _value = "secret";
+                }
+            }
+            """, "Account");
+
+        var field = (IFieldSymbol)type.GetMembers("_value").Single();
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GeneratePropertyOperation.ValidateFieldCanBeWrapped(field, initOnly: false));
+
+        Assert.Equal(ErrorCodes.InvalidSymbolKind, ex.ErrorCode);
+        Assert.Contains("serialization", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("encapsulate_field", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ValidateFieldCanBeWrapped_UnresolvedSerializationAttribute_Throws()
+    {
+        var type = CompileType("""
+            namespace TestApp
+            {
+                public class Account
+                {
+                    [JsonIgnore] private string _value = "secret";
+                }
+            }
+            """, "Account");
+
+        var field = (IFieldSymbol)type.GetMembers("_value").Single();
+        var ex = Assert.Throws<RefactoringException>(() =>
+            GeneratePropertyOperation.ValidateFieldCanBeWrapped(field, initOnly: false));
+
+        Assert.Equal(ErrorCodes.InvalidSymbolKind, ex.ErrorCode);
+        Assert.Contains("serialization", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ValidateFieldCanBeWrapped_ResolvedGlobalSerializationNamedAttribute_DoesNotThrow()
+    {
+        var type = CompileType("""
+            [System.AttributeUsage(System.AttributeTargets.Field)]
+            public sealed class JsonIgnoreAttribute : System.Attribute { }
+
+            [System.AttributeUsage(System.AttributeTargets.Field)]
+            public sealed class DataMemberAttribute : System.Attribute { }
+
+            namespace TestApp
+            {
+                public class Account
+                {
+                    [JsonIgnore] private string _value = "secret";
+                    [DataMember] private string _other = "secret";
+                }
+            }
+            """, "Account");
+
+        foreach (var name in new[] { "_value", "_other" })
+        {
+            var field = (IFieldSymbol)type.GetMembers(name).Single();
+            GeneratePropertyOperation.ValidateFieldCanBeWrapped(field, initOnly: false);
+        }
+    }
+
+    [SkippableTheory]
+    [InlineData("public")]
+    [InlineData("internal")]
+    [InlineData("protected")]
+    [InlineData("protected internal")]
+    [InlineData("private protected")]
+    public async Task GenerateProperty_NonPrivateField_IsRefusedWithoutWriting(string accessibility)
+    {
+        var source = $$"""
+            namespace TestApp;
+
+            public class Account
+            {
+                {{accessibility}} int _count = 5;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new GeneratePropertyOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GeneratePropertyParams
+            {
+                SourceFile = workspace.SourcePath,
+                TypeName = "Account",
+                FieldName = "_count"
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidSymbolKind, ex.ErrorCode);
+        Assert.Contains("not private", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains($"Field '_count' is {accessibility} (not private)", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("encapsulate_field", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableTheory]
+    [InlineData("[System.Text.Json.Serialization.JsonIgnore]")]
+    [InlineData("[System.Text.Json.Serialization.JsonPropertyName(\"value\")]")]
+    [InlineData("[System.Xml.Serialization.XmlElement(\"value\")]")]
+    [InlineData("[System.Runtime.Serialization.DataMember]")]
+    [InlineData("[System.NonSerialized]")]
+    public async Task GenerateProperty_PrivateSerializerAttributedField_IsRefusedWithoutWriting(string attribute)
+    {
+        var source = $$"""
+            namespace TestApp;
+
+            public class Account
+            {
+                {{attribute}} private string _value = "secret";
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new GeneratePropertyOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new GeneratePropertyParams
+            {
+                SourceFile = workspace.SourcePath,
+                TypeName = "Account",
+                FieldName = "_value"
+            }));
+
+        Assert.Equal(ErrorCodes.InvalidSymbolKind, ex.ErrorCode);
+        Assert.Contains("serialization", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("encapsulate_field", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task GenerateProperty_AllFilesTrue_PublicField_IsSkipped()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Account
+            {
+                public int count = 5;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new GeneratePropertyOperation(workspace.Context);
+        var before = await File.ReadAllTextAsync(workspace.SourcePath);
+
+        var result = await operation.ExecuteAsync(new GeneratePropertyParams
+        {
+            AllFiles = true,
+            FieldName = "count"
+        });
+
+        Assert.True(result.Success);
+        Assert.Equal(before, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GenerateProperty_AllFilesTrue_PublicFieldSkipped_PrivateFieldSiblingStillWrapped(bool preview)
+    {
+        const string exposed = """
+            namespace TestApp;
+
+            public class Exposed
+            {
+                public int _count = 5;
+            }
+            """;
+        const string hidden = """
+            namespace TestApp;
+
+            public class Hidden
+            {
+                private int _count;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(
+            ("Exposed.cs", exposed),
+            ("Hidden.cs", hidden));
+        var operation = new GeneratePropertyOperation(workspace.Context);
+        var pathExposed = workspace.PathFor("Exposed.cs");
+        var pathHidden = workspace.PathFor("Hidden.cs");
+        var beforeExposed = await File.ReadAllTextAsync(pathExposed);
+        var beforeHidden = await File.ReadAllTextAsync(pathHidden);
+
+        var result = await operation.ExecuteAsync(new GeneratePropertyParams
+        {
+            AllFiles = true,
+            Preview = preview,
+            FieldName = "_count"
+        });
+
+        Assert.True(result.Success);
+        Assert.Equal(preview, result.Preview);
+        Assert.Equal(beforeExposed, await File.ReadAllTextAsync(pathExposed));
+
+        if (preview)
+        {
+            Assert.NotNull(result.PendingChanges);
+            Assert.Single(result.PendingChanges);
+            Assert.Contains(result.PendingChanges, c => PathEquals(c.File, pathHidden));
+            Assert.DoesNotContain(result.PendingChanges, c => PathEquals(c.File, pathExposed));
+            Assert.Equal(beforeHidden, await File.ReadAllTextAsync(pathHidden));
+        }
+        else
+        {
+            var updatedHidden = NormalizeNewlines(await File.ReadAllTextAsync(pathHidden));
+            Assert.Contains("private int _count;", updatedHidden, StringComparison.Ordinal);
+            Assert.Contains("public int Count", updatedHidden, StringComparison.Ordinal);
+            Assert.Contains("get => _count;", updatedHidden, StringComparison.Ordinal);
+            Assert.Contains("set => _count = value;", updatedHidden, StringComparison.Ordinal);
+            Assert.Single(result.Changes!.FilesModified);
+            Assert.Contains(result.Changes.FilesModified, p => PathEquals(p, pathHidden));
+            Assert.DoesNotContain(result.Changes.FilesModified, p => PathEquals(p, pathExposed));
+        }
+    }
+
     #endregion
 
     #region replaceExisting
