@@ -3166,6 +3166,252 @@ public class GetTypeHierarchyOperationTests
         }
     }
 
+    #region summary (#3721)
+
+    [Fact]
+    public void Summary_DefaultsToNull()
+    {
+        var @params = new GetTypeHierarchyParams { SourceFile = "/tmp/x.cs", SymbolName = "Shape" };
+        Assert.Null(@params.Summary);
+    }
+
+    [SkippableFact]
+    public async Task Summary_CountsPerFile_MostFirstThenPath_NoRows_KeepsBaseTypesAndInterfaces()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new GetTypeHierarchyOperation(workspace.Context);
+
+        var rows = await operation.ExecuteAsync(new GetTypeHierarchyParams
+        {
+            SourceFile = workspace.PathOf("Shape.cs"),
+            SymbolName = "Shape"
+        });
+        var result = await operation.ExecuteAsync(new GetTypeHierarchyParams
+        {
+            SourceFile = workspace.PathOf("Shape.cs"),
+            SymbolName = "Shape",
+            Summary = true
+        });
+
+        Assert.True(rows.Success, rows.Error?.Message);
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Equal("Shape", data.TypeName);
+        Assert.Empty(data.DerivedTypes);
+        Assert.Equal(4, data.TotalCount);
+        Assert.Equal(rows.Data!.TotalCount, data.TotalCount);
+        Assert.False(data.Truncated);
+        Assert.Equal(0, data.MetadataCount);
+        Assert.Equal(rows.Data.BaseTypes.Select(b => b.TypeName), data.BaseTypes.Select(b => b.TypeName));
+        Assert.Equal(rows.Data.Interfaces.Select(b => b.TypeName), data.Interfaces.Select(b => b.TypeName));
+        Assert.Contains(data.BaseTypes, b => b.TypeName == "Root");
+        Assert.Contains(data.Interfaces, i => i.TypeName == "IMarker");
+        var files = data.Files!;
+        Assert.Equal(files.Count, data.FileCount);
+        Assert.Equal(data.TotalCount, files.Sum(f => f.Count) + data.MetadataCount);
+
+        // DerivedA.cs has A1 and A2, so it comes first; the other files have one derived type each.
+        Assert.True(SamePath(files[0].File, workspace.PathOf("DerivedA.cs")));
+        Assert.Equal(2, files[0].Count);
+        Assert.Equal(1, files[0].Line);
+        Assert.All(files.Skip(1), f => Assert.Equal(1, f.Count));
+        var rest = files.Skip(1).Select(f => f.File).ToList();
+        Assert.Equal(rest.OrderBy(f => f, StringComparer.Ordinal), rest);
+        Assert.Contains(files, f => SamePath(f.File, workspace.PathOf("DerivedB.cs")));
+
+        // Each entry agrees with the row list: same files, same counts, first line.
+        var byFile = rows.Data.DerivedTypes.GroupBy(d => d.File!, StringComparer.Ordinal).ToList();
+        Assert.Equal(byFile.Count, files.Count);
+        foreach (var group in byFile)
+        {
+            var entry = Assert.Single(files, f => f.File == group.Key);
+            Assert.Equal(group.Count(), entry.Count);
+            var first = group.OrderBy(d => d.Line ?? 0).ThenBy(d => d.FullyQualifiedName, StringComparer.Ordinal).First();
+            Assert.Equal(first.Line, entry.Line);
+        }
+    }
+
+    [SkippableFact]
+    public async Task Summary_IgnoresMaxResults()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new GetTypeHierarchyOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GetTypeHierarchyParams
+        {
+            SourceFile = workspace.PathOf("Shape.cs"),
+            SymbolName = "Shape",
+            MaxResults = 1,
+            Summary = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Empty(data.DerivedTypes);
+        Assert.Equal(4, data.TotalCount);
+        Assert.False(data.Truncated);
+        Assert.Equal(4, data.Files!.Sum(f => f.Count));
+    }
+
+    [SkippableFact]
+    public async Task Summary_AppliesFilters()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new GetTypeHierarchyOperation(workspace.Context);
+
+        var named = await operation.ExecuteAsync(new GetTypeHierarchyParams
+        {
+            SourceFile = workspace.PathOf("Shape.cs"),
+            SymbolName = "Shape",
+            NameFilter = "A",
+            Summary = true
+        });
+
+        Assert.True(named.Success, named.Error?.Message);
+        Assert.Equal(2, named.Data!.TotalCount);
+        Assert.Equal(1, named.Data.FileCount);
+        var only = Assert.Single(named.Data.Files!);
+        Assert.True(SamePath(only.File, workspace.PathOf("DerivedA.cs")));
+        Assert.Equal(2, only.Count);
+
+        var inFile = await operation.ExecuteAsync(new GetTypeHierarchyParams
+        {
+            SourceFile = workspace.PathOf("Shape.cs"),
+            SymbolName = "Shape",
+            DerivedFile = workspace.PathOf("DerivedB.cs"),
+            Summary = true
+        });
+
+        Assert.True(inFile.Success, inFile.Error?.Message);
+        Assert.Equal(1, inFile.Data!.TotalCount);
+        Assert.Equal(1, inFile.Data.FileCount);
+        Assert.Equal(0, inFile.Data.MetadataCount);
+        Assert.True(SamePath(Assert.Single(inFile.Data.Files!).File, workspace.PathOf("DerivedB.cs")));
+    }
+
+    [SkippableFact]
+    public async Task Summary_NoMatch_GivesEmptyFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new GetTypeHierarchyOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GetTypeHierarchyParams
+        {
+            SourceFile = workspace.PathOf("Shape.cs"),
+            SymbolName = "Shape",
+            DerivedFile = workspace.PathOf("Empty.cs"),
+            Summary = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Equal(0, data.TotalCount);
+        Assert.Empty(data.DerivedTypes);
+        Assert.NotNull(data.Files);
+        Assert.Empty(data.Files);
+        Assert.Equal(0, data.FileCount);
+        Assert.Equal(0, data.MetadataCount);
+    }
+
+    [SkippableFact]
+    public async Task Summary_DirectionAncestors_GivesEmptyFilesAndZeroCounts()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new GetTypeHierarchyOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GetTypeHierarchyParams
+        {
+            SourceFile = workspace.PathOf("DerivedA.cs"),
+            SymbolName = "A1",
+            Direction = "Ancestors",
+            Summary = true
+        });
+
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Contains(data.BaseTypes, b => b.TypeName == "Shape");
+        Assert.Equal(0, data.TotalCount);
+        Assert.Empty(data.DerivedTypes);
+        Assert.NotNull(data.Files);
+        Assert.Empty(data.Files);
+        Assert.Equal(0, data.FileCount);
+        Assert.Equal(0, data.MetadataCount);
+        Assert.False(data.Truncated);
+    }
+
+    [SkippableFact]
+    public async Task Summary_MetadataDerivedTypes_AreCountedInMetadataCount()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(AbstractEdgeSource, "Edge.cs");
+        var operation = new GetTypeHierarchyOperation(workspace.Context);
+        var (line, column) = PositionOf(AbstractEdgeSource, "class MyAbsEx : System.Exception", "Exception");
+
+        var rows = await operation.ExecuteAsync(new GetTypeHierarchyParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Exception",
+            Line = line,
+            Column = column,
+            Direction = "Descendants"
+        });
+        var result = await operation.ExecuteAsync(new GetTypeHierarchyParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Exception",
+            Line = line,
+            Column = column,
+            Direction = "Descendants",
+            Summary = true
+        });
+
+        Assert.True(rows.Success, rows.Error?.Message);
+        Assert.True(result.Success, result.Error?.Message);
+        var data = result.Data!;
+        Assert.Equal("System.Exception", data.FullyQualifiedName);
+        Assert.Equal(rows.Data!.TotalCount, data.TotalCount);
+        Assert.Empty(data.DerivedTypes);
+        Assert.False(data.Truncated);
+        Assert.Equal(1, data.FileCount);
+        var only = Assert.Single(data.Files!);
+        Assert.True(SamePath(only.File, workspace.SourcePath));
+        Assert.Equal(rows.Data.DerivedTypes.Count(d => d.File != null), only.Count);
+        Assert.Equal(rows.Data.DerivedTypes.Count(d => d.File == null), data.MetadataCount);
+        Assert.True(data.MetadataCount > 0);
+        Assert.Equal(data.TotalCount, only.Count + data.MetadataCount);
+    }
+
+    [SkippableFact]
+    public async Task Summary_OmittedOrFalse_KeepsRows_AndSerializesWithoutSummaryFields()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(MultiFileSources);
+        var operation = new GetTypeHierarchyOperation(workspace.Context);
+        var json = new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase };
+
+        foreach (var summary in new bool?[] { null, false })
+        {
+            var result = await operation.ExecuteAsync(new GetTypeHierarchyParams
+            {
+                SourceFile = workspace.PathOf("Shape.cs"),
+                SymbolName = "Shape",
+                Summary = summary
+            });
+
+            Assert.True(result.Success, result.Error?.Message);
+            var data = result.Data!;
+            Assert.Equal(4, data.DerivedTypes.Count);
+            Assert.Null(data.Files);
+            Assert.Null(data.FileCount);
+            Assert.Null(data.MetadataCount);
+
+            var text = System.Text.Json.JsonSerializer.Serialize(data, json);
+            Assert.DoesNotContain("\"files\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"fileCount\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"metadataCount\"", text, StringComparison.Ordinal);
+        }
+    }
+
+    #endregion
+
     private static bool SamePath(string? a, string b) =>
         a != null && string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
 

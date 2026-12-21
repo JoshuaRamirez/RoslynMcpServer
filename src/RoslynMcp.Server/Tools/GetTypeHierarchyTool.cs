@@ -33,7 +33,7 @@ public sealed class GetTypeHierarchyTool : IToolHandler
     public string Name => "get_type_hierarchy";
 
     /// <inheritdoc />
-    public string Description => "Get a C# type's base types, interfaces and derived types (derived types include metadata types). Every filter and maxResults applies only to DerivedTypes, combined with AND and before maxResults; BaseTypes and Interfaces are never filtered or capped. Interface, struct, enum, delegate, static and sealed roots have no DerivedTypes; use find_implementations for implementers.";
+    public string Description => "Get a C# type's base types, interfaces and derived types (derived types include metadata types). Every filter and maxResults applies only to DerivedTypes, combined with AND and before maxResults; BaseTypes and Interfaces are never filtered or capped. Interface, struct, enum, delegate, static and sealed roots have no DerivedTypes; use find_implementations for implementers. summary returns per-file derived-type counts (files, fileCount, metadataCount) instead of rows and ignores maxResults.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -56,7 +56,8 @@ public sealed class GetTypeHierarchyTool : IToolHandler
             accessibilityFilter = AccessibilityFilter,
             kindFilter = KindFilter,
             nameFilter = NameFilter,
-            abstractFilter = AbstractFilter
+            abstractFilter = AbstractFilter,
+            summary = Bool(false, "Counts of derived types per file over all matches, no derived-type rows; maxResults does not apply")
         },
         additionalProperties = false
     };
@@ -91,7 +92,8 @@ public sealed class GetTypeHierarchyTool : IToolHandler
                 AccessibilityFilter = args.AccessibilityFilter,
                 KindFilter = args.KindFilter,
                 NameFilter = args.NameFilter,
-                AbstractFilter = args.AbstractFilter
+                AbstractFilter = args.AbstractFilter,
+                Summary = args.Summary
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -132,5 +134,6 @@ public sealed class GetTypeHierarchyTool : IToolHandler
         public string? KindFilter { get; init; }
         public string? NameFilter { get; init; }
         public bool? AbstractFilter { get; init; }
+        public bool? Summary { get; init; }
     }
 }

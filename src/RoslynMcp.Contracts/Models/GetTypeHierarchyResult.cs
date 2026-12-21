@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace RoslynMcp.Contracts.Models;
 
 /// <summary>
@@ -44,6 +46,48 @@ public sealed class GetTypeHierarchyResult
     /// Whether DerivedTypes was truncated due to maxResults.
     /// </summary>
     public bool Truncated { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="GetTypeHierarchyParams.Summary"/> is <c>true</c>: one entry per source file over
+    /// every matching derived type, most derived types first (ties by file path, ordinal). Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<DerivedTypeFileSummary>? Files { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="GetTypeHierarchyParams.Summary"/> is <c>true</c>: number of distinct source
+    /// files with a matching derived type. Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? FileCount { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="GetTypeHierarchyParams.Summary"/> is <c>true</c>: number of matching derived
+    /// types with no in-source location (metadata derived types). Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MetadataCount { get; init; }
+}
+
+/// <summary>
+/// Count of the derived types reported in one file (get_type_hierarchy with summary).
+/// </summary>
+public sealed class DerivedTypeFileSummary
+{
+    /// <summary>
+    /// File path, as reported in <see cref="TypeHierarchyEntry.File"/>.
+    /// </summary>
+    public required string File { get; init; }
+
+    /// <summary>
+    /// Number of derived types reported in the file.
+    /// </summary>
+    public required int Count { get; init; }
+
+    /// <summary>
+    /// 1-based line of the first derived type in the file.
+    /// </summary>
+    public required int Line { get; init; }
 }
 
 /// <summary>

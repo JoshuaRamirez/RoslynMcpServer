@@ -218,6 +218,51 @@ public sealed class GetTypeHierarchyOperation : QueryOperationBase<GetTypeHierar
             .ToList();
 
         var totalCount = derivedTypes.Count;
+
+        if (@params.Summary == true)
+        {
+            // Summary mode: count every matching derived type per file; maxResults does not apply.
+            // The first derived type of a file uses the same order as the row list (line, then fully
+            // qualified name; TypeHierarchyEntry has no column). Derived types with no in-source
+            // location (metadata derived types) are reported as metadataCount, so the file counts plus
+            // metadataCount add up to totalCount. With direction Ancestors no derived types are
+            // computed, so files is empty and the counts are zero.
+            var files = derivedTypes
+                .Where(entry => entry.File != null)
+                .GroupBy(entry => entry.File!, StringComparer.Ordinal)
+                .Select(g =>
+                {
+                    var first = g
+                        .OrderBy(entry => entry.Line ?? 0)
+                        .ThenBy(entry => entry.FullyQualifiedName, StringComparer.Ordinal)
+                        .First();
+                    return new DerivedTypeFileSummary
+                    {
+                        File = g.Key,
+                        Count = g.Count(),
+                        Line = first.Line ?? 0
+                    };
+                })
+                .OrderByDescending(f => f.Count)
+                .ThenBy(f => f.File, StringComparer.Ordinal)
+                .ToList();
+
+            return QueryResult<GetTypeHierarchyResult>.Succeeded(operationId, new GetTypeHierarchyResult
+            {
+                TypeName = typeSymbol.Name,
+                FullyQualifiedName = typeSymbol.ToDisplayString(),
+                Kind = typeSymbol.TypeKind.ToString(),
+                BaseTypes = baseTypes,
+                DerivedTypes = [],
+                Interfaces = interfaces,
+                TotalCount = totalCount,
+                Truncated = false,
+                Files = files,
+                FileCount = files.Count,
+                MetadataCount = derivedTypes.Count(entry => entry.File == null)
+            });
+        }
+
         IReadOnlyList<TypeHierarchyEntry> returnedDerived = derivedTypes;
         if (@params.MaxResults.HasValue && derivedTypes.Count > @params.MaxResults.Value)
         {

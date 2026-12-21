@@ -2195,4 +2195,15 @@ public class ArgsToJsonConverterTests
 
         Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(FindCallersParams)));
     }
+
+    [Fact]
+    public void GetTypeHierarchy_Summary_BindsAsBooleanFlag()
+    {
+        var dict = new Dictionary<string, string> { ["source-file"] = "/tmp/x.cs", ["summary"] = "true" };
+        var json = ArgsToJsonConverter.Convert(dict, typeof(GetTypeHierarchyParams));
+        var p = JsonSerializer.Deserialize<GetTypeHierarchyParams>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(p.Summary);
+
+        Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(GetTypeHierarchyParams)));
+    }
 }

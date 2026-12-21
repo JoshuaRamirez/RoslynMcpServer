@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-21
+
+`get_type_hierarchy` can count derived types per file instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `get_type_hierarchy` takes `summary` (CLI `get-type-hierarchy --summary`, default `false`) (#3721). With `summary: true` the result keeps the target type info, `baseTypes` and `interfaces`, but `derivedTypes` is empty. Instead, `files` has one entry per source file holding a matching derived type: `file`, `count` (matching derived types in that file), and the first derived type's `line` (same order as the row list). Entries are sorted most derived types first, ties by file path (ordinal). `fileCount` is the number of files, and `metadataCount` is the number of matching derived types with no in-source location (metadata derived types). All cover every derived type that passes the filters, and `totalCount` is unchanged (the `files` counts plus `metadataCount` add up to `totalCount`). `maxResults` does not apply, so `truncated` is `false`. Every derived-type filter (`derivedFile`, `projectPath`, `transitive`, `namespaceFilter`, `accessibilityFilter`, `kindFilter`, `nameFilter`, `abstractFilter`) still applies. With `direction: "Ancestors"` no derived types are computed, so `files` is empty and the counts are zero. Without `summary`, or with `false`, the result is unchanged and the new fields are left out of the JSON. Use it to see where the subclasses of a widely derived base type live before asking for the rows of one file with `derivedFile`.
+
 ### Fixed
 
 - `generate_property` with `fieldName` refuses a field that is not private, and a field that has a serialization attribute, with 2020 InvalidSymbolKind (#3346). This is a behaviour change: a call that wrapped a `public`, `internal`, `protected`, `protected internal` or `private protected` field used to succeed and now fails. The refused attributes are those in `System.Xml.Serialization`, `System.Text.Json.Serialization` and `System.Runtime.Serialization`, and `[NonSerialized]`; an attribute that does not resolve is matched by its simple name (for example `[JsonIgnore]`). Wrapping `public int count;` previously reported success and left the type with two public members for one value, the field and the new property, so a serializer wrote the value twice or failed on the name collision; wrapping `[JsonIgnore] private string _secret;` added a public property that the serializer then wrote, exposing a value that the attribute had excluded. Apply and preview now refuse and write nothing; `allFiles` skips those types and still wraps a private, unattributed field of the same name in another type. Use `encapsulate_field` for a non-private field: it makes the field private and wraps it in one step. Wrapping a private field without a serialization attribute is unchanged.
