@@ -1371,7 +1371,48 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     internal static bool IsUnusedInvocation(InvocationExpressionSyntax invocation, SemanticModel? model = null)
     {
-        return IsExpressionStatementInvocation(invocation) || IsDiscardAssignment(invocation, model);
+        return IsExpressionStatementInvocation(invocation) ||
+               IsDiscardAssignment(invocation, model) ||
+               IsDiscardedExpressionContext(UnwrapConditionalAccess(invocation), model);
+    }
+
+    private static bool IsDiscardedExpressionContext(SyntaxNode expression, SemanticModel? model)
+    {
+        if (model == null)
+            return false;
+
+        if (expression is ExpressionSyntax forExpression &&
+            expression.Parent is ForStatementSyntax forStatement &&
+            (forStatement.Initializers.Contains(forExpression) ||
+             forStatement.Incrementors.Contains(forExpression)))
+        {
+            return true;
+        }
+
+        if (expression.Parent is LambdaExpressionSyntax lambda)
+            return IsVoidDelegateLambda(lambda, model);
+
+        if (expression.Parent is ArrowExpressionClauseSyntax arrow)
+        {
+            ISymbol? symbol = arrow.Parent switch
+            {
+                MethodDeclarationSyntax method => model.GetDeclaredSymbol(method),
+                LocalFunctionStatementSyntax localFunction => model.GetDeclaredSymbol(localFunction),
+                AccessorDeclarationSyntax accessor => model.GetDeclaredSymbol(accessor),
+                _ => null
+            };
+            return symbol is IMethodSymbol { ReturnsVoid: true };
+        }
+
+        return false;
+    }
+
+    private static bool IsVoidDelegateLambda(LambdaExpressionSyntax lambda, SemanticModel model)
+    {
+        return model.GetTypeInfo(lambda).ConvertedType is INamedTypeSymbol
+        {
+            DelegateInvokeMethod: { ReturnsVoid: true }
+        };
     }
 
     internal static bool IsExpressionStatementInvocation(InvocationExpressionSyntax invocation)
@@ -1390,7 +1431,15 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         // `_` can be a real local or field; only an unbound underscore or a
         // discard symbol is a discard.
-        return model == null || model.GetSymbolInfo(identifier).Symbol is null or IDiscardSymbol;
+        if (model != null && model.GetSymbolInfo(identifier).Symbol is not (null or IDiscardSymbol))
+            return false;
+
+        // The assignment itself can be consumed as a value, for example
+        // `int? x = (_ = c?.Get());`; only bypass validation when its result
+        // is also discarded.
+        if (assignment.Parent is ExpressionStatementSyntax)
+            return true;
+        return IsDiscardedExpressionContext(assignment, model);
     }
 
     private static SyntaxNode UnwrapConditionalAccess(InvocationExpressionSyntax invocation)
