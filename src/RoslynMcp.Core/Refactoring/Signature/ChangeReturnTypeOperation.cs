@@ -1255,7 +1255,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             newReturnType,
             invocation,
             model);
-        ValidateConditionalAccessResultType(invocation, effectiveReturnType);
+        if (!IsDynamicallyBound(invocation, model))
+            ValidateConditionalAccessResultType(invocation, effectiveReturnType);
 
         if (IsExpressionStatementInvocation(invocation))
             return;
@@ -1329,6 +1330,35 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         }
 
         return returnType;
+    }
+
+    private static bool IsDynamicallyBound(InvocationExpressionSyntax invocation, SemanticModel model)
+    {
+        foreach (var argument in invocation.ArgumentList.Arguments)
+        {
+            if (model.GetTypeInfo(argument.Expression).Type?.TypeKind == TypeKind.Dynamic)
+                return true;
+        }
+
+        if (invocation.Expression is MemberAccessExpressionSyntax memberAccess &&
+            model.GetTypeInfo(memberAccess.Expression).Type?.TypeKind == TypeKind.Dynamic)
+        {
+            return true;
+        }
+
+        if (invocation.Expression is MemberBindingExpressionSyntax)
+        {
+            var conditional = invocation.Ancestors()
+                .OfType<ConditionalAccessExpressionSyntax>()
+                .FirstOrDefault(c => c.WhenNotNull.Contains(invocation));
+            if (conditional != null &&
+                model.GetTypeInfo(conditional.Expression).Type?.TypeKind == TypeKind.Dynamic)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void ValidateConditionalAccessResultType(

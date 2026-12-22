@@ -1330,6 +1330,39 @@ public class ChangeReturnTypeOperationTests
     }
 
     [SkippableFact]
+    public async Task ChangeReturnType_DynamicArgumentConditionalAccessUnconstrainedTypeParameter_StillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker<T>
+            {
+                public object Get(int x) => throw new System.NotSupportedException();
+
+                public void Run()
+                {
+                    dynamic arg = 1;
+                    Worker<T> worker = this;
+                    worker?.Get(arg);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "T"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public T Get(int x)", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
     public async Task ChangeReturnType_DynamicReceiverInterfaceDeclarationExcluded_StillSucceeds()
     {
         const string source = """
