@@ -1055,7 +1055,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 // A dynamic instance receiver cannot bind to a static target, so
                 // only instance targets need the receiver-only dynamic scan.
                 var sameNameMethods = methods
-                    .Where(m => string.Equals(m.Name, method.Name, StringComparison.Ordinal) && !m.IsStatic)
+                    .Where(m => string.Equals(m.Name, method.Name, StringComparison.Ordinal) &&
+                                !m.IsStatic &&
+                                m.ContainingType.TypeKind != TypeKind.Interface)
                     .ToList();
                 if (sameNameMethods.Count > 0)
                     await ValidateLateBoundDynamicCallSitesAsync(sameNameMethods, solution, cancellationToken);
@@ -1285,7 +1287,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         InvocationExpressionSyntax invocation,
         ITypeSymbol newReturnType)
     {
-        if (UnwrapConditionalAccess(invocation) is not ConditionalAccessExpressionSyntax conditional ||
+        if (invocation.Parent is not ConditionalAccessExpressionSyntax conditional ||
             conditional.WhenNotNull != invocation)
         {
             return;
@@ -1301,6 +1303,17 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         // Ref-like types, pointers and function pointers cannot be made nullable.
         if (newReturnType.IsRefLikeType ||
             newReturnType.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer)
+        {
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type cannot be lifted by a conditional access expression.");
+        }
+
+        // An unconstrained type parameter is not known to be a value or
+        // reference type, so the compiler cannot make it nullable for `?.`.
+        if (newReturnType is ITypeParameterSymbol typeParameter &&
+            !typeParameter.HasReferenceTypeConstraint &&
+            !typeParameter.HasValueTypeConstraint)
         {
             throw new RefactoringException(
                 ErrorCodes.ReturnTypeIncompatible,
