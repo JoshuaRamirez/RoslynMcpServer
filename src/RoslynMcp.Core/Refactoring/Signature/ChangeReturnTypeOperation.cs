@@ -1359,9 +1359,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         // An unconstrained type parameter is not known to be a value or
         // reference type, so the compiler cannot make it nullable for `?.`.
+        // A type parameter that allows ref structs cannot be made nullable
+        // either, even when it has a value-type constraint.
         if (newReturnType is ITypeParameterSymbol typeParameter &&
-            !typeParameter.HasReferenceTypeConstraint &&
-            !typeParameter.HasValueTypeConstraint)
+            (typeParameter.AllowsRefLikeType ||
+             (!typeParameter.HasReferenceTypeConstraint &&
+              !typeParameter.HasValueTypeConstraint)))
         {
             throw new RefactoringException(
                 ErrorCodes.ReturnTypeIncompatible,
