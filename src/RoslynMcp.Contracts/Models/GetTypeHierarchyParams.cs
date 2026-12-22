@@ -181,4 +181,17 @@ public sealed class GetTypeHierarchyParams
     /// rejected.
     /// </summary>
     public bool? AbstractFilter { get; init; }
+
+    /// <summary>
+    /// When <c>true</c>, return derived-type counts per file instead of rows: <see cref="GetTypeHierarchyResult.DerivedTypes"/>
+    /// is empty, <see cref="GetTypeHierarchyResult.Files"/> has one entry per source file holding a matching derived
+    /// type, <see cref="GetTypeHierarchyResult.FileCount"/> is the number of files and
+    /// <see cref="GetTypeHierarchyResult.MetadataCount"/> is the number of matching derived types with no in-source
+    /// location (metadata derived types). All are computed over every derived type that passes the filters;
+    /// <see cref="MaxResults"/> does not apply, so <c>Truncated</c> is <c>false</c>. The target type info,
+    /// <c>BaseTypes</c> and <c>Interfaces</c> are unchanged. With <c>direction</c> <c>Ancestors</c> no derived types
+    /// are computed, so <c>Files</c> is empty and the counts are zero. Omit or <c>false</c> for the usual list.
+    /// CLI: bare <c>--summary</c> = <c>true</c>.
+    /// </summary>
+    public bool? Summary { get; init; }
 }

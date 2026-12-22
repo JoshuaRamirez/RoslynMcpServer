@@ -19,6 +19,21 @@ public class GetTypeHierarchyToolTests
     }
 
     [Fact]
+    public void GetDefinition_Summary_IsOptionalBooleanDefaultFalse()
+    {
+        var doc = JsonDocument.Parse(JsonSerializer.Serialize(_tool.InputSchema));
+        var summary = doc.RootElement.GetProperty("properties").GetProperty("summary");
+
+        Assert.Equal("boolean", summary.GetProperty("type").GetString());
+        Assert.False(summary.GetProperty("default").GetBoolean());
+        Assert.Contains("maxResults does not apply", summary.GetProperty("description").GetString(), StringComparison.Ordinal);
+
+        var required = doc.RootElement.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.DoesNotContain("summary", required);
+        Assert.Contains("summary returns per-file derived-type counts", _tool.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void GetDefinition_ReturnsCorrectName()
     {
         Assert.Equal("get_type_hierarchy", _tool.Name);
@@ -488,6 +503,55 @@ public class GetTypeHierarchyToolTests
                 "sourceFile": "C:/test/Lib/Shape.cs",
                 "symbolName": "Shape",
                 "abstractFilter": {{value}}
+            }
+            """).RootElement;
+
+        // Act
+        var result = await _tool.ExecuteAsync(args);
+
+        // Assert
+        Assert.True(result.IsError);
+        var text = result.Content.FirstOrDefault()?.Text ?? "";
+        Assert.Contains("INTERNAL_ERROR", text);
+        Assert.DoesNotContain("Workspace creation should not have been attempted", text);
+    }
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("false")]
+    public async Task ExecuteAsync_SummaryBoolean_ParsesAndReachesWorkspace(string value)
+    {
+        // Arrange - well-formed summary parses; the throwing provider proves parsing succeeded
+        var args = JsonDocument.Parse($$"""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Lib/Shape.cs",
+                "symbolName": "Shape",
+                "summary": {{value}}
+            }
+            """).RootElement;
+
+        // Act
+        var result = await _tool.ExecuteAsync(args);
+
+        // Assert
+        Assert.True(result.IsError);
+        Assert.Contains("Workspace creation should not have been attempted", result.Content.FirstOrDefault()?.Text ?? "");
+    }
+
+    [Theory]
+    [InlineData("\"yes\"")]
+    [InlineData("\"true\"")]
+    [InlineData("1")]
+    public async Task ExecuteAsync_SummaryNonBoolean_ReturnsInternalError(string value)
+    {
+        // Arrange - a non-boolean value fails deserialization before workspace creation
+        var args = JsonDocument.Parse($$"""
+            {
+                "solutionPath": "C:/test/test.sln",
+                "sourceFile": "C:/test/Lib/Shape.cs",
+                "symbolName": "Shape",
+                "summary": {{value}}
             }
             """).RootElement;
 
