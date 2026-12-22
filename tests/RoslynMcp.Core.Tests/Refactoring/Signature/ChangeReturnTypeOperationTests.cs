@@ -984,6 +984,120 @@ public class ChangeReturnTypeOperationTests
     }
 
     [SkippableFact]
+    public async Task ChangeReturnType_ConditionalAccessToRefLikeType_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Worker
+            {
+                public string Get() => "x";
+
+                public void Run()
+                {
+                    Worker c = this;
+                    c?.Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "ReadOnlySpan<char>"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ConditionalDiscardToRefLikeType_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Worker
+            {
+                public string Get() => "x";
+
+                public void Run()
+                {
+                    Worker c = this;
+                    _ = c?.Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "ReadOnlySpan<char>"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicReceiverInaccessiblePrivateTarget_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class A
+            {
+                private int Get() => 7;
+
+                public long Read() => Get();
+            }
+
+            public class B
+            {
+                public int Get() => 1;
+
+                public int Use()
+                {
+                    dynamic d = this;
+                    return d.Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            Line = FindLine(source, "private int Get()"),
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("private long Get()", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
     public async Task ChangeReturnType_ConditionalAssignmentToRealUnderscoreLocal_Throws()
     {
         const string source = """

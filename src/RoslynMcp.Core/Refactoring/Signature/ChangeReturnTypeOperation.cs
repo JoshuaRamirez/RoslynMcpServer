@@ -1231,7 +1231,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     if (IsUnusedInvocation(invocation, model))
                         continue;
 
-                    if (IsProvablyInapplicableOverload(invocation, methods))
+                    if (IsProvablyInapplicableOverload(invocation, methods, model))
                         continue;
 
                     var line = invocation.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
@@ -1249,6 +1249,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         ITypeSymbol newReturnType,
         SemanticModel model)
     {
+        ValidateConditionalAccessResultType(invocation, newReturnType);
+
         if (IsExpressionStatementInvocation(invocation))
             return;
 
@@ -1277,6 +1279,33 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         throw new RefactoringException(
             ErrorCodes.ReturnTypeIncompatible,
             "New return type is not compatible with an invocation result context.");
+    }
+
+    private static void ValidateConditionalAccessResultType(
+        InvocationExpressionSyntax invocation,
+        ITypeSymbol newReturnType)
+    {
+        if (UnwrapConditionalAccess(invocation) is not ConditionalAccessExpressionSyntax conditional ||
+            conditional.WhenNotNull != invocation)
+        {
+            return;
+        }
+
+        if (newReturnType.SpecialType == SpecialType.System_Void || newReturnType.IsReferenceType)
+            return;
+
+        if (newReturnType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+            return;
+
+        // A conditional access lifts a non-nullable value result to Nullable<T>.
+        // Ref-like types, pointers and function pointers cannot be made nullable.
+        if (newReturnType.IsRefLikeType ||
+            newReturnType.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer)
+        {
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type cannot be lifted by a conditional access expression.");
+        }
     }
 
     internal static bool IsUnusedInvocation(InvocationExpressionSyntax invocation, SemanticModel? model = null)
@@ -1321,9 +1350,29 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     /// explicit generic arity rules out every candidate. Named arguments are
     /// treated as applicable to stay conservative.
     /// </summary>
+    private static bool IsAccessibleFromType(
+        IMethodSymbol method,
+        INamedTypeSymbol withinType,
+        Compilation compilation)
+    {
+        try
+        {
+            return compilation.IsSymbolAccessibleWithin(method, withinType);
+        }
+        catch (ArgumentException)
+        {
+            // The method symbol can come from a linked compilation; fall back
+            // to its declaration visibility rather than failing the operation.
+            return method.DeclaredAccessibility == Accessibility.Public ||
+                   method.DeclaredAccessibility == Accessibility.Internal ||
+                   method.DeclaredAccessibility == Accessibility.ProtectedOrInternal;
+        }
+    }
+
     private static bool IsProvablyInapplicableOverload(
         InvocationExpressionSyntax invocation,
-        IReadOnlyList<IMethodSymbol> methods)
+        IReadOnlyList<IMethodSymbol> methods,
+        SemanticModel model)
     {
         SimpleNameSyntax? name = invocation.Expression switch
         {
@@ -1333,6 +1382,18 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         };
         if (name == null)
             return false;
+
+        var enclosing = model.GetEnclosingSymbol(invocation.SpanStart);
+        var withinType = enclosing as INamedTypeSymbol ?? enclosing?.ContainingType;
+        if (withinType != null)
+        {
+            var accessibleMethods = methods
+                .Where(method => IsAccessibleFromType(method, withinType, model.Compilation))
+                .ToList();
+            if (accessibleMethods.Count == 0)
+                return true;
+            methods = accessibleMethods;
+        }
 
         int explicitTypeArgumentCount = name is GenericNameSyntax genericName
             ? genericName.TypeArgumentList.Arguments.Count
