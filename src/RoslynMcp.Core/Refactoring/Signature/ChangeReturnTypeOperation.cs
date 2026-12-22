@@ -1261,21 +1261,36 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (IsExpressionStatementInvocation(invocation))
             return;
 
-        if (IsDiscardAssignment(invocation, model))
+        var discardAssignment = FindDiscardAssignment(invocation, model);
+        if (discardAssignment != null)
         {
             // A discard assignment must still receive a value; only widening
             // (non-void) return types are safe there.
-            if (effectiveReturnType.SpecialType != SpecialType.System_Void)
-                return;
-            throw new RefactoringException(
-                ErrorCodes.ReturnTypeIncompatible,
-                "New return type is not compatible with an invocation result context.");
+            if (discardAssignment.Parent is { } discardParent &&
+                UnwrapParentheses(discardParent) is ExpressionStatementSyntax)
+            {
+                if (effectiveReturnType.SpecialType != SpecialType.System_Void)
+                    return;
+                throw new RefactoringException(
+                    ErrorCodes.ReturnTypeIncompatible,
+                    "New return type is not compatible with an invocation result context.");
+            }
+            if (IsDiscardedExpressionContext(discardAssignment, model))
+            {
+                if (effectiveReturnType.SpecialType != SpecialType.System_Void)
+                    return;
+                throw new RefactoringException(
+                    ErrorCodes.ReturnTypeIncompatible,
+                    "New return type is not compatible with an invocation result context.");
+            }
         }
 
-        if (IsVarInferredAssignment(invocation))
+        if (discardAssignment == null && IsVarInferredAssignment(invocation))
             return;
 
-        var converted = model.GetTypeInfo(invocation).ConvertedType;
+        var converted = discardAssignment != null
+            ? model.GetTypeInfo(discardAssignment).ConvertedType
+            : model.GetTypeInfo(invocation).ConvertedType;
         if (converted == null || converted.TypeKind == TypeKind.Error)
             return;
 
@@ -1414,6 +1429,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (model == null)
             return false;
 
+        expression = UnwrapParentheses(expression);
+
         if (expression is ExpressionSyntax forExpression &&
             expression.Parent is ForStatementSyntax forStatement &&
             (forStatement.Initializers.Contains(forExpression) ||
@@ -1427,6 +1444,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         if (expression.Parent is ArrowExpressionClauseSyntax arrow)
         {
+            if (arrow.Parent is ConstructorDeclarationSyntax or DestructorDeclarationSyntax)
+                return true;
+
             ISymbol? symbol = arrow.Parent switch
             {
                 MethodDeclarationSyntax method => model.GetDeclaredSymbol(method),
@@ -1434,7 +1454,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 AccessorDeclarationSyntax accessor => model.GetDeclaredSymbol(accessor),
                 _ => null
             };
-            return symbol is IMethodSymbol { ReturnsVoid: true };
+            return symbol is IMethodSymbol methodSymbol &&
+                   (methodSymbol.ReturnsVoid ||
+                    (methodSymbol.IsAsync && IsNonGenericTaskLike(methodSymbol.ReturnType)));
         }
 
         return false;
@@ -1442,37 +1464,74 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     private static bool IsVoidDelegateLambda(LambdaExpressionSyntax lambda, SemanticModel model)
     {
-        return model.GetTypeInfo(lambda).ConvertedType is INamedTypeSymbol
-        {
-            DelegateInvokeMethod: { ReturnsVoid: true }
-        };
-    }
-
-    internal static bool IsExpressionStatementInvocation(InvocationExpressionSyntax invocation)
-    {
-        return UnwrapConditionalAccess(invocation).Parent is ExpressionStatementSyntax;
-    }
-
-    internal static bool IsDiscardAssignment(InvocationExpressionSyntax invocation, SemanticModel? model = null)
-    {
-        if (UnwrapConditionalAccess(invocation).Parent is not AssignmentExpressionSyntax assignment ||
-            assignment.Left is not IdentifierNameSyntax identifier ||
-            identifier.Identifier.ValueText != "_")
+        if (model.GetTypeInfo(lambda).ConvertedType is not INamedTypeSymbol
+            {
+                DelegateInvokeMethod: { } invoke
+            })
         {
             return false;
         }
 
-        // `_` can be a real local or field; only an unbound underscore or a
-        // discard symbol is a discard.
-        if (model != null && model.GetSymbolInfo(identifier).Symbol is not (null or IDiscardSymbol))
+        if (invoke.ReturnsVoid)
+            return true;
+
+        return lambda.AsyncKeyword.IsKind(SyntaxKind.AsyncKeyword) &&
+               IsNonGenericTaskLike(invoke.ReturnType);
+    }
+
+    private static bool IsNonGenericTaskLike(ITypeSymbol type)
+    {
+        if (type is not INamedTypeSymbol named || named.Arity != 0)
+            return false;
+        if (named.Name is not ("Task" or "ValueTask"))
+            return false;
+        var ns = named.ContainingNamespace?.ToDisplayString();
+        return ns is "System.Threading.Tasks";
+    }
+
+    private static SyntaxNode UnwrapParentheses(SyntaxNode node)
+    {
+        while (node.Parent is ParenthesizedExpressionSyntax paren && paren.Expression == node)
+            node = paren;
+        return node;
+    }
+
+    internal static bool IsExpressionStatementInvocation(InvocationExpressionSyntax invocation)
+    {
+        return UnwrapParentheses(UnwrapConditionalAccess(invocation)).Parent is ExpressionStatementSyntax;
+    }
+
+    internal static bool IsDiscardAssignment(InvocationExpressionSyntax invocation, SemanticModel? model = null)
+    {
+        var assignment = FindDiscardAssignment(invocation, model);
+        if (assignment == null)
             return false;
 
         // The assignment itself can be consumed as a value, for example
         // `int? x = (_ = c?.Get());`; only bypass validation when its result
         // is also discarded.
-        if (assignment.Parent is ExpressionStatementSyntax)
+        if (UnwrapParentheses(assignment).Parent is ExpressionStatementSyntax)
             return true;
         return IsDiscardedExpressionContext(assignment, model);
+    }
+
+    internal static AssignmentExpressionSyntax? FindDiscardAssignment(
+        InvocationExpressionSyntax invocation,
+        SemanticModel? model = null)
+    {
+        if (UnwrapParentheses(UnwrapConditionalAccess(invocation)).Parent is not AssignmentExpressionSyntax assignment ||
+            assignment.Left is not IdentifierNameSyntax identifier ||
+            identifier.Identifier.ValueText != "_")
+        {
+            return null;
+        }
+
+        // `_` can be a real local or field; only an unbound underscore or a
+        // discard symbol is a discard.
+        if (model != null && model.GetSymbolInfo(identifier).Symbol is not (null or IDiscardSymbol))
+            return null;
+
+        return assignment;
     }
 
     private static SyntaxNode UnwrapConditionalAccess(InvocationExpressionSyntax invocation)

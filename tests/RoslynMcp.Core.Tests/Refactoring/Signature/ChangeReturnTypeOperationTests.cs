@@ -1802,6 +1802,137 @@ public class ChangeReturnTypeOperationTests
             "Derived file should use a context-valid string type, not the originating alias.\n" + derivedText);
     }
 
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicReceiverAsyncTaskExpressionBodies_StillSucceeds()
+    {
+        const string source = """
+            using System;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class Worker
+            {
+                public Worker() { }
+
+                public int Get() => 7;
+
+                public async Task Run() => ((dynamic)this).Get();
+
+                public void Start()
+                {
+                    dynamic d = this;
+                    Func<Task> run = async () => d.Get();
+                    run();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("long Get()", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicReceiverConstructorExpressionBody_StillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public Worker() => ((dynamic)this).Get();
+
+                public int Get() => 7;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("long Get()", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ConsumedDiscardAssignment_UsesOuterConversion()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    long x = (_ = Get());
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("long Get()", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicReceiverParenthesizedDiscard_StillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    dynamic d = this;
+                    _ = (d.Get());
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("long Get()", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     #endregion
 
     #region Covering-span column
