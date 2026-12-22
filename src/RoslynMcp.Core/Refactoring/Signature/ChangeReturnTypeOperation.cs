@@ -1251,7 +1251,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         ITypeSymbol newReturnType,
         SemanticModel model)
     {
-        ValidateConditionalAccessResultType(invocation, newReturnType);
+        var effectiveReturnType = SubstituteInvocationReturnType(
+            newReturnType,
+            invocation,
+            model);
+        ValidateConditionalAccessResultType(invocation, effectiveReturnType);
 
         if (IsExpressionStatementInvocation(invocation))
             return;
@@ -1260,7 +1264,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             // A discard assignment must still receive a value; only widening
             // (non-void) return types are safe there.
-            if (newReturnType.SpecialType != SpecialType.System_Void)
+            if (effectiveReturnType.SpecialType != SpecialType.System_Void)
                 return;
             throw new RefactoringException(
                 ErrorCodes.ReturnTypeIncompatible,
@@ -1274,13 +1278,57 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (converted == null || converted.TypeKind == TypeKind.Error)
             return;
 
-        var conversion = model.Compilation.ClassifyConversion(newReturnType, converted);
+        var conversion = model.Compilation.ClassifyConversion(effectiveReturnType, converted);
         if (conversion.Exists && conversion.IsImplicit)
             return;
 
         throw new RefactoringException(
             ErrorCodes.ReturnTypeIncompatible,
             "New return type is not compatible with an invocation result context.");
+    }
+
+    private static ITypeSymbol SubstituteInvocationReturnType(
+        ITypeSymbol returnType,
+        InvocationExpressionSyntax invocation,
+        SemanticModel model)
+    {
+        if (returnType is not ITypeParameterSymbol typeParameter)
+            return returnType;
+
+        if (model.GetSymbolInfo(invocation).Symbol is not IMethodSymbol method)
+            return returnType;
+
+        if (typeParameter.TypeParameterKind == TypeParameterKind.Method)
+        {
+            var methodTypeParameters = method.OriginalDefinition.TypeParameters;
+            for (var i = 0; i < methodTypeParameters.Length; i++)
+            {
+                if (SymbolEqualityComparer.Default.Equals(methodTypeParameters[i], typeParameter) &&
+                    i < method.TypeArguments.Length)
+                {
+                    return method.TypeArguments[i];
+                }
+            }
+        }
+        else if (typeParameter.TypeParameterKind == TypeParameterKind.Type)
+        {
+            var containingDefinition = method.ContainingType?.OriginalDefinition;
+            var containingType = method.ContainingType;
+            if (containingDefinition != null && containingType != null)
+            {
+                var containingTypeParameters = containingDefinition.TypeParameters;
+                for (var i = 0; i < containingTypeParameters.Length; i++)
+                {
+                    if (SymbolEqualityComparer.Default.Equals(containingTypeParameters[i], typeParameter) &&
+                        i < containingType.TypeArguments.Length)
+                    {
+                        return containingType.TypeArguments[i];
+                    }
+                }
+            }
+        }
+
+        return returnType;
     }
 
     private static void ValidateConditionalAccessResultType(
