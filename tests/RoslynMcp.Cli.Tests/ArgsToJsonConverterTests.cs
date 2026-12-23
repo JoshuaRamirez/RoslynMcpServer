@@ -2206,4 +2206,16 @@ public class ArgsToJsonConverterTests
 
         Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(GetTypeHierarchyParams)));
     }
+
+    [Fact]
+    public void GetDocumentOutline_Summary_BindsAsBooleanFlag()
+    {
+        var dict = new Dictionary<string, string> { ["source-file"] = "/tmp/x.cs", ["summary"] = "true" };
+        var json = ArgsToJsonConverter.Convert(dict, typeof(GetDocumentOutlineParams));
+        var p = JsonSerializer.Deserialize<GetDocumentOutlineParams>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(p.Summary);
+
+        Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(GetDocumentOutlineParams)));
+    }
+
 }

@@ -33,7 +33,7 @@ public sealed class GetDocumentOutlineTool : IToolHandler
     public string Name => "get_document_outline";
 
     /// <inheritdoc />
-    public string Description => "Outline of the declarations in one C# file (namespaces, types, members) with lines and accessibility. Operators, indexers, finalizers, accessors and local functions are not listed. Filters judge each entry's own symbol (namespaces never match the accessibility, static and abstract filters), combine with AND, keep matches plus their containing types and namespaces, and apply before maxDepth and maxResults.";
+    public string Description => "Outline of the declarations in one C# file (namespaces, types, members) with lines and accessibility. Operators, indexers, finalizers, accessors and local functions are not listed. Filters judge each entry's own symbol (namespaces never match the accessibility, static and abstract filters), combine with AND, keep matches plus their containing types and namespaces, and apply before maxDepth and maxResults. summary returns per-kind counts (kinds, kindCount) instead of the tree and ignores maxDepth and maxResults.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -51,7 +51,8 @@ public sealed class GetDocumentOutlineTool : IToolHandler
             accessibilityFilter = AccessibilityFilter,
             namespaceFilter = NamespaceFilter,
             staticFilter = StaticFilter,
-            abstractFilter = AbstractFilter
+            abstractFilter = AbstractFilter,
+            summary = Bool(false, "Counts of outline entries per kind over the whole filtered tree, no entries; maxDepth and maxResults do not apply")
         },
         additionalProperties = false
     };
@@ -81,7 +82,8 @@ public sealed class GetDocumentOutlineTool : IToolHandler
                 AccessibilityFilter = args.AccessibilityFilter,
                 NamespaceFilter = args.NamespaceFilter,
                 StaticFilter = args.StaticFilter,
-                AbstractFilter = args.AbstractFilter
+                AbstractFilter = args.AbstractFilter,
+                Summary = args.Summary
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -117,5 +119,6 @@ public sealed class GetDocumentOutlineTool : IToolHandler
         public string? NamespaceFilter { get; init; }
         public bool? StaticFilter { get; init; }
         public bool? AbstractFilter { get; init; }
+        public bool? Summary { get; init; }
     }
 }

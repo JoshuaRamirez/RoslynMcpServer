@@ -2967,6 +2967,196 @@ public class GetDocumentOutlineOperationTests
         Assert.Equal(new[] { "Namespace App:1", "Delegate Notify:3", "Enum Level:5", "EnumMember Low:5", "EnumMember High:5" }, lines);
     }
 
+
+    #region summary
+
+    private const string SummarySource = """
+        namespace App
+        {
+            public class Widget
+            {
+                private int _count;
+                public const int Max = 3;
+                public Widget() { }
+                public int Count => _count;
+                public void Add() { _count++; }
+                public void Remove() { _count--; }
+                public event System.EventHandler? Changed;
+                public class Inner { public void Go() { } }
+            }
+
+            public enum Level { Low, High }
+            public delegate void Notify();
+        }
+        """;
+
+    [Fact]
+    public void Summary_DefaultsToNull()
+    {
+        Assert.Null(new GetDocumentOutlineParams { SourceFile = "/tmp/x.cs" }.Summary);
+    }
+
+    [SkippableFact]
+    public async Task GetDocumentOutline_Summary_CountsPerKindWithoutEntries()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SummarySource);
+        var operation = new GetDocumentOutlineOperation(workspace.Context);
+
+        var plain = await operation.ExecuteAsync(new GetDocumentOutlineParams { SourceFile = workspace.SourcePath });
+        var result = await operation.ExecuteAsync(new GetDocumentOutlineParams { SourceFile = workspace.SourcePath, Summary = true });
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.Data);
+        Assert.Equal(workspace.SourcePath, result.Data.File);
+        Assert.Empty(result.Data.Entries);
+        Assert.False(result.Data.Truncated);
+        Assert.Equal(plain.Data!.TotalCount, result.Data.TotalCount);
+        Assert.Equal(15, result.Data.TotalCount);
+        Assert.NotNull(result.Data.Kinds);
+        // Most entries first, ties by kind name. Methods Add 9, Remove 10, Go 12 (3); classes Widget 3, Inner 12 (2);
+        // enum members Low, High 15 (2); Constant Max 6; constructor Widget 7; Delegate Notify 16; Enum Level 15;
+        // Event Changed 11; Field _count 5; Namespace App 1; Property Count 8.
+        Assert.Equal(
+            new[]
+            {
+                ("Method", 3, 9), ("Class", 2, 3), ("EnumMember", 2, 15), ("Constant", 1, 6), ("Constructor", 1, 7),
+                ("Delegate", 1, 16), ("Enum", 1, 15), ("Event", 1, 11), ("Field", 1, 5), ("Namespace", 1, 1),
+                ("Property", 1, 8)
+            },
+            result.Data.Kinds.Select(k => (k.Kind, k.Count, k.Line)).ToArray());
+        Assert.Equal(11, result.Data.KindCount);
+        Assert.Equal(result.Data.TotalCount, result.Data.Kinds.Sum(k => k.Count));
+    }
+
+    [SkippableFact]
+    public async Task GetDocumentOutline_Summary_IgnoresMaxResultsAndMaxDepth()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SummarySource);
+        var operation = new GetDocumentOutlineOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GetDocumentOutlineParams
+        {
+            SourceFile = workspace.SourcePath,
+            Summary = true,
+            MaxResults = 1,
+            MaxDepth = 1
+        });
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.Data);
+        Assert.Empty(result.Data.Entries);
+        Assert.Equal(15, result.Data.TotalCount);
+        Assert.False(result.Data.Truncated);
+        Assert.Equal(15, result.Data.Kinds!.Sum(k => k.Count));
+        Assert.Equal(11, result.Data.KindCount);
+    }
+
+    [SkippableFact]
+    public async Task GetDocumentOutline_Summary_StillAppliesFilters_AndCountsContainers()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SummarySource);
+        var operation = new GetDocumentOutlineOperation(workspace.Context);
+
+        var methods = await operation.ExecuteAsync(new GetDocumentOutlineParams
+        {
+            SourceFile = workspace.SourcePath,
+            KindFilter = "Method",
+            Summary = true
+        });
+        var named = await operation.ExecuteAsync(new GetDocumentOutlineParams
+        {
+            SourceFile = workspace.SourcePath,
+            NameFilter = "Inner",
+            Summary = true
+        });
+        var priv = await operation.ExecuteAsync(new GetDocumentOutlineParams
+        {
+            SourceFile = workspace.SourcePath,
+            AccessibilityFilter = "private",
+            Summary = true
+        });
+
+        // kindFilter Method also matches the constructor; App, Widget and Inner are kept as containers.
+        Assert.NotNull(methods.Data);
+        Assert.Equal(
+            new[] { ("Method", 3), ("Class", 2), ("Constructor", 1), ("Namespace", 1) },
+            methods.Data.Kinds!.Select(k => (k.Kind, k.Count)).ToArray());
+        Assert.Equal(7, methods.Data.TotalCount);
+        Assert.Equal(methods.Data.TotalCount, methods.Data.Kinds!.Sum(k => k.Count));
+
+        // Only Inner matches; App and Widget are containers.
+        Assert.NotNull(named.Data);
+        Assert.Equal(
+            new[] { ("Class", 2), ("Namespace", 1) },
+            named.Data.Kinds!.Select(k => (k.Kind, k.Count)).ToArray());
+        Assert.Equal(3, named.Data.TotalCount);
+
+        // Only the private field _count matches; App and Widget are containers.
+        Assert.NotNull(priv.Data);
+        Assert.Equal(
+            new[] { ("Class", 1), ("Field", 1), ("Namespace", 1) },
+            priv.Data.Kinds!.Select(k => (k.Kind, k.Count)).ToArray());
+        Assert.Equal(3, priv.Data.TotalCount);
+    }
+
+    [SkippableFact]
+    public async Task GetDocumentOutline_Summary_NoMatchOrEmptyFile_GivesEmptyKinds()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SummarySource);
+        var operation = new GetDocumentOutlineOperation(workspace.Context);
+
+        var noMatch = await operation.ExecuteAsync(new GetDocumentOutlineParams
+        {
+            SourceFile = workspace.SourcePath,
+            NameFilter = "NoSuchName",
+            Summary = true
+        });
+
+        Assert.NotNull(noMatch.Data);
+        Assert.Empty(noMatch.Data.Entries);
+        Assert.Equal(0, noMatch.Data.TotalCount);
+        Assert.Empty(noMatch.Data.Kinds!);
+        Assert.Equal(0, noMatch.Data.KindCount);
+
+        await using var empty = await TempWorkspace.CreateAsync("// nothing here\n");
+        var emptyResult = await new GetDocumentOutlineOperation(empty.Context).ExecuteAsync(
+            new GetDocumentOutlineParams { SourceFile = empty.SourcePath, Summary = true });
+
+        Assert.NotNull(emptyResult.Data);
+        Assert.Equal(0, emptyResult.Data.TotalCount);
+        Assert.Empty(emptyResult.Data.Kinds!);
+        Assert.Equal(0, emptyResult.Data.KindCount);
+    }
+
+    [SkippableFact]
+    public async Task GetDocumentOutline_SummaryOmittedOrFalse_LeavesResultUnchanged()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(SummarySource);
+        var operation = new GetDocumentOutlineOperation(workspace.Context);
+
+        var omitted = await operation.ExecuteAsync(new GetDocumentOutlineParams { SourceFile = workspace.SourcePath });
+        var off = await operation.ExecuteAsync(new GetDocumentOutlineParams { SourceFile = workspace.SourcePath, Summary = false });
+
+        foreach (var result in new[] { omitted, off })
+        {
+            Assert.NotNull(result.Data);
+            Assert.Equal(15, CountNodes(result.Data.Entries));
+            Assert.Null(result.Data.Kinds);
+            Assert.Null(result.Data.KindCount);
+
+            var json = System.Text.Json.JsonSerializer.Serialize(result.Data);
+            Assert.DoesNotContain("\"Kinds\"", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"KindCount\"", json, StringComparison.Ordinal);
+        }
+
+        var summary = await operation.ExecuteAsync(new GetDocumentOutlineParams { SourceFile = workspace.SourcePath, Summary = true });
+        var summaryJson = System.Text.Json.JsonSerializer.Serialize(summary.Data);
+        Assert.Contains("\"Kinds\"", summaryJson, StringComparison.Ordinal);
+        Assert.Contains("\"KindCount\"", summaryJson, StringComparison.Ordinal);
+    }
+
+    #endregion
+
     private static int CountNodes(IReadOnlyList<OutlineEntry> entries)
     {
         var count = 0;

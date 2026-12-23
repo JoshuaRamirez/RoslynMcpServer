@@ -160,6 +160,30 @@ public sealed class GetDocumentOutlineOperation : QueryOperationBase<GetDocument
             totalCount = CountNodes(returned);
         }
 
+        if (@params.Summary == true)
+        {
+            // Summary mode: count every node of the filtered tree per outline kind (containers kept by a
+            // filter included, the same nodes totalCount counts); maxDepth and maxResults do not apply.
+            // The first entry of a kind is the first in DFS pre-order, which is source order.
+            var kindCounts = new Dictionary<string, (int Count, int Line)>(StringComparer.Ordinal);
+            CountKinds(returned, kindCounts);
+            var kinds = kindCounts
+                .Select(kv => new OutlineKindSummary { Kind = kv.Key, Count = kv.Value.Count, Line = kv.Value.Line })
+                .OrderByDescending(k => k.Count)
+                .ThenBy(k => k.Kind, StringComparer.Ordinal)
+                .ToList();
+
+            return QueryResult<GetDocumentOutlineResult>.Succeeded(operationId, new GetDocumentOutlineResult
+            {
+                File = @params.SourceFile,
+                Entries = [],
+                TotalCount = totalCount,
+                Truncated = false,
+                Kinds = kinds,
+                KindCount = kinds.Count
+            });
+        }
+
         var returnedCount = totalCount;
         if (@params.MaxDepth.HasValue)
         {
@@ -181,6 +205,22 @@ public sealed class GetDocumentOutlineOperation : QueryOperationBase<GetDocument
         };
 
         return QueryResult<GetDocumentOutlineResult>.Succeeded(operationId, result);
+    }
+
+    /// <summary>
+    /// Counts the nodes of an outline forest per outline kind (DFS pre-order), remembering the line of the
+    /// first node of each kind.
+    /// </summary>
+    private static void CountKinds(IReadOnlyList<OutlineEntry> entries, Dictionary<string, (int Count, int Line)> counts)
+    {
+        foreach (var entry in entries)
+        {
+            counts[entry.Kind] = counts.TryGetValue(entry.Kind, out var current)
+                ? (current.Count + 1, current.Line)
+                : (1, entry.Line);
+            if (entry.Children is { Count: > 0 })
+                CountKinds(entry.Children, counts);
+        }
     }
 
     /// <summary>

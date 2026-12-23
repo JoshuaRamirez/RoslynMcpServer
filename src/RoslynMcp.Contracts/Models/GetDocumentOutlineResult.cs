@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace RoslynMcp.Contracts.Models;
 
 /// <summary>
@@ -28,6 +30,42 @@ public sealed class GetDocumentOutlineResult
     /// (true when <see cref="TotalCount"/> exceeds the node count in <see cref="Entries"/>).
     /// </summary>
     public bool Truncated { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="GetDocumentOutlineParams.Summary"/> is <c>true</c>: one entry per outline kind
+    /// over every node of the filtered tree, most entries first (ties by kind name, ordinal). Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<OutlineKindSummary>? Kinds { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="GetDocumentOutlineParams.Summary"/> is <c>true</c>: number of distinct kinds in
+    /// <see cref="Kinds"/>. Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? KindCount { get; init; }
+}
+
+/// <summary>
+/// Count of the outline entries of one kind (get_document_outline with summary).
+/// </summary>
+public sealed class OutlineKindSummary
+{
+    /// <summary>
+    /// Outline kind, as reported in <see cref="OutlineEntry.Kind"/> (Namespace, Class, Record, Constructor,
+    /// Method, Property, Field, Constant, Event, Enum, EnumMember, Delegate, ...).
+    /// </summary>
+    public required string Kind { get; init; }
+
+    /// <summary>
+    /// Number of outline entries of this kind.
+    /// </summary>
+    public required int Count { get; init; }
+
+    /// <summary>
+    /// 1-based line of the first entry of this kind in source order.
+    /// </summary>
+    public required int Line { get; init; }
 }
 
 /// <summary>
