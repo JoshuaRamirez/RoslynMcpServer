@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-23
+
+`get_document_outline` can count the declarations in a file per kind instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `get_document_outline` takes `summary` (CLI `get-document-outline --summary`, default `false`) (#3723). With `summary: true` the result has no tree (`entries` is empty). Instead, `kinds` has one entry per outline kind present in the filtered tree: `kind` (the outline kind, e.g. `Namespace`, `Class`, `Method`, `Property`, `Field`), `count` (entries of that kind), and the `line` of the first entry of that kind in source order. Entries are sorted most entries first, ties by kind name (ordinal). `kindCount` is the number of kinds. The counts cover every node of the filtered tree, including containing types and namespaces that a filter keeps as containers (the same nodes `totalCount` counts), so the kind counts add up to `totalCount`, and `totalCount` is unchanged. `maxDepth` and `maxResults` do not apply, so `truncated` is `false`. Every filter (`kindFilter`, `nameFilter`, `accessibilityFilter`, `namespaceFilter`, `staticFilter`, `abstractFilter`) still applies, with the same container rule. An empty file, or filters with no match, gives empty `kinds`, `kindCount: 0` and `totalCount: 0`. Without `summary`, or with `false`, the result is unchanged and the new fields are left out of the JSON. Use it to see what a large file declares (how many classes, methods, properties or fields) before pulling the tree or narrowing it with `kindFilter` / `nameFilter`.
+
 ## [0.27.0] - 2026-12-21
 
 `get_type_hierarchy` can count derived types per file instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.

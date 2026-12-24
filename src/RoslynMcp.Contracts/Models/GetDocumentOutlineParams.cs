@@ -144,4 +144,15 @@ public sealed class GetDocumentOutlineParams
     /// <c>true</c> / <c>false</c> (case-insensitive) is rejected.
     /// </summary>
     public bool? AbstractFilter { get; init; }
+
+    /// <summary>
+    /// When <c>true</c>, return outline entry counts per kind instead of the tree: <see cref="GetDocumentOutlineResult.Entries"/>
+    /// is empty, <see cref="GetDocumentOutlineResult.Kinds"/> has one entry per outline kind present in the filtered
+    /// tree (kind, count, and the line of the first entry of that kind) and <see cref="GetDocumentOutlineResult.KindCount"/>
+    /// is the number of kinds. The counts cover every node of the filtered tree, including containing types and
+    /// namespaces that a filter keeps as containers, the same nodes <c>TotalCount</c> counts, so they add up to
+    /// <c>TotalCount</c>. <see cref="MaxDepth"/> and <see cref="MaxResults"/> do not apply, so <c>Truncated</c> is
+    /// <c>false</c>. Omit or <c>false</c> for the usual tree. CLI: bare <c>--summary</c> = <c>true</c>.
+    /// </summary>
+    public bool? Summary { get; init; }
 }

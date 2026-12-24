@@ -1,5 +1,6 @@
 # Release Notes Index
 
+- [`v0.28.0` — 2026-12-23 (get_document_outline summary: declaration counts per kind instead of the tree)](v0.28.0.md)
 - [`v0.27.0` — 2026-12-21 (get_type_hierarchy summary: derived-type counts per file instead of rows)](v0.27.0.md)
 - [`v0.26.0` — 2026-12-19 (find_callers summary: caller counts per file instead of rows)](v0.26.0.md)
 - [`v0.25.0` — 2026-12-17 (find_implementations summary: implementation counts per file instead of rows)](v0.25.0.md)
