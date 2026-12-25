@@ -921,6 +921,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         SemanticModel model,
         ITypeSymbol newReturnType)
     {
+        // A default literal converts to any non-void type, including a type parameter.
+        if (expression.IsKind(SyntaxKind.DefaultLiteralExpression) &&
+            newReturnType.SpecialType != SpecialType.System_Void)
+        {
+            return;
+        }
+
         var conversion = model.ClassifyConversion(expression, newReturnType);
         if (conversion.Exists && conversion.IsImplicit)
             return;
@@ -1044,10 +1051,25 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         CancellationToken cancellationToken)
     {
         var seen = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        var checkedLateBoundNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var method in methods)
         {
             if (!seen.Add(method))
                 continue;
+
+            if (checkedLateBoundNames.Add(method.Name))
+            {
+                // A dynamic instance receiver cannot bind to a static target, so
+                // only instance targets need the receiver-only dynamic scan.
+                var sameNameMethods = methods
+                    .Where(m => string.Equals(m.Name, method.Name, StringComparison.Ordinal) &&
+                                !m.IsStatic &&
+                                !m.ContainingType.IsRefLikeType &&
+                                m.ContainingType.TypeKind != TypeKind.Interface)
+                    .ToList();
+                if (sameNameMethods.Count > 0)
+                    await ValidateLateBoundDynamicCallSitesAsync(sameNameMethods, solution, cancellationToken);
+            }
 
             await ValidateReferencesForSymbolAsync(method, newReturnType, solution, cancellationToken);
 
@@ -1161,20 +1183,189 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         }
     }
 
+    private static async Task ValidateLateBoundDynamicCallSitesAsync(
+        IReadOnlyList<IMethodSymbol> methods,
+        Solution solution,
+        CancellationToken cancellationToken)
+    {
+        if (methods.Count == 0)
+            return;
+
+        var methodName = methods[0].Name;
+
+        foreach (var project in solution.Projects)
+        {
+            foreach (var document in project.Documents)
+            {
+                if (document is SourceGeneratedDocument)
+                    continue;
+
+                var root = await document.GetSyntaxRootAsync(cancellationToken);
+                if (root == null)
+                    continue;
+
+                SemanticModel? model = null;
+                foreach (var invocation in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                {
+                    ITypeSymbol? receiverType;
+                    if (invocation.Expression is MemberAccessExpressionSyntax memberAccess &&
+                        string.Equals(memberAccess.Name.Identifier.ValueText, methodName, StringComparison.Ordinal))
+                    {
+                        model ??= await document.GetSemanticModelAsync(cancellationToken);
+                        if (model == null)
+                            break;
+                        receiverType = model.GetTypeInfo(memberAccess.Expression, cancellationToken).Type;
+                    }
+                    else if (invocation.Expression is MemberBindingExpressionSyntax memberBinding &&
+                        string.Equals(memberBinding.Name.Identifier.ValueText, methodName, StringComparison.Ordinal))
+                    {
+                        var conditional = invocation.Ancestors()
+                            .OfType<ConditionalAccessExpressionSyntax>()
+                            .FirstOrDefault(c => c.WhenNotNull.Contains(invocation));
+                        if (conditional == null)
+                            continue;
+
+                        model ??= await document.GetSemanticModelAsync(cancellationToken);
+                        if (model == null)
+                            break;
+                        receiverType = model.GetTypeInfo(conditional.Expression, cancellationToken).Type;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
+                    if (receiverType?.TypeKind != TypeKind.Dynamic)
+                        continue;
+
+                    if (IsUnusedInvocation(invocation, model))
+                        continue;
+
+                    if (IsProvablyInapplicableOverload(invocation, methods, model))
+                        continue;
+
+                    var line = invocation.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+                    var file = document.FilePath ?? document.Name;
+                    throw new RefactoringException(
+                        ErrorCodes.ReturnTypeIncompatible,
+                        $"New return type is not compatible with the late-bound call site on a dynamic receiver at {file}:{line}.");
+                }
+            }
+        }
+    }
+
     internal static void ValidateInvocationResultContext(
         InvocationExpressionSyntax invocation,
         ITypeSymbol newReturnType,
         SemanticModel model)
     {
-        if (IsUnusedInvocation(invocation) || IsVarInferredAssignment(invocation))
+        var effectiveReturnType = SubstituteInvocationReturnType(
+            newReturnType,
+            invocation,
+            model);
+        var dynamicallyBound = IsDynamicallyBound(invocation, model);
+        if (!dynamicallyBound)
+            ValidateConditionalAccessResultType(invocation, effectiveReturnType);
+
+        if (IsExpressionStatementInvocation(invocation))
             return;
 
-        var converted = model.GetTypeInfo(invocation).ConvertedType;
+        if (IsDeconstructionDiscard(invocation, model))
+        {
+            // A tuple element must still produce a value even when its target
+            // is a discard, so a void return cannot satisfy it.
+            if (effectiveReturnType.SpecialType != SpecialType.System_Void)
+                return;
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type is not compatible with an invocation result context.");
+        }
+
+        var discardAssignment = FindDiscardAssignment(invocation, model);
+        if (discardAssignment != null)
+        {
+            // A discard assignment must still receive a value; only widening
+            // (non-void) return types are safe there.
+            if (discardAssignment.Parent is { } discardParent &&
+                UnwrapParentheses(discardParent) is ExpressionStatementSyntax)
+            {
+                if (effectiveReturnType.SpecialType != SpecialType.System_Void)
+                    return;
+                throw new RefactoringException(
+                    ErrorCodes.ReturnTypeIncompatible,
+                    "New return type is not compatible with an invocation result context.");
+            }
+            if (IsDiscardedExpressionContext(discardAssignment, model))
+            {
+                if (effectiveReturnType.SpecialType != SpecialType.System_Void)
+                    return;
+                throw new RefactoringException(
+                    ErrorCodes.ReturnTypeIncompatible,
+                    "New return type is not compatible with an invocation result context.");
+            }
+        }
+
+        // An inferred `var` initializer still consumes the assignment result, so a
+        // void return cannot satisfy it even though the type is inferred.
+        if (effectiveReturnType.SpecialType == SpecialType.System_Void &&
+            ((discardAssignment == null && IsVarInferredAssignment(invocation)) ||
+             (discardAssignment != null && IsVarInferredDiscardAssignment(discardAssignment))))
+        {
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type is not compatible with an invocation result context.");
+        }
+
+        if (discardAssignment == null && IsVarInferredAssignment(invocation))
+            return;
+        // A resource declaration (`using var` / `await using var`) keeps its
+        // disposal requirement even when the local's type is inferred, so it is
+        // not covered by the unconditional inference allowance.
+        if (discardAssignment != null &&
+            IsVarInferredDiscardAssignment(discardAssignment) &&
+            !IsResourceDeclaration(discardAssignment))
+            return;
+
+        // A conditional access lifts a non-nullable value result to Nullable<T>,
+        // so the consumer must accept the lifted type, not the bare return type.
+        // When it did lift, read the target type from the conditional access
+        // itself: the invocation's converted type is still the old unlifted one.
+        // A dynamically bound call keeps its dynamic result through a
+        // conditional access, so the static return type is not lifted there.
+        var resultType = dynamicallyBound
+            ? effectiveReturnType
+            : LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
+        var conditionalAccess = UnwrapConditionalAccess(invocation) as ConditionalAccessExpressionSyntax;
+        SyntaxNode targetExpression = discardAssignment != null ? discardAssignment : invocation;
+        if (discardAssignment == null &&
+            conditionalAccess != null &&
+            !SymbolEqualityComparer.Default.Equals(resultType, effectiveReturnType))
+        {
+            targetExpression = conditionalAccess;
+        }
+
+        var converted = model.GetTypeInfo(targetExpression).ConvertedType;
         if (converted == null || converted.TypeKind == TypeKind.Error)
             return;
 
-        var conversion = model.Compilation.ClassifyConversion(newReturnType, converted);
-        if (conversion.Exists && conversion.IsImplicit)
+        if (resultType.TypeKind == TypeKind.Dynamic)
+        {
+            // A dynamic source only converts safely when the target is object or
+            // dynamic (an identity conversion); any other target invokes the
+            // runtime binder, so reject it.
+            if (converted.SpecialType == SpecialType.System_Object ||
+                converted.TypeKind == TypeKind.Dynamic)
+            {
+                return;
+            }
+
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type is not compatible with an invocation result context.");
+        }
+
+        var conversion = model.Compilation.ClassifyConversion(resultType, converted);
+        if (conversion.Exists && conversion.IsImplicit && !conversion.IsDynamic)
             return;
 
         throw new RefactoringException(
@@ -1182,19 +1373,588 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             "New return type is not compatible with an invocation result context.");
     }
 
-    internal static bool IsUnusedInvocation(InvocationExpressionSyntax invocation)
+    private static bool IsVarInferredDiscardAssignment(AssignmentExpressionSyntax assignment)
     {
-        if (invocation.Parent is ExpressionStatementSyntax)
+        return UnwrapParentheses(assignment).Parent is EqualsValueClauseSyntax equals &&
+               equals.Parent is VariableDeclaratorSyntax declarator &&
+               declarator.Parent is VariableDeclarationSyntax declaration &&
+               declaration.Type.IsVar;
+    }
+
+    private static bool IsResourceDeclaration(AssignmentExpressionSyntax assignment)
+    {
+        if (UnwrapParentheses(assignment).Parent is not EqualsValueClauseSyntax equals ||
+            equals.Parent is not VariableDeclaratorSyntax declarator ||
+            declarator.Parent is not VariableDeclarationSyntax declaration)
+        {
+            return false;
+        }
+
+        return declaration.Parent switch
+        {
+            LocalDeclarationStatementSyntax local =>
+                local.UsingKeyword.IsKind(SyntaxKind.UsingKeyword),
+            UsingStatementSyntax usingStatement => usingStatement.Declaration == declaration,
+            _ => false
+        };
+    }
+
+    private static ITypeSymbol LiftConditionalAccessResultType(
+        InvocationExpressionSyntax invocation,
+        ITypeSymbol returnType,
+        SemanticModel model)
+    {
+        if (invocation.Parent is not ConditionalAccessExpressionSyntax conditional ||
+            conditional.WhenNotNull != invocation)
+        {
+            return returnType;
+        }
+
+        if (!returnType.IsValueType ||
+            returnType.SpecialType == SpecialType.System_Void ||
+            returnType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+        {
+            return returnType;
+        }
+
+        var nullable = model.Compilation.GetSpecialType(SpecialType.System_Nullable_T);
+        return nullable.Construct(returnType);
+    }
+
+    private static ITypeSymbol SubstituteInvocationReturnType(
+        ITypeSymbol returnType,
+        InvocationExpressionSyntax invocation,
+        SemanticModel model)
+    {
+        if (returnType is not ITypeParameterSymbol typeParameter)
+            return returnType;
+
+        if (model.GetSymbolInfo(invocation).Symbol is not IMethodSymbol method)
+            return returnType;
+
+        if (typeParameter.TypeParameterKind == TypeParameterKind.Method)
+        {
+            var methodTypeParameters = method.OriginalDefinition.TypeParameters;
+            for (var i = 0; i < methodTypeParameters.Length; i++)
+            {
+                if (SymbolEqualityComparer.Default.Equals(methodTypeParameters[i], typeParameter) &&
+                    i < method.TypeArguments.Length)
+                {
+                    return method.TypeArguments[i];
+                }
+            }
+        }
+        else if (typeParameter.TypeParameterKind == TypeParameterKind.Type)
+        {
+            var containingDefinition = method.ContainingType?.OriginalDefinition;
+            var containingType = method.ContainingType;
+            if (containingDefinition != null && containingType != null)
+            {
+                var containingTypeParameters = containingDefinition.TypeParameters;
+                for (var i = 0; i < containingTypeParameters.Length; i++)
+                {
+                    if (SymbolEqualityComparer.Default.Equals(containingTypeParameters[i], typeParameter) &&
+                        i < containingType.TypeArguments.Length)
+                    {
+                        return containingType.TypeArguments[i];
+                    }
+                }
+            }
+        }
+
+        return returnType;
+    }
+
+    private static bool IsDynamicallyBound(InvocationExpressionSyntax invocation, SemanticModel model)
+    {
+        foreach (var argument in invocation.ArgumentList.Arguments)
+        {
+            if (model.GetTypeInfo(argument.Expression).Type?.TypeKind == TypeKind.Dynamic)
+                return true;
+        }
+
+        if (invocation.Expression is MemberAccessExpressionSyntax memberAccess &&
+            model.GetTypeInfo(memberAccess.Expression).Type?.TypeKind == TypeKind.Dynamic)
+        {
+            return true;
+        }
+
+        if (invocation.Expression is MemberBindingExpressionSyntax)
+        {
+            var conditional = invocation.Ancestors()
+                .OfType<ConditionalAccessExpressionSyntax>()
+                .FirstOrDefault(c => c.WhenNotNull.Contains(invocation));
+            if (conditional != null &&
+                model.GetTypeInfo(conditional.Expression).Type?.TypeKind == TypeKind.Dynamic)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void ValidateConditionalAccessResultType(
+        InvocationExpressionSyntax invocation,
+        ITypeSymbol newReturnType)
+    {
+        if (invocation.Parent is not ConditionalAccessExpressionSyntax conditional ||
+            conditional.WhenNotNull != invocation)
+        {
+            return;
+        }
+
+        if (newReturnType.SpecialType == SpecialType.System_Void || newReturnType.IsReferenceType)
+            return;
+
+        if (newReturnType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+            return;
+
+        // A conditional access lifts a non-nullable value result to Nullable<T>.
+        // Ref-like types, pointers and function pointers cannot be made nullable.
+        if (newReturnType.IsRefLikeType ||
+            newReturnType.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer)
+        {
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type cannot be lifted by a conditional access expression.");
+        }
+
+        // An unconstrained type parameter is not known to be a value or
+        // reference type, so the compiler cannot make it nullable for `?.`.
+        // A type parameter that allows ref structs cannot be made nullable
+        // either, even when it has a value-type constraint.
+        if (newReturnType is ITypeParameterSymbol typeParameter &&
+            (typeParameter.AllowsRefLikeType ||
+             (!typeParameter.HasReferenceTypeConstraint &&
+              !typeParameter.HasValueTypeConstraint)))
+        {
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type cannot be lifted by a conditional access expression.");
+        }
+    }
+
+    internal static bool IsUnusedInvocation(InvocationExpressionSyntax invocation, SemanticModel? model = null)
+    {
+        return IsExpressionStatementInvocation(invocation) ||
+               IsDiscardAssignment(invocation, model) ||
+               IsDiscardedExpressionContext(UnwrapConditionalAccess(invocation), model);
+    }
+
+    private static bool IsDiscardedExpressionContext(SyntaxNode expression, SemanticModel? model)
+    {
+        if (model == null)
+            return false;
+
+        expression = UnwrapParentheses(expression);
+
+        if (IsDeconstructionDiscard(expression, model))
             return true;
 
-        return invocation.Parent is AssignmentExpressionSyntax assignment &&
-               assignment.Left is IdentifierNameSyntax identifier &&
-               identifier.Identifier.ValueText == "_";
+        if (expression is ExpressionSyntax forExpression &&
+            expression.Parent is ForStatementSyntax forStatement &&
+            (forStatement.Initializers.Contains(forExpression) ||
+             forStatement.Incrementors.Contains(forExpression)))
+        {
+            return true;
+        }
+
+        if (expression.Parent is LambdaExpressionSyntax lambda)
+            return IsVoidDelegateLambda(lambda, model);
+
+        if (expression.Parent is ArrowExpressionClauseSyntax arrow)
+        {
+            if (arrow.Parent is ConstructorDeclarationSyntax or DestructorDeclarationSyntax)
+                return true;
+
+            ISymbol? symbol = arrow.Parent switch
+            {
+                MethodDeclarationSyntax method => model.GetDeclaredSymbol(method),
+                LocalFunctionStatementSyntax localFunction => model.GetDeclaredSymbol(localFunction),
+                AccessorDeclarationSyntax accessor => model.GetDeclaredSymbol(accessor),
+                _ => null
+            };
+            return symbol is IMethodSymbol methodSymbol &&
+                   (methodSymbol.ReturnsVoid ||
+                    (methodSymbol.IsAsync && IsNonGenericTaskLike(methodSymbol.ReturnType)));
+        }
+
+        return false;
+    }
+
+    private static bool IsDeconstructionDiscard(SyntaxNode expression, SemanticModel model)
+    {
+        var target = FindDeconstructionTarget(expression);
+        if (target == null)
+            return false;
+
+        while (target is ParenthesizedExpressionSyntax parenthesized)
+            target = parenthesized.Expression;
+
+        if (target is not IdentifierNameSyntax identifier || identifier.Identifier.ValueText != "_")
+            return false;
+
+        return model.GetSymbolInfo(identifier).Symbol is null or IDiscardSymbol;
+    }
+
+    private static SyntaxNode? FindDeconstructionTarget(SyntaxNode valueNode)
+    {
+        valueNode = UnwrapParentheses(valueNode);
+        if (valueNode.Parent is not ArgumentSyntax valueArgument ||
+            valueArgument.Parent is not TupleExpressionSyntax valueTuple)
+        {
+            return null;
+        }
+
+        SyntaxNode? targetContainer = null;
+        if (valueTuple.Parent is AssignmentExpressionSyntax assignment && assignment.Right == valueTuple)
+            targetContainer = assignment.Left;
+        else if (valueTuple.Parent is ArgumentSyntax &&
+                 FindDeconstructionTarget(valueTuple) is { } outerTarget)
+            targetContainer = outerTarget;
+
+        if (targetContainer == null)
+            return null;
+
+        while (targetContainer is ParenthesizedExpressionSyntax parenthesized)
+            targetContainer = parenthesized.Expression;
+
+        if (targetContainer is not TupleExpressionSyntax targetTuple)
+            return null;
+
+        var index = valueTuple.Arguments.IndexOf(valueArgument);
+        if (index < 0 || index >= targetTuple.Arguments.Count)
+            return null;
+
+        return targetTuple.Arguments[index].Expression;
+    }
+
+    private static bool IsVoidDelegateLambda(LambdaExpressionSyntax lambda, SemanticModel model)
+    {
+        if (model.GetTypeInfo(lambda).ConvertedType is not INamedTypeSymbol
+            {
+                DelegateInvokeMethod: { } invoke
+            })
+        {
+            return false;
+        }
+
+        if (invoke.ReturnsVoid)
+            return true;
+
+        return lambda.AsyncKeyword.IsKind(SyntaxKind.AsyncKeyword) &&
+               IsNonGenericTaskLike(invoke.ReturnType);
+    }
+
+    private static bool IsNonGenericTaskLike(ITypeSymbol type)
+    {
+        if (type is not INamedTypeSymbol named || named.Arity != 0)
+            return false;
+        if (named.Name is not ("Task" or "ValueTask"))
+            return false;
+        var ns = named.ContainingNamespace?.ToDisplayString();
+        return ns is "System.Threading.Tasks";
+    }
+
+    private static SyntaxNode UnwrapParentheses(SyntaxNode node)
+    {
+        while (node.Parent is ParenthesizedExpressionSyntax paren && paren.Expression == node)
+            node = paren;
+        return node;
+    }
+
+    internal static bool IsExpressionStatementInvocation(InvocationExpressionSyntax invocation)
+    {
+        return UnwrapParentheses(UnwrapConditionalAccess(invocation)).Parent is ExpressionStatementSyntax;
+    }
+
+    internal static bool IsDiscardAssignment(InvocationExpressionSyntax invocation, SemanticModel? model = null)
+    {
+        var assignment = FindDiscardAssignment(invocation, model);
+        if (assignment == null)
+            return false;
+
+        // The assignment itself can be consumed as a value, for example
+        // `int? x = (_ = c?.Get());`; only bypass validation when its result
+        // is also discarded.
+        if (UnwrapParentheses(assignment).Parent is ExpressionStatementSyntax)
+            return true;
+        return IsDiscardedExpressionContext(assignment, model);
+    }
+
+    internal static AssignmentExpressionSyntax? FindDiscardAssignment(
+        InvocationExpressionSyntax invocation,
+        SemanticModel? model = null)
+    {
+        if (UnwrapParentheses(UnwrapConditionalAccess(invocation)).Parent is not AssignmentExpressionSyntax assignment ||
+            assignment.Left is not IdentifierNameSyntax identifier ||
+            identifier.Identifier.ValueText != "_")
+        {
+            return null;
+        }
+
+        // `_` can be a real local or field; only an unbound underscore or a
+        // discard symbol is a discard.
+        if (model != null && model.GetSymbolInfo(identifier).Symbol is not (null or IDiscardSymbol))
+            return null;
+
+        return assignment;
+    }
+
+    private static SyntaxNode UnwrapConditionalAccess(InvocationExpressionSyntax invocation)
+    {
+        SyntaxNode node = invocation;
+        while (node.Parent is ConditionalAccessExpressionSyntax conditional &&
+               conditional.WhenNotNull.Contains(node))
+        {
+            node = conditional;
+        }
+
+        return node;
+    }
+
+    /// <summary>
+    /// Returns true when an invocation cannot bind to any of the target methods
+    /// (same name) at compile time, for example because its argument count or
+    /// explicit generic arity rules out every candidate. Named arguments are
+    /// treated as applicable to stay conservative.
+    /// </summary>
+    private static bool IsAccessibleFromType(
+        IMethodSymbol method,
+        INamedTypeSymbol withinType,
+        Compilation compilation)
+    {
+        try
+        {
+            return compilation.IsSymbolAccessibleWithin(method, withinType);
+        }
+        catch (ArgumentException)
+        {
+            // The method symbol can come from a linked compilation; fall back
+            // to its declaration visibility rather than failing the operation.
+            return method.DeclaredAccessibility == Accessibility.Public ||
+                   method.DeclaredAccessibility == Accessibility.Internal ||
+                   method.DeclaredAccessibility == Accessibility.ProtectedOrInternal;
+        }
+    }
+
+    private static bool IsProvablyInapplicableOverload(
+        InvocationExpressionSyntax invocation,
+        IReadOnlyList<IMethodSymbol> methods,
+        SemanticModel model)
+    {
+        SimpleNameSyntax? name = invocation.Expression switch
+        {
+            MemberAccessExpressionSyntax memberAccess => memberAccess.Name,
+            MemberBindingExpressionSyntax memberBinding => memberBinding.Name,
+            _ => null
+        };
+        if (name == null)
+            return false;
+
+        var enclosing = model.GetEnclosingSymbol(invocation.SpanStart);
+        var withinType = enclosing as INamedTypeSymbol ?? enclosing?.ContainingType;
+        if (withinType != null)
+        {
+            var accessibleMethods = methods
+                .Where(method => IsAccessibleFromType(method, withinType, model.Compilation))
+                .ToList();
+            if (accessibleMethods.Count == 0)
+                return true;
+            methods = accessibleMethods;
+        }
+
+        int explicitTypeArgumentCount = name is GenericNameSyntax genericName
+            ? genericName.TypeArgumentList.Arguments.Count
+            : 0;
+        var arguments = invocation.ArgumentList.Arguments;
+        if (arguments.Any(a => a.NameColon != null))
+            return false;
+
+        int argumentCount = arguments.Count;
+        foreach (var method in methods)
+        {
+            if (explicitTypeArgumentCount > 0 && method.TypeParameters.Length != explicitTypeArgumentCount)
+                continue;
+
+            // With no explicit type arguments, a generic candidate whose type
+            // parameters cannot be inferred from the supplied arguments cannot
+            // bind at this call site.
+            if (explicitTypeArgumentCount == 0 &&
+                !HasInferableTypeArguments(method, argumentCount))
+                continue;
+
+            int requiredCount = method.Parameters.Count(p => !p.IsOptional && !p.IsParams);
+            bool hasParams = method.Parameters.Length > 0 && method.Parameters[method.Parameters.Length - 1].IsParams;
+            int maximumCount = hasParams ? int.MaxValue : method.Parameters.Length;
+            if (argumentCount < requiredCount || argumentCount > maximumCount)
+                continue;
+
+            // A call without `ref`/`out` cannot bind to a parameter that
+            // requires it, and a call with one cannot bind to a by-value
+            // parameter. Named arguments already returned above.
+            if (!ArgumentModifiersMatch(method, arguments))
+                continue;
+
+            // A statically typed argument that has no implicit conversion to a
+            // parameter type cannot bind that candidate even with a dynamic
+            // receiver; the runtime binder uses the same conversions.
+            if (!ArgumentConversionsPossible(method, arguments, model))
+                continue;
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool ArgumentConversionsPossible(
+        IMethodSymbol method,
+        SeparatedSyntaxList<ArgumentSyntax> arguments,
+        SemanticModel model)
+    {
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            if (i >= method.Parameters.Length)
+                break;
+            var parameter = method.Parameters[i];
+            if (parameter.IsParams || parameter.RefKind != RefKind.None)
+                continue;
+
+            var from = model.GetTypeInfo(arguments[i].Expression).Type;
+            var to = parameter.Type;
+            if (from == null || to == null)
+                continue;
+            if (from.TypeKind == TypeKind.Error || from.TypeKind == TypeKind.Dynamic ||
+                to.TypeKind == TypeKind.Error || to.TypeKind == TypeKind.Dynamic)
+                continue;
+            if (from is ITypeParameterSymbol || to is ITypeParameterSymbol)
+                continue;
+            if (method.TypeParameters.Any(tp => TypeContainsTypeParameter(to, tp)))
+                continue;
+
+            var conversion = model.Compilation.ClassifyConversion(from, to);
+            if (conversion.Exists && conversion.IsImplicit)
+                continue;
+
+            // A constant expression can implicitly convert to numeric and enum
+            // types even where the general type conversion does not exist.
+            if (model.GetConstantValue(arguments[i].Expression).HasValue &&
+                (IsNumericType(to) || to.TypeKind == TypeKind.Enum))
+                continue;
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsNumericType(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable &&
+            nullable.TypeArguments.Length == 1)
+        {
+            type = nullable.TypeArguments[0];
+        }
+
+        return type.SpecialType is SpecialType.System_SByte or SpecialType.System_Byte or
+            SpecialType.System_Int16 or SpecialType.System_UInt16 or SpecialType.System_Int32 or
+            SpecialType.System_UInt32 or SpecialType.System_Int64 or SpecialType.System_UInt64 or
+            SpecialType.System_Single or SpecialType.System_Double or SpecialType.System_Decimal or
+            SpecialType.System_Char;
+    }
+
+    private static bool ArgumentModifiersMatch(
+        IMethodSymbol method,
+        SeparatedSyntaxList<ArgumentSyntax> arguments)
+    {
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            if (i >= method.Parameters.Length)
+                continue;
+
+            var parameter = method.Parameters[i];
+            var parameterRefKind = parameter.RefKind;
+            // An expanded params element is passed by value.
+            if (parameter.IsParams && parameterRefKind != RefKind.None)
+                parameterRefKind = RefKind.None;
+
+            var argumentRefKind = arguments[i].RefKindKeyword.Kind() switch
+            {
+                SyntaxKind.RefKeyword => RefKind.Ref,
+                SyntaxKind.OutKeyword => RefKind.Out,
+                SyntaxKind.InKeyword => RefKind.In,
+                _ => RefKind.None
+            };
+
+            if (parameterRefKind == RefKind.Ref)
+            {
+                if (argumentRefKind != RefKind.Ref)
+                    return false;
+            }
+            else if (parameterRefKind == RefKind.Out)
+            {
+                if (argumentRefKind != RefKind.Out)
+                    return false;
+            }
+            else if (parameterRefKind != RefKind.None)
+            {
+                // `in`/`ref readonly` accepts an omitted modifier or `in`.
+                if (argumentRefKind is RefKind.Ref or RefKind.Out)
+                    return false;
+            }
+            else if (argumentRefKind != RefKind.None)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasInferableTypeArguments(IMethodSymbol method, int argumentCount)
+    {
+        if (method.TypeParameters.Length == 0)
+            return true;
+
+        if (argumentCount == 0)
+            return false;
+
+        foreach (var typeParameter in method.TypeParameters)
+        {
+            if (!method.Parameters.Any(parameter =>
+                    TypeContainsTypeParameter(parameter.Type, typeParameter)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TypeContainsTypeParameter(ITypeSymbol type, ITypeParameterSymbol typeParameter)
+    {
+        switch (type)
+        {
+            case ITypeParameterSymbol candidate:
+                return SymbolEqualityComparer.Default.Equals(candidate, typeParameter);
+            case IArrayTypeSymbol array:
+                return TypeContainsTypeParameter(array.ElementType, typeParameter);
+            case IPointerTypeSymbol pointer:
+                return TypeContainsTypeParameter(pointer.PointedAtType, typeParameter);
+            case INamedTypeSymbol named:
+                return named.TypeArguments.Any(argument =>
+                    TypeContainsTypeParameter(argument, typeParameter));
+            default:
+                return false;
+        }
     }
 
     internal static bool IsVarInferredAssignment(InvocationExpressionSyntax invocation)
     {
-        return invocation.Parent is EqualsValueClauseSyntax equals &&
+        var node = UnwrapConditionalAccess(invocation);
+        return node.Parent is EqualsValueClauseSyntax equals &&
                equals.Parent is VariableDeclaratorSyntax declarator &&
                declarator.Parent is VariableDeclarationSyntax declaration &&
                declaration.Type.IsVar;
