@@ -1306,7 +1306,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         if (discardAssignment == null && IsVarInferredAssignment(invocation))
             return;
-        if (discardAssignment != null && IsVarInferredDiscardAssignment(discardAssignment))
+        // A resource declaration (`using var` / `await using var`) keeps its
+        // disposal requirement even when the local's type is inferred, so it is
+        // not covered by the unconditional inference allowance.
+        if (discardAssignment != null &&
+            IsVarInferredDiscardAssignment(discardAssignment) &&
+            !IsResourceDeclaration(discardAssignment))
             return;
 
         // A conditional access lifts a non-nullable value result to Nullable<T>,
@@ -1365,6 +1370,24 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                equals.Parent is VariableDeclaratorSyntax declarator &&
                declarator.Parent is VariableDeclarationSyntax declaration &&
                declaration.Type.IsVar;
+    }
+
+    private static bool IsResourceDeclaration(AssignmentExpressionSyntax assignment)
+    {
+        if (UnwrapParentheses(assignment).Parent is not EqualsValueClauseSyntax equals ||
+            equals.Parent is not VariableDeclaratorSyntax declarator ||
+            declarator.Parent is not VariableDeclarationSyntax declaration)
+        {
+            return false;
+        }
+
+        return declaration.Parent switch
+        {
+            LocalDeclarationStatementSyntax local =>
+                local.UsingKeyword.IsKind(SyntaxKind.UsingKeyword),
+            UsingStatementSyntax usingStatement => usingStatement.Declaration == declaration,
+            _ => false
+        };
     }
 
     private static ITypeSymbol LiftConditionalAccessResultType(
@@ -1696,6 +1719,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (explicitTypeArgumentCount > 0 && method.TypeParameters.Length != explicitTypeArgumentCount)
                 continue;
 
+            // With no explicit type arguments, a generic candidate whose type
+            // parameters cannot be inferred from the supplied arguments cannot
+            // bind at this call site.
+            if (explicitTypeArgumentCount == 0 &&
+                !HasInferableTypeArguments(method, argumentCount))
+                continue;
+
             int requiredCount = method.Parameters.Count(p => !p.IsOptional && !p.IsParams);
             bool hasParams = method.Parameters.Length > 0 && method.Parameters[method.Parameters.Length - 1].IsParams;
             int maximumCount = hasParams ? int.MaxValue : method.Parameters.Length;
@@ -1704,6 +1734,44 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         }
 
         return true;
+    }
+
+    private static bool HasInferableTypeArguments(IMethodSymbol method, int argumentCount)
+    {
+        if (method.TypeParameters.Length == 0)
+            return true;
+
+        if (argumentCount == 0)
+            return false;
+
+        foreach (var typeParameter in method.TypeParameters)
+        {
+            if (!method.Parameters.Any(parameter =>
+                    TypeContainsTypeParameter(parameter.Type, typeParameter)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TypeContainsTypeParameter(ITypeSymbol type, ITypeParameterSymbol typeParameter)
+    {
+        switch (type)
+        {
+            case ITypeParameterSymbol candidate:
+                return SymbolEqualityComparer.Default.Equals(candidate, typeParameter);
+            case IArrayTypeSymbol array:
+                return TypeContainsTypeParameter(array.ElementType, typeParameter);
+            case IPointerTypeSymbol pointer:
+                return TypeContainsTypeParameter(pointer.PointedAtType, typeParameter);
+            case INamedTypeSymbol named:
+                return named.TypeArguments.Any(argument =>
+                    TypeContainsTypeParameter(argument, typeParameter));
+            default:
+                return false;
+        }
     }
 
     internal static bool IsVarInferredAssignment(InvocationExpressionSyntax invocation)
