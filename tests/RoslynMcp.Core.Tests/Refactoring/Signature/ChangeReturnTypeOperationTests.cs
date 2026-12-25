@@ -3104,6 +3104,110 @@ public class ChangeReturnTypeOperationTests
         return new string(chars);
     }
 
+    [SkippableFact]
+    public async Task ChangeReturnType_VarInferredDiscardAssignmentToVoid_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    Worker c = this;
+                    var x = (_ = c?.Get());
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "void"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal("3133", ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_LiftedConditionalAccessToNarrowerValueType_StillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public long Get() => 7;
+
+                public void Run()
+                {
+                    Worker c = this;
+                    long? x = c?.Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "int"
+        });
+
+        Assert.True(result.Success);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("public int Get()", text);
+        Assert.Contains("long? x = c?.Get()", text);
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_SubstitutedDynamicToObject_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Worker
+            {
+                public int Get<T>() => default;
+
+                public void Run()
+                {
+                    object x = Get<dynamic>();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "T"
+        });
+
+        Assert.True(result.Success);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("public T Get<T>()", text);
+        Assert.Contains("object x = Get<dynamic>()", text);
+    }
+
     #endregion
 
     #region Helpers

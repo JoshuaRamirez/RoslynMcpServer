@@ -921,6 +921,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         SemanticModel model,
         ITypeSymbol newReturnType)
     {
+        // A default literal converts to any non-void type, including a type parameter.
+        if (expression.IsKind(SyntaxKind.DefaultLiteralExpression) &&
+            newReturnType.SpecialType != SpecialType.System_Void)
+        {
+            return;
+        }
+
         var conversion = model.ClassifyConversion(expression, newReturnType);
         if (conversion.Exists && conversion.IsImplicit)
             return;
@@ -1285,22 +1292,53 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             }
         }
 
+        // An inferred `var` initializer still consumes the assignment result, so a
+        // void return cannot satisfy it even though the type is inferred.
+        if (effectiveReturnType.SpecialType == SpecialType.System_Void &&
+            ((discardAssignment == null && IsVarInferredAssignment(invocation)) ||
+             (discardAssignment != null && IsVarInferredDiscardAssignment(discardAssignment))))
+        {
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type is not compatible with an invocation result context.");
+        }
+
         if (discardAssignment == null && IsVarInferredAssignment(invocation))
             return;
         if (discardAssignment != null && IsVarInferredDiscardAssignment(discardAssignment))
             return;
 
-        var converted = discardAssignment != null
-            ? model.GetTypeInfo(discardAssignment).ConvertedType
-            : model.GetTypeInfo(invocation).ConvertedType;
+        // A conditional access lifts a non-nullable value result to Nullable<T>,
+        // so the consumer must accept the lifted type, not the bare return type.
+        // When it did lift, read the target type from the conditional access
+        // itself: the invocation's converted type is still the old unlifted one.
+        var resultType = LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
+        var conditionalAccess = invocation.Parent is ConditionalAccessExpressionSyntax conditionalCandidate &&
+                                conditionalCandidate.WhenNotNull == invocation
+            ? conditionalCandidate
+            : null;
+        SyntaxNode targetExpression = discardAssignment != null ? discardAssignment : invocation;
+        if (conditionalAccess != null &&
+            !SymbolEqualityComparer.Default.Equals(resultType, effectiveReturnType))
+        {
+            targetExpression = conditionalAccess;
+        }
+
+        var converted = model.GetTypeInfo(targetExpression).ConvertedType;
         if (converted == null || converted.TypeKind == TypeKind.Error)
             return;
 
-        // A conditional access lifts a non-nullable value result to Nullable<T>,
-        // so the consumer must accept the lifted type, not the bare return type.
-        var resultType = LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
         if (resultType.TypeKind == TypeKind.Dynamic)
         {
+            // A dynamic source only converts safely when the target is object or
+            // dynamic (an identity conversion); any other target invokes the
+            // runtime binder, so reject it.
+            if (converted.SpecialType == SpecialType.System_Object ||
+                converted.TypeKind == TypeKind.Dynamic)
+            {
+                return;
+            }
+
             throw new RefactoringException(
                 ErrorCodes.ReturnTypeIncompatible,
                 "New return type is not compatible with an invocation result context.");
