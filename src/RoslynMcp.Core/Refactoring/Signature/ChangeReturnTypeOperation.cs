@@ -1287,6 +1287,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         if (discardAssignment == null && IsVarInferredAssignment(invocation))
             return;
+        if (discardAssignment != null && IsVarInferredDiscardAssignment(discardAssignment))
+            return;
 
         var converted = discardAssignment != null
             ? model.GetTypeInfo(discardAssignment).ConvertedType
@@ -1294,13 +1296,53 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (converted == null || converted.TypeKind == TypeKind.Error)
             return;
 
-        var conversion = model.Compilation.ClassifyConversion(effectiveReturnType, converted);
-        if (conversion.Exists && conversion.IsImplicit)
+        // A conditional access lifts a non-nullable value result to Nullable<T>,
+        // so the consumer must accept the lifted type, not the bare return type.
+        var resultType = LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
+        if (resultType.TypeKind == TypeKind.Dynamic)
+        {
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type is not compatible with an invocation result context.");
+        }
+
+        var conversion = model.Compilation.ClassifyConversion(resultType, converted);
+        if (conversion.Exists && conversion.IsImplicit && !conversion.IsDynamic)
             return;
 
         throw new RefactoringException(
             ErrorCodes.ReturnTypeIncompatible,
             "New return type is not compatible with an invocation result context.");
+    }
+
+    private static bool IsVarInferredDiscardAssignment(AssignmentExpressionSyntax assignment)
+    {
+        return UnwrapParentheses(assignment).Parent is EqualsValueClauseSyntax equals &&
+               equals.Parent is VariableDeclaratorSyntax declarator &&
+               declarator.Parent is VariableDeclarationSyntax declaration &&
+               declaration.Type.IsVar;
+    }
+
+    private static ITypeSymbol LiftConditionalAccessResultType(
+        InvocationExpressionSyntax invocation,
+        ITypeSymbol returnType,
+        SemanticModel model)
+    {
+        if (invocation.Parent is not ConditionalAccessExpressionSyntax conditional ||
+            conditional.WhenNotNull != invocation)
+        {
+            return returnType;
+        }
+
+        if (!returnType.IsValueType ||
+            returnType.SpecialType == SpecialType.System_Void ||
+            returnType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+        {
+            return returnType;
+        }
+
+        var nullable = model.Compilation.GetSpecialType(SpecialType.System_Nullable_T);
+        return nullable.Construct(returnType);
     }
 
     private static ITypeSymbol SubstituteInvocationReturnType(
