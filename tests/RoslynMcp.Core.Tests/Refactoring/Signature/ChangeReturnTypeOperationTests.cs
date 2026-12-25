@@ -3362,6 +3362,79 @@ public class ChangeReturnTypeOperationTests
     }
 
     [SkippableFact]
+    public async Task ChangeReturnType_DynamicReceiverRefLikeContainingType_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public ref struct Buffer
+            {
+                public int Get() => 7;
+            }
+
+            public class Runner
+            {
+                public long Run()
+                {
+                    dynamic d = new object();
+                    return d.Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            Line = FindLine(source, "public int Get() => 7;"),
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public long Get() => 7;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicReceiverRequiredRefModifierMismatch_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get(ref int value) => value;
+
+                public int Run()
+                {
+                    dynamic d = this;
+                    return d.Get(1);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            Line = FindLine(source, "public int Get(ref int value) => value;"),
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public long Get(ref int value) => value;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
     public async Task ChangeReturnType_ConditionalDiscardAssignment_UsesOuterConversion()
     {
         const string source = """

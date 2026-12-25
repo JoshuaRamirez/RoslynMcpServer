@@ -1064,6 +1064,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 var sameNameMethods = methods
                     .Where(m => string.Equals(m.Name, method.Name, StringComparison.Ordinal) &&
                                 !m.IsStatic &&
+                                !m.ContainingType.IsRefLikeType &&
                                 m.ContainingType.TypeKind != TypeKind.Interface)
                     .ToList();
                 if (sameNameMethods.Count > 0)
@@ -1729,8 +1730,64 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             int requiredCount = method.Parameters.Count(p => !p.IsOptional && !p.IsParams);
             bool hasParams = method.Parameters.Length > 0 && method.Parameters[method.Parameters.Length - 1].IsParams;
             int maximumCount = hasParams ? int.MaxValue : method.Parameters.Length;
-            if (argumentCount >= requiredCount && argumentCount <= maximumCount)
+            if (argumentCount < requiredCount || argumentCount > maximumCount)
+                continue;
+
+            // A call without `ref`/`out` cannot bind to a parameter that
+            // requires it, and a call with one cannot bind to a by-value
+            // parameter. Named arguments already returned above.
+            if (!ArgumentModifiersMatch(method, arguments))
+                continue;
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool ArgumentModifiersMatch(
+        IMethodSymbol method,
+        SeparatedSyntaxList<ArgumentSyntax> arguments)
+    {
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            if (i >= method.Parameters.Length)
+                continue;
+
+            var parameter = method.Parameters[i];
+            var parameterRefKind = parameter.RefKind;
+            // An expanded params element is passed by value.
+            if (parameter.IsParams && parameterRefKind != RefKind.None)
+                parameterRefKind = RefKind.None;
+
+            var argumentRefKind = arguments[i].RefKindKeyword.Kind() switch
+            {
+                SyntaxKind.RefKeyword => RefKind.Ref,
+                SyntaxKind.OutKeyword => RefKind.Out,
+                SyntaxKind.InKeyword => RefKind.In,
+                _ => RefKind.None
+            };
+
+            if (parameterRefKind == RefKind.Ref)
+            {
+                if (argumentRefKind != RefKind.Ref)
+                    return false;
+            }
+            else if (parameterRefKind == RefKind.Out)
+            {
+                if (argumentRefKind != RefKind.Out)
+                    return false;
+            }
+            else if (parameterRefKind != RefKind.None)
+            {
+                // `in`/`ref readonly` accepts an omitted modifier or `in`.
+                if (argumentRefKind is RefKind.Ref or RefKind.Out)
+                    return false;
+            }
+            else if (argumentRefKind != RefKind.None)
+            {
                 return false;
+            }
         }
 
         return true;
