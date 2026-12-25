@@ -1270,6 +1270,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (IsExpressionStatementInvocation(invocation))
             return;
 
+        if (IsDeconstructionDiscard(invocation, model))
+            return;
+
         var discardAssignment = FindDiscardAssignment(invocation, model);
         if (discardAssignment != null)
         {
@@ -1324,10 +1327,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         var resultType = dynamicallyBound
             ? effectiveReturnType
             : LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
-        var conditionalAccess = invocation.Parent is ConditionalAccessExpressionSyntax conditionalCandidate &&
-                                conditionalCandidate.WhenNotNull == invocation
-            ? conditionalCandidate
-            : null;
+        var conditionalAccess = UnwrapConditionalAccess(invocation) as ConditionalAccessExpressionSyntax;
         SyntaxNode targetExpression = discardAssignment != null ? discardAssignment : invocation;
         if (discardAssignment == null &&
             conditionalAccess != null &&
@@ -1541,6 +1541,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         expression = UnwrapParentheses(expression);
 
+        if (IsDeconstructionDiscard(expression, model))
+            return true;
+
         if (expression is ExpressionSyntax forExpression &&
             expression.Parent is ForStatementSyntax forStatement &&
             (forStatement.Initializers.Contains(forExpression) ||
@@ -1570,6 +1573,53 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         }
 
         return false;
+    }
+
+    private static bool IsDeconstructionDiscard(SyntaxNode expression, SemanticModel model)
+    {
+        var target = FindDeconstructionTarget(expression);
+        if (target == null)
+            return false;
+
+        while (target is ParenthesizedExpressionSyntax parenthesized)
+            target = parenthesized.Expression;
+
+        if (target is not IdentifierNameSyntax identifier || identifier.Identifier.ValueText != "_")
+            return false;
+
+        return model.GetSymbolInfo(identifier).Symbol is null or IDiscardSymbol;
+    }
+
+    private static SyntaxNode? FindDeconstructionTarget(SyntaxNode valueNode)
+    {
+        valueNode = UnwrapParentheses(valueNode);
+        if (valueNode.Parent is not ArgumentSyntax valueArgument ||
+            valueArgument.Parent is not TupleExpressionSyntax valueTuple)
+        {
+            return null;
+        }
+
+        SyntaxNode? targetContainer = null;
+        if (valueTuple.Parent is AssignmentExpressionSyntax assignment && assignment.Right == valueTuple)
+            targetContainer = assignment.Left;
+        else if (valueTuple.Parent is ArgumentSyntax &&
+                 FindDeconstructionTarget(valueTuple) is { } outerTarget)
+            targetContainer = outerTarget;
+
+        if (targetContainer == null)
+            return null;
+
+        while (targetContainer is ParenthesizedExpressionSyntax parenthesized)
+            targetContainer = parenthesized.Expression;
+
+        if (targetContainer is not TupleExpressionSyntax targetTuple)
+            return null;
+
+        var index = valueTuple.Arguments.IndexOf(valueArgument);
+        if (index < 0 || index >= targetTuple.Arguments.Count)
+            return null;
+
+        return targetTuple.Arguments[index].Expression;
     }
 
     private static bool IsVoidDelegateLambda(LambdaExpressionSyntax lambda, SemanticModel model)

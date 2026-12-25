@@ -3362,6 +3362,82 @@ public class ChangeReturnTypeOperationTests
     }
 
     [SkippableFact]
+    public async Task ChangeReturnType_NestedConditionalAccessConsumerType_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Box
+            {
+                public static implicit operator Box(int v) => new Box();
+
+                public Box Next => this;
+
+                public Box Get() => 7;
+            }
+
+            public class Runner
+            {
+                public object Run(Box c)
+                {
+                    object x = c?.Next?.Get();
+                    return x;
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            Line = FindLine(source, "public Box Get() => 7;"),
+            NewReturnType = "int"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public int Get() => 7;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicReceiverDeconstructionDiscard_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    dynamic d = this;
+                    (_, _) = (d.Get(), 0);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public long Get() => 7;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
     public async Task ChangeReturnType_DynamicReceiverRefLikeContainingType_StillSucceeds()
     {
         const string source = """
