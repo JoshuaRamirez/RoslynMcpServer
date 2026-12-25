@@ -1271,7 +1271,15 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return;
 
         if (IsDeconstructionDiscard(invocation, model))
-            return;
+        {
+            // A tuple element must still produce a value even when its target
+            // is a discard, so a void return cannot satisfy it.
+            if (effectiveReturnType.SpecialType != SpecialType.System_Void)
+                return;
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type is not compatible with an invocation result context.");
+        }
 
         var discardAssignment = FindDiscardAssignment(invocation, model);
         if (discardAssignment != null)
@@ -1789,10 +1797,72 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (!ArgumentModifiersMatch(method, arguments))
                 continue;
 
+            // A statically typed argument that has no implicit conversion to a
+            // parameter type cannot bind that candidate even with a dynamic
+            // receiver; the runtime binder uses the same conversions.
+            if (!ArgumentConversionsPossible(method, arguments, model))
+                continue;
+
             return false;
         }
 
         return true;
+    }
+
+    private static bool ArgumentConversionsPossible(
+        IMethodSymbol method,
+        SeparatedSyntaxList<ArgumentSyntax> arguments,
+        SemanticModel model)
+    {
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            if (i >= method.Parameters.Length)
+                break;
+            var parameter = method.Parameters[i];
+            if (parameter.IsParams || parameter.RefKind != RefKind.None)
+                continue;
+
+            var from = model.GetTypeInfo(arguments[i].Expression).Type;
+            var to = parameter.Type;
+            if (from == null || to == null)
+                continue;
+            if (from.TypeKind == TypeKind.Error || from.TypeKind == TypeKind.Dynamic ||
+                to.TypeKind == TypeKind.Error || to.TypeKind == TypeKind.Dynamic)
+                continue;
+            if (from is ITypeParameterSymbol || to is ITypeParameterSymbol)
+                continue;
+            if (method.TypeParameters.Any(tp => TypeContainsTypeParameter(to, tp)))
+                continue;
+
+            var conversion = model.Compilation.ClassifyConversion(from, to);
+            if (conversion.Exists && conversion.IsImplicit)
+                continue;
+
+            // A constant expression can implicitly convert to numeric and enum
+            // types even where the general type conversion does not exist.
+            if (model.GetConstantValue(arguments[i].Expression).HasValue &&
+                (IsNumericType(to) || to.TypeKind == TypeKind.Enum))
+                continue;
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsNumericType(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable &&
+            nullable.TypeArguments.Length == 1)
+        {
+            type = nullable.TypeArguments[0];
+        }
+
+        return type.SpecialType is SpecialType.System_SByte or SpecialType.System_Byte or
+            SpecialType.System_Int16 or SpecialType.System_UInt16 or SpecialType.System_Int32 or
+            SpecialType.System_UInt32 or SpecialType.System_Int64 or SpecialType.System_UInt64 or
+            SpecialType.System_Single or SpecialType.System_Double or SpecialType.System_Decimal or
+            SpecialType.System_Char;
     }
 
     private static bool ArgumentModifiersMatch(
@@ -1883,7 +1953,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     internal static bool IsVarInferredAssignment(InvocationExpressionSyntax invocation)
     {
-        return invocation.Parent is EqualsValueClauseSyntax equals &&
+        var node = UnwrapConditionalAccess(invocation);
+        return node.Parent is EqualsValueClauseSyntax equals &&
                equals.Parent is VariableDeclaratorSyntax declarator &&
                declarator.Parent is VariableDeclarationSyntax declaration &&
                declaration.Type.IsVar;
