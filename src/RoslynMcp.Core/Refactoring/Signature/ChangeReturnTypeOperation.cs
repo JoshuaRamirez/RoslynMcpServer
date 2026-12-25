@@ -1262,7 +1262,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             newReturnType,
             invocation,
             model);
-        if (!IsDynamicallyBound(invocation, model))
+        var dynamicallyBound = IsDynamicallyBound(invocation, model);
+        if (!dynamicallyBound)
             ValidateConditionalAccessResultType(invocation, effectiveReturnType);
 
         if (IsExpressionStatementInvocation(invocation))
@@ -1312,13 +1313,18 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         // so the consumer must accept the lifted type, not the bare return type.
         // When it did lift, read the target type from the conditional access
         // itself: the invocation's converted type is still the old unlifted one.
-        var resultType = LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
+        // A dynamically bound call keeps its dynamic result through a
+        // conditional access, so the static return type is not lifted there.
+        var resultType = dynamicallyBound
+            ? effectiveReturnType
+            : LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
         var conditionalAccess = invocation.Parent is ConditionalAccessExpressionSyntax conditionalCandidate &&
                                 conditionalCandidate.WhenNotNull == invocation
             ? conditionalCandidate
             : null;
         SyntaxNode targetExpression = discardAssignment != null ? discardAssignment : invocation;
-        if (conditionalAccess != null &&
+        if (discardAssignment == null &&
+            conditionalAccess != null &&
             !SymbolEqualityComparer.Default.Equals(resultType, effectiveReturnType))
         {
             targetExpression = conditionalAccess;

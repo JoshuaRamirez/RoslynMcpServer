@@ -3208,6 +3208,78 @@ public class ChangeReturnTypeOperationTests
         Assert.Contains("object x = Get<dynamic>()", text);
     }
 
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicArgumentConditionalAccessValueResult_StillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker
+            {
+                public object Get(int x) => 7;
+
+                public void Run()
+                {
+                    dynamic arg = 1;
+                    Worker worker = this;
+                    int value = worker?.Get(arg);
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "int"
+        });
+
+        Assert.True(result.Success);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("public int Get(int x)", text);
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ConditionalDiscardAssignment_UsesOuterConversion()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Box
+            {
+                public static implicit operator Box(int v) => new Box();
+            }
+
+            public class Worker
+            {
+                public Box Get() => 7;
+
+                public void Run()
+                {
+                    Worker c = this;
+                    object x = (_ = c?.Get());
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "int"
+        });
+
+        Assert.True(result.Success);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("public int Get()", text);
+    }
+
     #endregion
 
     #region Helpers
