@@ -2441,4 +2441,252 @@ public class GetSymbolInfoOperationTests
     }
 
     #endregion
+
+    #region summary
+
+    [Fact]
+    public void Summary_DefaultsToNull()
+    {
+        Assert.Null(new GetSymbolInfoParams { SourceFile = "/tmp/x.cs" }.Summary);
+    }
+
+    [SkippableFact]
+    public async Task GetSymbolInfo_Summary_CountsMembersPerKindWithoutMembers()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(WidgetSource);
+        var operation = new GetSymbolInfoOperation(workspace.Context);
+
+        var plain = await operation.ExecuteAsync(new GetSymbolInfoParams { SourceFile = workspace.SourcePath, SymbolName = "Widget" });
+        var result = await operation.ExecuteAsync(new GetSymbolInfoParams { SourceFile = workspace.SourcePath, SymbolName = "Widget", Summary = true });
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.Data);
+        Assert.NotNull(plain.Data);
+        // The target's own details are unchanged.
+        Assert.Equal(plain.Data.Name, result.Data.Name);
+        Assert.Equal(plain.Data.FullyQualifiedName, result.Data.FullyQualifiedName);
+        Assert.Equal(plain.Data.Kind, result.Data.Kind);
+        Assert.Equal(plain.Data.Accessibility, result.Data.Accessibility);
+        Assert.Equal(plain.Data.Modifiers, result.Data.Modifiers);
+        Assert.Equal(plain.Data.BaseType, result.Data.BaseType);
+        Assert.Equal(plain.Data.Interfaces, result.Data.Interfaces);
+        Assert.Equal(plain.Data.Signature, result.Data.Signature);
+        Assert.Equal(2, result.Data.Interfaces!.Count);
+
+        Assert.NotNull(result.Data.Members);
+        Assert.Empty(result.Data.Members);
+        Assert.False(result.Data.Truncated);
+        Assert.Equal(plain.Data.TotalCount, result.Data.TotalCount);
+        Assert.Equal(7, result.Data.TotalCount);
+        Assert.NotNull(result.Data.Kinds);
+        // Most members first, ties by kind name: methods Gamma, Delta (2); Constant Limit; Event Epsilon;
+        // Field Alpha; Class Nested; Property Beta.
+        Assert.Equal(
+            new[] { ("Method", 2), ("Class", 1), ("Constant", 1), ("Event", 1), ("Field", 1), ("Property", 1) },
+            result.Data.Kinds.Select(k => (k.Kind, k.Count)).ToArray());
+        Assert.Equal(6, result.Data.KindCount);
+        Assert.Equal(result.Data.TotalCount, result.Data.Kinds.Sum(k => k.Count));
+    }
+
+    [SkippableFact]
+    public async Task GetSymbolInfo_Summary_IgnoresMaxResults()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(WidgetSource);
+        var operation = new GetSymbolInfoOperation(workspace.Context);
+
+        var capped = await operation.ExecuteAsync(new GetSymbolInfoParams { SourceFile = workspace.SourcePath, SymbolName = "Widget", MaxResults = 1 });
+        var result = await operation.ExecuteAsync(new GetSymbolInfoParams { SourceFile = workspace.SourcePath, SymbolName = "Widget", Summary = true, MaxResults = 1 });
+
+        Assert.True(capped.Data!.Truncated);
+        Assert.NotNull(result.Data);
+        Assert.Empty(result.Data.Members!);
+        Assert.Equal(7, result.Data.TotalCount);
+        Assert.False(result.Data.Truncated);
+        Assert.Equal(7, result.Data.Kinds!.Sum(k => k.Count));
+        Assert.Equal(6, result.Data.KindCount);
+    }
+
+    [SkippableFact]
+    public async Task GetSymbolInfo_Summary_StillAppliesMemberFilters()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(WidgetSource);
+        var operation = new GetSymbolInfoOperation(workspace.Context);
+
+        var methods = await operation.ExecuteAsync(new GetSymbolInfoParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Widget",
+            KindFilter = "Method",
+            Summary = true
+        });
+        var named = await operation.ExecuteAsync(new GetSymbolInfoParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Widget",
+            NameFilter = "a",
+            Summary = true
+        });
+
+        Assert.NotNull(methods.Data);
+        Assert.Equal(new[] { ("Method", 2) }, methods.Data.Kinds!.Select(k => (k.Kind, k.Count)).ToArray());
+        Assert.Equal(2, methods.Data.TotalCount);
+        Assert.Equal(1, methods.Data.KindCount);
+
+        // Names containing "a" (case-insensitive): Alpha, Beta, Gamma, Delta. Not Limit, Epsilon, Nested.
+        Assert.NotNull(named.Data);
+        Assert.Equal(
+            new[] { ("Method", 2), ("Field", 1), ("Property", 1) },
+            named.Data.Kinds!.Select(k => (k.Kind, k.Count)).ToArray());
+        Assert.Equal(4, named.Data.TotalCount);
+        Assert.Equal(named.Data.TotalCount, named.Data.Kinds!.Sum(k => k.Count));
+
+        await using var gadget = await TempWorkspace.CreateAsync(GadgetSource);
+        var gadgetOperation = new GetSymbolInfoOperation(gadget.Context);
+        var priv = await gadgetOperation.ExecuteAsync(new GetSymbolInfoParams
+        {
+            SourceFile = gadget.SourcePath,
+            SymbolName = "Gadget",
+            AccessibilityFilter = "private",
+            Summary = true
+        });
+        var plainPriv = await gadgetOperation.ExecuteAsync(new GetSymbolInfoParams
+        {
+            SourceFile = gadget.SourcePath,
+            SymbolName = "Gadget",
+            AccessibilityFilter = "private"
+        });
+
+        // private: privateField, implicitField, ImplicitMethod, ImplicitNested.
+        Assert.NotNull(priv.Data);
+        Assert.Equal(plainPriv.Data!.TotalCount, priv.Data.TotalCount);
+        Assert.Equal(4, priv.Data.TotalCount);
+        Assert.Equal(
+            new[] { ("Field", 2), ("Class", 1), ("Method", 1) },
+            priv.Data.Kinds!.Select(k => (k.Kind, k.Count)).ToArray());
+        Assert.Equal(priv.Data.TotalCount, priv.Data.Kinds!.Sum(k => k.Count));
+    }
+
+    [SkippableFact]
+    public async Task GetSymbolInfo_Summary_StaticFilterStillApplies()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(StaticMixSource);
+        var operation = new GetSymbolInfoOperation(workspace.Context);
+
+        var stat = await operation.ExecuteAsync(new GetSymbolInfoParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Mixer",
+            StaticFilter = true,
+            Summary = true
+        });
+        var plain = await operation.ExecuteAsync(new GetSymbolInfoParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Mixer",
+            StaticFilter = true
+        });
+
+        // static: Limit (const), Counter, Name, Create, Changed, Helpers.
+        Assert.NotNull(stat.Data);
+        Assert.Equal(plain.Data!.TotalCount, stat.Data.TotalCount);
+        Assert.Equal(plain.Data.Members!.Count, stat.Data.TotalCount);
+        Assert.Equal(stat.Data.TotalCount, stat.Data.Kinds!.Sum(k => k.Count));
+        Assert.Equal(6, stat.Data.TotalCount);
+        Assert.Empty(stat.Data.Members!);
+    }
+
+    [SkippableFact]
+    public async Task GetSymbolInfo_Summary_NoMatch_GivesEmptyKinds()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(WidgetSource);
+        var operation = new GetSymbolInfoOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new GetSymbolInfoParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Widget",
+            NameFilter = "NoSuchName",
+            Summary = true
+        });
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.Data);
+        Assert.Empty(result.Data.Members!);
+        Assert.Equal(0, result.Data.TotalCount);
+        Assert.False(result.Data.Truncated);
+        Assert.NotNull(result.Data.Kinds);
+        Assert.Empty(result.Data.Kinds);
+        Assert.Equal(0, result.Data.KindCount);
+    }
+
+    [SkippableFact]
+    public async Task GetSymbolInfo_Summary_NonTypeSymbol_GivesEmptyKindsAndNullTotalCount()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(WidgetSource);
+        var operation = new GetSymbolInfoOperation(workspace.Context);
+
+        var plain = await operation.ExecuteAsync(new GetSymbolInfoParams { SourceFile = workspace.SourcePath, SymbolName = "Delta" });
+        var result = await operation.ExecuteAsync(new GetSymbolInfoParams
+        {
+            SourceFile = workspace.SourcePath,
+            SymbolName = "Delta",
+            KindFilter = "Field",
+            Summary = true
+        });
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.Data);
+        Assert.Equal("Delta", result.Data.Name);
+        Assert.Null(plain.Data!.Members);
+        Assert.NotNull(result.Data.Members);
+        Assert.Empty(result.Data.Members);
+        Assert.Null(result.Data.TotalCount);
+        Assert.False(result.Data.Truncated);
+        Assert.Equal(plain.Data.Parameters!.Count, result.Data.Parameters!.Count);
+        Assert.Equal(3, result.Data.Parameters.Count);
+        Assert.Equal(plain.Data.ReturnType, result.Data.ReturnType);
+        Assert.NotNull(result.Data.Kinds);
+        Assert.Empty(result.Data.Kinds);
+        Assert.Equal(0, result.Data.KindCount);
+    }
+
+    [SkippableFact]
+    public async Task GetSymbolInfo_SummaryOmittedOrFalse_LeavesResultUnchanged()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(WidgetSource);
+        var operation = new GetSymbolInfoOperation(workspace.Context);
+
+        var omitted = await operation.ExecuteAsync(new GetSymbolInfoParams { SourceFile = workspace.SourcePath, SymbolName = "Widget", MaxResults = 2 });
+        var off = await operation.ExecuteAsync(new GetSymbolInfoParams { SourceFile = workspace.SourcePath, SymbolName = "Widget", MaxResults = 2, Summary = false });
+
+        foreach (var result in new[] { omitted, off })
+        {
+            Assert.NotNull(result.Data);
+            Assert.Equal(2, result.Data.Members!.Count);
+            Assert.Equal(7, result.Data.TotalCount);
+            Assert.True(result.Data.Truncated);
+            Assert.Null(result.Data.Kinds);
+            Assert.Null(result.Data.KindCount);
+
+            var json = System.Text.Json.JsonSerializer.Serialize(result.Data);
+            Assert.DoesNotContain("\"Kinds\"", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"KindCount\"", json, StringComparison.Ordinal);
+        }
+
+        var method = await operation.ExecuteAsync(new GetSymbolInfoParams { SourceFile = workspace.SourcePath, SymbolName = "Delta" });
+        Assert.Null(method.Data!.Members);
+        Assert.Null(method.Data.Kinds);
+
+        var summary = await operation.ExecuteAsync(new GetSymbolInfoParams { SourceFile = workspace.SourcePath, SymbolName = "Widget", Summary = true });
+        var summaryJson = System.Text.Json.JsonSerializer.Serialize(summary.Data);
+        Assert.Contains("\"Kinds\"", summaryJson, StringComparison.Ordinal);
+        Assert.Contains("\"KindCount\"", summaryJson, StringComparison.Ordinal);
+        // Members are signature strings with no line, so kind entries carry kind and count only.
+        var kindsJson = System.Text.Json.JsonSerializer.Serialize(summary.Data!.Kinds);
+        Assert.DoesNotContain("Line", kindsJson, StringComparison.Ordinal);
+        Assert.Contains("\"Kind\":", kindsJson, StringComparison.Ordinal);
+    }
+
+    #endregion
+
 }

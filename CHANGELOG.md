@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-26
+
+`get_symbol_info` can count a type's members per kind instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `get_symbol_info` takes `summary` (CLI `get-symbol-info --summary`, default `false`) (#3725). With `summary: true` the target symbol's own details (kind, modifiers, hierarchy, parameters, return type, XML docs, interfaces) are unchanged, and the result has no member list (`Members` is empty). Instead, `kinds` has one entry per member kind present in the filtered `Members`: `kind` (the `SymbolKind` name that `kindFilter` uses, e.g. `Method`, `Property`, `Field`, `Constant`, `Event`, `Class`) and `count` (members of that kind). `Members` holds signature strings with no kind or line, so a kind entry has no line. Entries are sorted most members first, ties by kind name (ordinal). `kindCount` is the number of kinds. The counts cover every member that passes the member filters (the same members `totalCount` counts), so the kind counts add up to `totalCount`, and `totalCount` is unchanged. `maxResults` does not apply, so `truncated` is `false`. Every member filter (`kindFilter`, `accessibilityFilter`, `nameFilter`, `namespaceFilter`, `staticFilter`, `abstractFilter`, `sealedFilter`) still applies, with the same rules, and still only to a type's `Members`. Filters with no matching members give empty `kinds`, `kindCount: 0` and `totalCount: 0`. A non-type symbol gives empty `Members`, empty `kinds`, `kindCount: 0`, and `totalCount` stays null. A non-boolean `summary` is rejected with `INTERNAL_ERROR`. Without `summary`, or with `false`, the result is unchanged and the new fields are left out of the JSON. Use it to see what a large type declares (how many methods, properties or fields) before pulling the member list or narrowing it with `kindFilter` / `nameFilter`.
+
+
 ## [0.28.0] - 2026-12-23
 
 `get_document_outline` can count the declarations in a file per kind instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.

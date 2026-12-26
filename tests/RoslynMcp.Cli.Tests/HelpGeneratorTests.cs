@@ -3003,4 +3003,18 @@ public class HelpGeneratorTests
         Assert.Contains("--summary", help[optionalIdx..]);
     }
 
+    [Fact]
+    public void GenerateToolHelp_GetSymbolInfo_ShowsSummary()
+    {
+        var registry = ToolRegistry.BuildDefault();
+        var tool = registry.GetTool("get-symbol-info")!;
+        var help = HelpGenerator.GenerateToolHelp(tool);
+
+        Assert.Contains("summary (optional boolean, --summary", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("kindCount", tool.Description, StringComparison.Ordinal);
+
+        var optionalIdx = help.IndexOf("OPTIONAL:");
+        Assert.True(optionalIdx >= 0, "OPTIONAL section should exist");
+        Assert.Contains("--summary", help[optionalIdx..]);
+    }
 }
