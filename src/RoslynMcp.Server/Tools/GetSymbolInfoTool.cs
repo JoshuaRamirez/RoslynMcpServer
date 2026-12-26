@@ -33,7 +33,7 @@ public sealed class GetSymbolInfoTool : IToolHandler
     public string Name => "get_symbol_info";
 
     /// <inheritdoc />
-    public string Description => "Details of a C# symbol: kind, modifiers, type hierarchy, members, parameters, return type and XML docs; metadata types work too. The filters and maxResults apply only to a type's Members (never the target itself, Interfaces or Parameters), judge each member's own symbol, combine with AND and apply before maxResults. Members never include operators, constructors, indexers, accessors or explicit interface implementations.";
+    public string Description => "Details of a C# symbol: kind, modifiers, type hierarchy, members, parameters, return type and XML docs; metadata types work too. The filters and maxResults apply only to a type's Members (never the target itself, Interfaces or Parameters), judge each member's own symbol, combine with AND and apply before maxResults. Members never include operators, constructors, indexers, accessors or explicit interface implementations. summary returns per-kind member counts (kinds, kindCount) instead of the member list and ignores maxResults.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -54,7 +54,8 @@ public sealed class GetSymbolInfoTool : IToolHandler
             namespaceFilter = NamespaceFilter,
             staticFilter = StaticFilter,
             abstractFilter = AbstractFilter,
-            sealedFilter = SealedFilter
+            sealedFilter = SealedFilter,
+            summary = Bool(false, "Counts of a type's members per kind over the whole filtered Members list, no member signatures; maxResults does not apply")
         },
         additionalProperties = false
     };
@@ -87,7 +88,8 @@ public sealed class GetSymbolInfoTool : IToolHandler
                 NamespaceFilter = args.NamespaceFilter,
                 StaticFilter = args.StaticFilter,
                 AbstractFilter = args.AbstractFilter,
-                SealedFilter = args.SealedFilter
+                SealedFilter = args.SealedFilter,
+                Summary = args.Summary
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -126,5 +128,6 @@ public sealed class GetSymbolInfoTool : IToolHandler
         public bool? StaticFilter { get; init; }
         public bool? AbstractFilter { get; init; }
         public bool? SealedFilter { get; init; }
+        public bool? Summary { get; init; }
     }
 }

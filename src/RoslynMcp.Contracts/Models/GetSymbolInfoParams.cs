@@ -182,4 +182,16 @@ public sealed class GetSymbolInfoParams
     /// true, and a value other than true/false (case-insensitive) is rejected. Omitted = no sealed filter.
     /// </summary>
     public bool? SealedFilter { get; init; }
+
+    /// <summary>
+    /// When <c>true</c>, return member counts per kind instead of the member list: <c>Members</c> is empty,
+    /// <c>Kinds</c> has one entry per member kind present in the filtered <c>Members</c> (kind and count) and
+    /// <c>KindCount</c> is the number of kinds. The counts cover every member that passes the member filters,
+    /// the same members <c>TotalCount</c> counts, so they add up to <c>TotalCount</c>. <c>MaxResults</c> does not
+    /// apply, so <c>Truncated</c> is <c>false</c>. The target symbol's own details are unchanged. A non-type
+    /// symbol gives empty <c>Members</c>, empty <c>Kinds</c>, <c>KindCount</c> 0 and <c>TotalCount</c> null.
+    /// Omit or <c>false</c> for the usual member list. A non-boolean value is rejected with
+    /// <c>INTERNAL_ERROR</c>. CLI: bare <c>--summary</c> = <c>true</c>.
+    /// </summary>
+    public bool? Summary { get; init; }
 }

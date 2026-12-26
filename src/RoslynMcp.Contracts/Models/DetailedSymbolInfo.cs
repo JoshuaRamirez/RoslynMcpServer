@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using RoslynMcp.Contracts.Enums;
 
 namespace RoslynMcp.Contracts.Models;
@@ -69,6 +71,21 @@ public sealed class DetailedSymbolInfo
     public bool Truncated { get; init; }
 
     /// <summary>
+    /// Set only when <see cref="GetSymbolInfoParams.Summary"/> is <c>true</c>: one entry per member kind
+    /// over every member that passes the member filters, most members first (ties by kind name, ordinal).
+    /// Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<SymbolInfoKindSummary>? Kinds { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="GetSymbolInfoParams.Summary"/> is <c>true</c>: number of distinct kinds in
+    /// <see cref="Kinds"/>. Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? KindCount { get; init; }
+
+    /// <summary>
     /// Display signature (e.g., method signature with parameters).
     /// </summary>
     public string? Signature { get; init; }
@@ -118,4 +135,23 @@ public sealed class ParameterInfo
     /// Default value as string (null if none).
     /// </summary>
     public string? DefaultValue { get; init; }
+}
+
+/// <summary>
+/// Count of the members of one kind (get_symbol_info with summary). Members are signature strings with no
+/// kind or line, so a kind entry carries no line.
+/// </summary>
+public sealed class SymbolInfoKindSummary
+{
+    /// <summary>
+    /// Member kind, the <see cref="RoslynMcp.Contracts.Enums.SymbolKind"/> name that <c>kindFilter</c> uses and that the target's own
+    /// <see cref="DetailedSymbolInfo.Kind"/> reports (Method, Property, Field, Constant, Event, Class,
+    /// Record, Struct, Interface, Enum, Delegate, ...).
+    /// </summary>
+    public required string Kind { get; init; }
+
+    /// <summary>
+    /// Number of filtered members of this kind.
+    /// </summary>
+    public required int Count { get; init; }
 }
