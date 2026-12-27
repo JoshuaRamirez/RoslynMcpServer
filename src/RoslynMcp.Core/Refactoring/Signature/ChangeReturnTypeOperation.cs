@@ -1319,16 +1319,39 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 "New return type is not compatible with an invocation result context.");
         }
 
-        // A resource declaration (`using var` / `await using var` / `using (...)`)
+                // A resource declaration (`using var` / `await using var` / `using (...)`) 
         // keeps its disposal requirement even when the local's type is inferred,
-        // so it is not covered by the unconditional inference allowance.
-        if (discardAssignment == null && IsVarInferredAssignment(invocation) &&
-            !IsVarInferredResourceDeclaration(invocation))
-            return;
-        if (discardAssignment != null &&
-            IsVarInferredDiscardAssignment(discardAssignment) &&
-            !IsResourceDeclaration(discardAssignment))
-            return;
+        // so it is not covered by the unconditional inference allowance. The
+        // inferred local is re-typed to the new return type, so validate the new
+        // type's disposal contract instead of converting it back to the old type.
+        var resourceKind = ResourceDeclarationKind.None;
+        if (discardAssignment == null && IsVarInferredAssignment(invocation))
+        {
+            resourceKind = GetResourceDeclarationKind(UnwrapConditionalAccess(invocation));
+            if (resourceKind == ResourceDeclarationKind.None)
+                return;
+        }
+        else if (discardAssignment != null &&
+                 IsVarInferredDiscardAssignment(discardAssignment))
+        {
+            resourceKind = GetResourceDeclarationKind(UnwrapParentheses(discardAssignment));
+            if (resourceKind == ResourceDeclarationKind.None)
+                return;
+        }
+
+        if (resourceKind != ResourceDeclarationKind.None)
+        {
+            if (IsDisposableResource(
+                    effectiveReturnType,
+                    resourceKind == ResourceDeclarationKind.AwaitUsing,
+                    invocation,
+                    model))
+                return;
+
+            throw new RefactoringException(
+                ErrorCodes.ReturnTypeIncompatible,
+                "New return type is not compatible with an invocation result context.");
+        }
 
         // A conditional access lifts a non-nullable value result to Nullable<T>,
         // so the consumer must accept the lifted type, not the bare return type.
@@ -1385,40 +1408,146 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                declaration.Type.IsVar;
     }
 
-    private static bool IsResourceDeclaration(AssignmentExpressionSyntax assignment)
+    private enum ResourceDeclarationKind
     {
-        if (UnwrapParentheses(assignment).Parent is not EqualsValueClauseSyntax equals ||
+        None,
+        Using,
+        AwaitUsing
+    }
+
+    private static ResourceDeclarationKind GetResourceDeclarationKind(SyntaxNode expression)
+    {
+        if (UnwrapParentheses(expression).Parent is not EqualsValueClauseSyntax equals ||
             equals.Parent is not VariableDeclaratorSyntax declarator ||
             declarator.Parent is not VariableDeclarationSyntax declaration)
         {
-            return false;
+            return ResourceDeclarationKind.None;
         }
 
         return declaration.Parent switch
         {
-            LocalDeclarationStatementSyntax local =>
-                local.UsingKeyword.IsKind(SyntaxKind.UsingKeyword),
-            UsingStatementSyntax usingStatement => usingStatement.Declaration == declaration,
-            _ => false
+            LocalDeclarationStatementSyntax local when
+                local.UsingKeyword.IsKind(SyntaxKind.UsingKeyword) =>
+                local.AwaitKeyword.IsKind(SyntaxKind.AwaitKeyword)
+                    ? ResourceDeclarationKind.AwaitUsing
+                    : ResourceDeclarationKind.Using,
+            UsingStatementSyntax usingStatement when usingStatement.Declaration == declaration =>
+                usingStatement.AwaitKeyword.IsKind(SyntaxKind.AwaitKeyword)
+                    ? ResourceDeclarationKind.AwaitUsing
+                    : ResourceDeclarationKind.Using,
+            _ => ResourceDeclarationKind.None
         };
     }
 
-    private static bool IsVarInferredResourceDeclaration(InvocationExpressionSyntax invocation)
+    private static bool IsDisposableResource(
+        ITypeSymbol type,
+        bool isAsync,
+        SyntaxNode site,
+        SemanticModel model)
     {
-        if (UnwrapConditionalAccess(invocation).Parent is not EqualsValueClauseSyntax equals ||
-            equals.Parent is not VariableDeclaratorSyntax declarator ||
-            declarator.Parent is not VariableDeclarationSyntax declaration)
+        if (type.TypeKind is TypeKind.Dynamic or TypeKind.Error)
+            return true;
+
+        var compilation = model.Compilation;
+        var disposableType = compilation.GetTypeByMetadataName(
+            isAsync ? "System.IAsyncDisposable" : "System.IDisposable");
+        if (disposableType != null)
         {
-            return false;
+            var conversion = compilation.ClassifyConversion(type, disposableType);
+            if (conversion.Exists && conversion.IsImplicit)
+                return true;
         }
 
-        return declaration.Parent switch
+        var enclosing = model.GetEnclosingSymbol(site.SpanStart);
+        var withinType = enclosing as INamedTypeSymbol ?? enclosing?.ContainingType;
+        var methodName = isAsync ? "DisposeAsync" : "Dispose";
+
+        foreach (var method in FindParameterlessMethods(type, methodName))
         {
-            LocalDeclarationStatementSyntax local =>
-                local.UsingKeyword.IsKind(SyntaxKind.UsingKeyword),
-            UsingStatementSyntax usingStatement => usingStatement.Declaration == declaration,
-            _ => false
-        };
+            if (method.IsStatic || method.Parameters.Length != 0)
+                continue;
+            if (!IsAccessibleWithin(method, withinType, compilation))
+                continue;
+
+            if (isAsync)
+            {
+                if (IsAwaitableType(method.ReturnType, withinType, compilation))
+                    return true;
+            }
+            else if (method.ReturnsVoid)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<IMethodSymbol> FindParameterlessMethods(ITypeSymbol type, string name)
+    {
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            foreach (var member in current.GetMembers(name))
+            {
+                if (member is IMethodSymbol method)
+                    yield return method;
+            }
+        }
+    }
+
+    private static bool IsAccessibleWithin(
+        ISymbol symbol,
+        INamedTypeSymbol? withinType,
+        Compilation compilation)
+    {
+        if (withinType != null)
+            return IsAccessibleFromType(symbol, withinType, compilation);
+
+        return symbol.DeclaredAccessibility is Accessibility.Public or
+            Accessibility.Internal or Accessibility.ProtectedOrInternal;
+    }
+
+    private static bool IsAwaitableType(
+        ITypeSymbol type,
+        INamedTypeSymbol? withinType,
+        Compilation compilation)
+    {
+        if (type.TypeKind is TypeKind.Dynamic or TypeKind.Error)
+            return true;
+
+        var getAwaiter = FindParameterlessMethods(type, "GetAwaiter")
+            .FirstOrDefault(method =>
+                !method.IsStatic &&
+                method.Parameters.Length == 0 &&
+                IsAccessibleWithin(method, withinType, compilation));
+        if (getAwaiter == null)
+            return false;
+
+        var awaiterType = getAwaiter.ReturnType;
+        if (awaiterType.TypeKind is TypeKind.Dynamic or TypeKind.Error)
+            return true;
+
+        var notifyCompletion = compilation.GetTypeByMetadataName(
+            "System.Runtime.CompilerServices.INotifyCompletion");
+        if (notifyCompletion != null)
+        {
+            var conversion = compilation.ClassifyConversion(awaiterType, notifyCompletion);
+            if (!conversion.Exists || !conversion.IsImplicit)
+                return false;
+        }
+
+        var hasIsCompleted = awaiterType.GetMembers("IsCompleted")
+            .OfType<IPropertySymbol>()
+            .Any(property =>
+                !property.IsStatic &&
+                IsAccessibleWithin(property, withinType, compilation));
+        var hasGetResult = FindParameterlessMethods(awaiterType, "GetResult")
+            .Any(method =>
+                !method.IsStatic &&
+                method.Parameters.Length == 0 &&
+                IsAccessibleWithin(method, withinType, compilation));
+
+        return hasIsCompleted && hasGetResult;
     }
 
     private static bool IsTupleElementCompatible(ITypeSymbol type)
@@ -1437,17 +1566,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return false;
         }
 
+        // Only the tuple element itself must be admissible as a ValueTuple
+        // type argument. Nested type arguments of an ordinary type (for
+        // example `Holder<Span<int>>` where `Holder<T>` allows ref structs)
+        // are legal in a ValueTuple element and are not checked recursively.
         if (type is ITypeParameterSymbol typeParameter && typeParameter.AllowsRefLikeType)
             return false;
-
-        if (type is INamedTypeSymbol named)
-        {
-            foreach (var typeArgument in named.TypeArguments)
-            {
-                if (!IsTupleElementCompatible(typeArgument))
-                    return false;
-            }
-        }
 
         return true;
     }
@@ -1857,21 +1981,21 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     /// treated as applicable to stay conservative.
     /// </summary>
     private static bool IsAccessibleFromType(
-        IMethodSymbol method,
+        ISymbol symbol,
         INamedTypeSymbol withinType,
         Compilation compilation)
     {
         try
         {
-            return compilation.IsSymbolAccessibleWithin(method, withinType);
+            return compilation.IsSymbolAccessibleWithin(symbol, withinType);
         }
         catch (ArgumentException)
         {
             // The method symbol can come from a linked compilation; fall back
             // to its declaration visibility rather than failing the operation.
-            return method.DeclaredAccessibility == Accessibility.Public ||
-                   method.DeclaredAccessibility == Accessibility.Internal ||
-                   method.DeclaredAccessibility == Accessibility.ProtectedOrInternal;
+            return symbol.DeclaredAccessibility == Accessibility.Public ||
+                   symbol.DeclaredAccessibility == Accessibility.Internal ||
+                   symbol.DeclaredAccessibility == Accessibility.ProtectedOrInternal;
         }
     }
 
@@ -1970,35 +2094,18 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (method.TypeParameters.Any(tp => TypeContainsTypeParameter(to, tp)))
                 continue;
 
-            var conversion = model.Compilation.ClassifyConversion(from, to);
+            // Classify the conversion from the expression itself so implicit
+            // constant expression conversions (source type, value range and
+            // enum zero) are checked exactly, rather than assuming every
+            // constant can convert to every numeric or enum type.
+            var conversion = model.ClassifyConversion(arguments[i].Expression, to);
             if (conversion.Exists && conversion.IsImplicit)
-                continue;
-
-            // A constant expression can implicitly convert to numeric and enum
-            // types even where the general type conversion does not exist.
-            if (model.GetConstantValue(arguments[i].Expression).HasValue &&
-                (IsNumericType(to) || to.TypeKind == TypeKind.Enum))
                 continue;
 
             return false;
         }
 
         return true;
-    }
-
-    private static bool IsNumericType(ITypeSymbol type)
-    {
-        if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable &&
-            nullable.TypeArguments.Length == 1)
-        {
-            type = nullable.TypeArguments[0];
-        }
-
-        return type.SpecialType is SpecialType.System_SByte or SpecialType.System_Byte or
-            SpecialType.System_Int16 or SpecialType.System_UInt16 or SpecialType.System_Int32 or
-            SpecialType.System_UInt32 or SpecialType.System_Int64 or SpecialType.System_UInt64 or
-            SpecialType.System_Single or SpecialType.System_Double or SpecialType.System_Decimal or
-            SpecialType.System_Char;
     }
 
     private static bool ArgumentModifiersMatch(
