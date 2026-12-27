@@ -1273,8 +1273,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (IsDeconstructionDiscard(invocation, model))
         {
             // A tuple element must still produce a value even when its target
-            // is a discard, so a void return cannot satisfy it.
-            if (effectiveReturnType.SpecialType != SpecialType.System_Void)
+            // is a discard, so a void return cannot satisfy it, and the new
+            // return type must be admissible as a ValueTuple type argument
+            // (ref-like types such as Span<T>, pointers and void are not).
+            if (effectiveReturnType.SpecialType != SpecialType.System_Void &&
+                IsTupleElementCompatible(effectiveReturnType))
                 return;
             throw new RefactoringException(
                 ErrorCodes.ReturnTypeIncompatible,
@@ -1316,11 +1319,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 "New return type is not compatible with an invocation result context.");
         }
 
-        if (discardAssignment == null && IsVarInferredAssignment(invocation))
+        // A resource declaration (`using var` / `await using var` / `using (...)`)
+        // keeps its disposal requirement even when the local's type is inferred,
+        // so it is not covered by the unconditional inference allowance.
+        if (discardAssignment == null && IsVarInferredAssignment(invocation) &&
+            !IsVarInferredResourceDeclaration(invocation))
             return;
-        // A resource declaration (`using var` / `await using var`) keeps its
-        // disposal requirement even when the local's type is inferred, so it is
-        // not covered by the unconditional inference allowance.
         if (discardAssignment != null &&
             IsVarInferredDiscardAssignment(discardAssignment) &&
             !IsResourceDeclaration(discardAssignment))
@@ -1397,6 +1401,55 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             UsingStatementSyntax usingStatement => usingStatement.Declaration == declaration,
             _ => false
         };
+    }
+
+    private static bool IsVarInferredResourceDeclaration(InvocationExpressionSyntax invocation)
+    {
+        if (UnwrapConditionalAccess(invocation).Parent is not EqualsValueClauseSyntax equals ||
+            equals.Parent is not VariableDeclaratorSyntax declarator ||
+            declarator.Parent is not VariableDeclarationSyntax declaration)
+        {
+            return false;
+        }
+
+        return declaration.Parent switch
+        {
+            LocalDeclarationStatementSyntax local =>
+                local.UsingKeyword.IsKind(SyntaxKind.UsingKeyword),
+            UsingStatementSyntax usingStatement => usingStatement.Declaration == declaration,
+            _ => false
+        };
+    }
+
+    private static bool IsTupleElementCompatible(ITypeSymbol type)
+    {
+        if (type.SpecialType is SpecialType.System_Void
+            or SpecialType.System_TypedReference
+            or SpecialType.System_ArgIterator
+            or SpecialType.System_RuntimeArgumentHandle)
+        {
+            return false;
+        }
+
+        if (type.IsRefLikeType ||
+            type.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer)
+        {
+            return false;
+        }
+
+        if (type is ITypeParameterSymbol typeParameter && typeParameter.AllowsRefLikeType)
+            return false;
+
+        if (type is INamedTypeSymbol named)
+        {
+            foreach (var typeArgument in named.TypeArguments)
+            {
+                if (!IsTupleElementCompatible(typeArgument))
+                    return false;
+            }
+        }
+
+        return true;
     }
 
     private static ITypeSymbol LiftConditionalAccessResultType(
@@ -1564,23 +1617,26 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return IsVoidDelegateLambda(lambda, model);
 
         if (expression.Parent is ArrowExpressionClauseSyntax arrow)
-        {
-            if (arrow.Parent is ConstructorDeclarationSyntax or DestructorDeclarationSyntax)
-                return true;
-
-            ISymbol? symbol = arrow.Parent switch
-            {
-                MethodDeclarationSyntax method => model.GetDeclaredSymbol(method),
-                LocalFunctionStatementSyntax localFunction => model.GetDeclaredSymbol(localFunction),
-                AccessorDeclarationSyntax accessor => model.GetDeclaredSymbol(accessor),
-                _ => null
-            };
-            return symbol is IMethodSymbol methodSymbol &&
-                   (methodSymbol.ReturnsVoid ||
-                    (methodSymbol.IsAsync && IsNonGenericTaskLike(methodSymbol.ReturnType)));
-        }
+            return IsDiscardedArrowContext(arrow, model);
 
         return false;
+    }
+
+    private static bool IsDiscardedArrowContext(ArrowExpressionClauseSyntax arrow, SemanticModel model)
+    {
+        if (arrow.Parent is ConstructorDeclarationSyntax or DestructorDeclarationSyntax)
+            return true;
+
+        ISymbol? symbol = arrow.Parent switch
+        {
+            MethodDeclarationSyntax method => model.GetDeclaredSymbol(method),
+            LocalFunctionStatementSyntax localFunction => model.GetDeclaredSymbol(localFunction),
+            AccessorDeclarationSyntax accessor => model.GetDeclaredSymbol(accessor),
+            _ => null
+        };
+        return symbol is IMethodSymbol methodSymbol &&
+               (methodSymbol.ReturnsVoid ||
+                (methodSymbol.IsAsync && IsNonGenericTaskLike(methodSymbol.ReturnType)));
     }
 
     private static bool IsDeconstructionDiscard(SyntaxNode expression, SemanticModel model)
@@ -1595,7 +1651,87 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (target is not IdentifierNameSyntax identifier || identifier.Identifier.ValueText != "_")
             return false;
 
-        return model.GetSymbolInfo(identifier).Symbol is null or IDiscardSymbol;
+        if (model.GetSymbolInfo(identifier).Symbol is not (null or IDiscardSymbol))
+            return false;
+
+        // Only bypass result-context validation when the deconstruction
+        // assignment's own result is discarded or its type is inferred from
+        // the result. When it is consumed (`(int, int) pair = ((_, _) = (Get(), 0));`)
+        // the tuple element type is fixed by the consumer.
+        var assignment = FindEnclosingDeconstructionAssignment(expression);
+        return assignment != null && IsDeconstructionAssignmentResultDiscarded(assignment, model);
+    }
+
+    private static AssignmentExpressionSyntax? FindEnclosingDeconstructionAssignment(SyntaxNode valueNode)
+    {
+        valueNode = UnwrapParentheses(valueNode);
+        if (valueNode.Parent is not ArgumentSyntax valueArgument ||
+            valueArgument.Parent is not TupleExpressionSyntax valueTuple)
+        {
+            return null;
+        }
+
+        if (valueTuple.Parent is AssignmentExpressionSyntax assignment && assignment.Right == valueTuple)
+            return assignment;
+
+        if (valueTuple.Parent is ArgumentSyntax)
+            return FindEnclosingDeconstructionAssignment(valueTuple);
+
+        return null;
+    }
+
+    private static bool IsDeconstructionAssignmentResultDiscarded(
+        AssignmentExpressionSyntax assignment,
+        SemanticModel model)
+    {
+        SyntaxNode node = assignment;
+        while (true)
+        {
+            node = UnwrapParentheses(node);
+            if (node.Parent is ExpressionStatementSyntax)
+                return true;
+
+            if (node is ExpressionSyntax forExpression &&
+                node.Parent is ForStatementSyntax forStatement &&
+                (forStatement.Initializers.Contains(forExpression) ||
+                 forStatement.Incrementors.Contains(forExpression)))
+            {
+                return true;
+            }
+
+            if (node.Parent is LambdaExpressionSyntax lambda)
+                return IsVoidDelegateLambda(lambda, model);
+
+            if (node.Parent is ArrowExpressionClauseSyntax arrow)
+                return IsDiscardedArrowContext(arrow, model);
+
+            if (node.Parent is AssignmentExpressionSyntax outer &&
+                outer.Right != null &&
+                UnwrapParentheses(outer.Right) == node)
+            {
+                // `_ = ((_, _) = (Get(), 0));` discards the tuple, but
+                // `x = ((_, _) = (Get(), 0));` is constrained by `x`.
+                if (outer.Left is IdentifierNameSyntax outerIdentifier &&
+                    outerIdentifier.Identifier.ValueText == "_" &&
+                    model.GetSymbolInfo(outerIdentifier).Symbol is null or IDiscardSymbol)
+                {
+                    node = outer;
+                    continue;
+                }
+
+                return false;
+            }
+
+            if (node.Parent is EqualsValueClauseSyntax equals &&
+                equals.Parent is VariableDeclaratorSyntax declarator &&
+                declarator.Parent is VariableDeclarationSyntax declaration)
+            {
+                // `var x = ((_, _) = (Get(), 0));` infers the type from the result.
+                return declaration.Type.IsVar;
+            }
+
+            return false;
+        }
     }
 
     private static SyntaxNode? FindDeconstructionTarget(SyntaxNode valueNode)
