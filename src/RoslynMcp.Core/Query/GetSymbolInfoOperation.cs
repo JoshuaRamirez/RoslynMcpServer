@@ -59,7 +59,8 @@ public sealed class GetSymbolInfoOperation : QueryOperationBase<GetSymbolInfoPar
         var compilation = await resolved.Document.Project.GetCompilationAsync(cancellationToken);
         var info = BuildDetailedInfo(
             symbol, compilation, @params.MaxResults, @params.KindFilter, @params.AccessibilityFilter,
-            @params.NameFilter, @params.NamespaceFilter, @params.StaticFilter, @params.AbstractFilter, @params.SealedFilter);
+            @params.NameFilter, @params.NamespaceFilter, @params.StaticFilter, @params.AbstractFilter, @params.SealedFilter,
+            @params.Summary);
 
         return QueryResult<DetailedSymbolInfo>.Succeeded(operationId, info);
     }
@@ -74,7 +75,8 @@ public sealed class GetSymbolInfoOperation : QueryOperationBase<GetSymbolInfoPar
         string? namespaceFilter,
         bool? staticFilter,
         bool? abstractFilter,
-        bool? sealedFilter)
+        bool? sealedFilter,
+        bool? summary)
     {
         var modifiers = GetModifiers(symbol);
         var location = GetLocation(symbol);
@@ -102,6 +104,7 @@ public sealed class GetSymbolInfoOperation : QueryOperationBase<GetSymbolInfoPar
         IReadOnlyList<string>? members = null;
         int? totalCount = null;
         var truncated = false;
+        List<ISymbol>? filteredMembers = null;
         string? returnType = null;
         IReadOnlyList<Contracts.Models.ParameterInfo>? parameters = null;
 
@@ -121,7 +124,8 @@ public sealed class GetSymbolInfoOperation : QueryOperationBase<GetSymbolInfoPar
                 .Where(m => !m.IsImplicitlyDeclared && m.CanBeReferencedByName)
                 .Where(memberFilter.Matches);
 
-            var allMembers = memberSymbols
+            filteredMembers = memberSymbols.ToList();
+            var allMembers = filteredMembers
                 .Select(m => m.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat))
                 .ToList();
 
@@ -162,6 +166,20 @@ public sealed class GetSymbolInfoOperation : QueryOperationBase<GetSymbolInfoPar
             returnType = field.Type.ToDisplayString();
         }
 
+        // Summary mode: count every filtered member per member kind instead of listing members.
+        // maxResults does not apply, so truncated is false. TotalCount is unchanged (the filtered member
+        // count for a type, null for a non-type symbol). Members are signature strings with no line, so a
+        // kind entry has no line.
+        IReadOnlyList<SymbolInfoKindSummary>? kinds = null;
+        int? kindCount = null;
+        if (summary == true)
+        {
+            kinds = filteredMembers is null ? [] : CountMemberKinds(filteredMembers);
+            kindCount = kinds.Count;
+            members = [];
+            truncated = false;
+        }
+
         return new DetailedSymbolInfo
         {
             Name = symbol.Name,
@@ -181,9 +199,31 @@ public sealed class GetSymbolInfoOperation : QueryOperationBase<GetSymbolInfoPar
             Members = members,
             TotalCount = totalCount,
             Truncated = truncated,
+            Kinds = kinds,
+            KindCount = kindCount,
             ReturnType = returnType,
             Parameters = parameters
         };
+    }
+
+    /// <summary>
+    /// Counts filtered members per member kind (<see cref="SymbolKindMapper"/> name), most members first,
+    /// ties by kind name (ordinal), as get_document_outline summary does.
+    /// </summary>
+    private static List<SymbolInfoKindSummary> CountMemberKinds(IEnumerable<ISymbol> members)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var member in members)
+        {
+            var kind = SymbolKindMapper.Map(member).ToString();
+            counts[kind] = counts.TryGetValue(kind, out var current) ? current + 1 : 1;
+        }
+
+        return counts
+            .Select(kv => new SymbolInfoKindSummary { Kind = kv.Key, Count = kv.Value })
+            .OrderByDescending(k => k.Count)
+            .ThenBy(k => k.Kind, StringComparer.Ordinal)
+            .ToList();
     }
 
     /// <summary>
