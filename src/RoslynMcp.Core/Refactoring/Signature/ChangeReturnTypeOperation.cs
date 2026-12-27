@@ -24,6 +24,11 @@ namespace RoslynMcp.Core.Refactoring.Signature;
 /// </summary>
 public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeReturnTypeParams>
 {
+    // Per-syntax-tree index of member invocations by name, reused across bulk
+    // return-type candidates so each tree is walked once per pass.
+    private readonly Dictionary<SyntaxTree, Dictionary<string, List<InvocationExpressionSyntax>>> _lateBoundInvocationIndex =
+        new(ReferenceEqualityComparer.Instance);
+
     /// <summary>
     /// Creates a new change return type operation.
     /// </summary>
@@ -1183,7 +1188,35 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         }
     }
 
-    private static async Task ValidateLateBoundDynamicCallSitesAsync(
+    private Dictionary<string, List<InvocationExpressionSyntax>> GetLateBoundInvocationIndex(SyntaxNode root)
+    {
+        var tree = root.SyntaxTree;
+        if (_lateBoundInvocationIndex.TryGetValue(tree, out var cached))
+            return cached;
+
+        var index = new Dictionary<string, List<InvocationExpressionSyntax>>(StringComparer.Ordinal);
+        foreach (var invocation in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+        {
+            var name = invocation.Expression switch
+            {
+                MemberAccessExpressionSyntax memberAccess => memberAccess.Name.Identifier.ValueText,
+                MemberBindingExpressionSyntax memberBinding => memberBinding.Name.Identifier.ValueText,
+                _ => null
+            };
+            if (name == null)
+                continue;
+            if (!index.TryGetValue(name, out var invocations))
+            {
+                invocations = new List<InvocationExpressionSyntax>();
+                index[name] = invocations;
+            }
+            invocations.Add(invocation);
+        }
+        _lateBoundInvocationIndex[tree] = index;
+        return index;
+    }
+
+    private async Task ValidateLateBoundDynamicCallSitesAsync(
         IReadOnlyList<IMethodSymbol> methods,
         Solution solution,
         CancellationToken cancellationToken)
@@ -1204,8 +1237,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 if (root == null)
                     continue;
 
+                if (!GetLateBoundInvocationIndex(root).TryGetValue(methodName, out var candidateInvocations))
+                    continue;
+
                 SemanticModel? model = null;
-                foreach (var invocation in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                foreach (var invocation in candidateInvocations)
                 {
                     ITypeSymbol? receiverType;
                     if (invocation.Expression is MemberAccessExpressionSyntax memberAccess &&
@@ -1474,12 +1510,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         var withinType = enclosing as INamedTypeSymbol ?? enclosing?.ContainingType;
         var methodName = isAsync ? "DisposeAsync" : "Dispose";
         var patternFound = false;
-        var patternMethods = FindParameterlessMethods(type, methodName)
-            .Where(method =>
-                !method.IsStatic &&
-                method.Parameters.Length == 0 &&
-                IsAccessibleWithin(method, withinType, compilation, type))
-            .ToList();
+        var patternMethods = FindZeroArgumentMethods(type, methodName, withinType, compilation);
         // Two unrelated inherited interfaces can each declare DisposeAsync/Dispose with the
         // same signature. Each is a distinct callable member, so the implicit call is ambiguous.
         if (patternMethods.Count > 1)
@@ -1518,68 +1549,153 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             method.Parameters.Select(parameter => $"{parameter.RefKind}:{parameter.Type.ToDisplayString()}"));
     }
 
-    private static IEnumerable<IMethodSymbol> FindParameterlessMethods(ITypeSymbol type, string name)
+    private static bool IsZeroArgumentApplicable(IMethodSymbol method)
     {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        for (var current = type; current != null; current = current.BaseType)
+        if (method.IsStatic || method.Arity != 0)
+            return false;
+        return method.Parameters.All(parameter => parameter.IsOptional);
+    }
+
+    private static void AddBestZeroArgumentOverload(List<IMethodSymbol> applicable, List<IMethodSymbol> results)
+    {
+        if (applicable.Count == 0)
+            return;
+        // A method that binds without default arguments is better than one that
+        // must substitute optional parameters (C# better-function-member rule).
+        var parameterless = applicable.Where(method => method.Parameters.Length == 0).ToList();
+        if (parameterless.Count == 1)
         {
-            var hidesBaseMethods = false;
-            foreach (var member in current.GetMembers(name))
-            {
-                if (member is not IMethodSymbol { Arity: 0 } method)
-                {
-                    // A field, property or other non-method member hides every
-                    // base member with the same name in C# member lookup.
-                    if (member is not IMethodSymbol)
-                        hidesBaseMethods = true;
-                    continue;
-                }
-                // A more derived declaration with the same signature hides the base member.
-                var signature = ParameterSignature(method);
-                if (seen.Add(signature))
-                    yield return method;
-            }
-            if (hidesBaseMethods)
-                yield break;
+            results.Add(parameterless[0]);
+            return;
+        }
+        // At equal parameter counts a non-generic method is better than a generic one.
+        var nonGeneric = applicable.Where(method => !method.IsGenericMethod).ToList();
+        if (nonGeneric.Count == 1 && applicable.Any(method => method.IsGenericMethod))
+        {
+            results.Add(nonGeneric[0]);
+            return;
+        }
+        // More than one surviving candidate stays visible so callers can treat
+        // the zero-argument binding as ambiguous.
+        results.AddRange(applicable);
+    }
+
+    private static List<IMethodSymbol> FindZeroArgumentMethods(
+        ITypeSymbol type,
+        string name,
+        INamedTypeSymbol? withinType,
+        Compilation compilation)
+    {
+        var results = new List<IMethodSymbol>();
+        CollectZeroArgumentMethods(type, name, withinType, compilation, results);
+
+        var distinct = new List<IMethodSymbol>();
+        foreach (var method in results)
+        {
+            if (!distinct.Any(existing => SymbolEqualityComparer.Default.Equals(existing, method)))
+                distinct.Add(method);
+        }
+        return distinct;
+    }
+
+    private static void CollectZeroArgumentMethods(
+        ITypeSymbol type,
+        string name,
+        INamedTypeSymbol? withinType,
+        Compilation compilation,
+        List<IMethodSymbol> results)
+    {
+        if (type.TypeKind is TypeKind.Error or TypeKind.Dynamic)
+            return;
+
+        if (type is ITypeParameterSymbol typeParameter)
+        {
+            // Members of a type parameter come from its constraint types.
+            foreach (var constraint in typeParameter.ConstraintTypes)
+                CollectZeroArgumentMethods(constraint, name, withinType, compilation, results);
+            return;
         }
 
-        if (type is INamedTypeSymbol { TypeKind: TypeKind.Interface } interfaceType)
+        if (type.TypeKind != TypeKind.Interface)
         {
-            var inheritedInterfaces = interfaceType.AllInterfaces;
-            foreach (var inherited in inheritedInterfaces)
+            // Normal member lookup on a class or struct: the most derived
+            // declaring type with an applicable member wins over base types,
+            // and optional-parameter overloads compete with parameterless ones.
+            for (var current = type; current != null; current = current.BaseType)
             {
-                foreach (var member in inherited.GetMembers(name))
+                var members = current.GetMembers(name);
+                if (members.Length == 0)
+                    continue;
+                // A field, property or other non-method member hides every
+                // base member with the same name in C# member lookup.
+                if (members.Any(member => member is not IMethodSymbol))
+                    return;
+                var level = members
+                    .OfType<IMethodSymbol>()
+                    .Where(method =>
+                        IsZeroArgumentApplicable(method) &&
+                        IsAccessibleWithin(method, withinType, compilation, type))
+                    .ToList();
+                if (level.Count == 0)
+                    continue;
+                AddBestZeroArgumentOverload(level, results);
+                return;
+            }
+            return;
+        }
+
+        var interfaceType = (INamedTypeSymbol)type;
+        var declaredSignatures = new HashSet<string>(StringComparer.Ordinal);
+        var interfaceCandidates = new List<IMethodSymbol>();
+        foreach (var member in interfaceType.GetMembers(name))
+        {
+            if (member is not IMethodSymbol method || !IsZeroArgumentApplicable(method))
+                continue;
+            if (!IsAccessibleWithin(method, withinType, compilation, type))
+                continue;
+            var signature = ParameterSignature(method);
+            if (!declaredSignatures.Add(signature))
+                continue;
+            interfaceCandidates.Add(method);
+        }
+
+        var inheritedInterfaces = interfaceType.AllInterfaces;
+        foreach (var inherited in inheritedInterfaces)
+        {
+            foreach (var member in inherited.GetMembers(name))
+            {
+                if (member is not IMethodSymbol method || !IsZeroArgumentApplicable(method))
+                    continue;
+                if (!IsAccessibleWithin(method, withinType, compilation, type))
+                    continue;
+                var signature = ParameterSignature(method);
+                // Members declared by the interface itself or a base class hide inherited ones.
+                if (declaredSignatures.Contains(signature))
+                    continue;
+                // A base interface member is hidden only by a more derived interface that
+                // declares the same signature; identical members from unrelated parent
+                // interfaces are distinct and must both survive so ambiguity is visible.
+                var hiddenByDerived = false;
+                foreach (var possibleDerived in inheritedInterfaces)
                 {
-                    if (member is not IMethodSymbol { Arity: 0 } method)
+                    if (SymbolEqualityComparer.Default.Equals(possibleDerived, inherited))
                         continue;
-                    var signature = ParameterSignature(method);
-                    // Members declared by the interface itself or a base class hide inherited ones.
-                    if (seen.Contains(signature))
+                    if (!possibleDerived.AllInterfaces.Any(baseInterface =>
+                            SymbolEqualityComparer.Default.Equals(baseInterface, inherited)))
                         continue;
-                    // A base interface member is hidden only by a more derived interface that
-                    // declares the same signature; identical members from unrelated parent
-                    // interfaces are distinct and must both survive so ambiguity is visible.
-                    var hiddenByDerived = false;
-                    foreach (var possibleDerived in inheritedInterfaces)
+                    if (possibleDerived.GetMembers(name)
+                        .OfType<IMethodSymbol>()
+                        .Any(candidate => candidate.Arity == 0 && ParameterSignature(candidate) == signature))
                     {
-                        if (SymbolEqualityComparer.Default.Equals(possibleDerived, inherited))
-                            continue;
-                        if (!possibleDerived.AllInterfaces.Any(baseInterface =>
-                                SymbolEqualityComparer.Default.Equals(baseInterface, inherited)))
-                            continue;
-                        if (possibleDerived.GetMembers(name)
-                            .OfType<IMethodSymbol>()
-                            .Any(candidate => candidate.Arity == 0 && ParameterSignature(candidate) == signature))
-                        {
-                            hiddenByDerived = true;
-                            break;
-                        }
+                        hiddenByDerived = true;
+                        break;
                     }
-                    if (!hiddenByDerived)
-                        yield return method;
                 }
+                if (!hiddenByDerived)
+                    interfaceCandidates.Add(method);
             }
         }
+        AddBestZeroArgumentOverload(interfaceCandidates, results);
     }
 
     private static bool IsAccessibleWithin(
@@ -1605,12 +1721,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return true;
 
         var compilation = model.Compilation;
-        var instanceAwaiters = FindParameterlessMethods(type, "GetAwaiter")
-            .Where(method =>
-                !method.IsStatic &&
-                method.Parameters.Length == 0 &&
-                IsAccessibleWithin(method, withinType, compilation, type))
-            .ToList();
+        var instanceAwaiters = FindZeroArgumentMethods(type, "GetAwaiter", withinType, compilation);
         // Distinct instance GetAwaiter members (for example from two unrelated
         // inherited interfaces) make the await pattern ambiguous; one valid
         // candidate is not enough.
@@ -1667,12 +1778,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 IsAccessibleWithin(property.GetMethod, withinType, compilation, awaiterType));
             break;
         }
-        var getResultMethods = FindParameterlessMethods(awaiterType, "GetResult")
-            .Where(method =>
-                !method.IsStatic &&
-                method.Parameters.Length == 0 &&
-                IsAccessibleWithin(method, withinType, compilation, awaiterType))
-            .ToList();
+        var getResultMethods = FindZeroArgumentMethods(awaiterType, "GetResult", withinType, compilation);
         // Two unrelated inherited interface GetResult declarations make the
         // implicit await result call ambiguous; require a unique candidate.
         if (getResultMethods.Count != 1)
@@ -1865,11 +1971,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         }
         else if (typeParameter.TypeParameterKind == TypeParameterKind.Type)
         {
-            var containingDefinition = method.ContainingType?.OriginalDefinition;
-            var containingType = method.ContainingType;
-            if (containingDefinition != null && containingType != null)
+            // Walk enclosing types so a type parameter declared on an outer type
+            // is substituted through a constructed nested type (Outer<string>.Inner).
+            for (var containingType = method.ContainingType;
+                 containingType != null;
+                 containingType = containingType.ContainingType)
             {
-                var containingTypeParameters = containingDefinition.TypeParameters;
+                var containingTypeParameters = containingType.OriginalDefinition.TypeParameters;
                 for (var i = 0; i < containingTypeParameters.Length; i++)
                 {
                     if (SymbolEqualityComparer.Default.Equals(containingTypeParameters[i], typeParameter) &&
