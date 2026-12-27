@@ -5060,6 +5060,106 @@ public class ChangeReturnTypeOperationTests
     }
 
     [SkippableFact]
+    public async Task ChangeReturnType_AmbiguousInheritedInterfaceGetAwaiter_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public interface ILeft
+            {
+                TaskAwaiter GetAwaiter();
+            }
+
+            public interface IRight
+            {
+                TaskAwaiter GetAwaiter();
+            }
+
+            public interface IAwaitable : ILeft, IRight
+            {
+            }
+
+            public class Resource
+            {
+                public IAwaitable DisposeAsync() => default;
+            }
+
+            public class Worker
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "Resource"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_GenericOverloadWithOptionalOnlyTypeParameter_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get(int value) => value;
+
+                public int Get<T>(int value, T extra = default) => value;
+
+                public int Run()
+                {
+                    dynamic d = this;
+                    int x = d.Get(1);
+                    return x;
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            Line = FindLine(source, "public int Get<T>(int value, T extra = default)"),
+            NewReturnType = "long"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public long Get<T>(int value, T extra = default)", await File.ReadAllTextAsync(workspace.SourcePath));
+        Assert.Contains("public int Get(int value)", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
     public async Task ChangeReturnType_WritableRefExtensionGetAwaiter_ThrowsAndWritesNothing()
     {
         const string source = """

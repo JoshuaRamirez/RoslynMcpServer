@@ -1605,11 +1605,18 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return true;
 
         var compilation = model.Compilation;
-        var getAwaiter = FindParameterlessMethods(type, "GetAwaiter")
-            .FirstOrDefault(method =>
+        var instanceAwaiters = FindParameterlessMethods(type, "GetAwaiter")
+            .Where(method =>
                 !method.IsStatic &&
                 method.Parameters.Length == 0 &&
-                IsAccessibleWithin(method, withinType, compilation, type));
+                IsAccessibleWithin(method, withinType, compilation, type))
+            .ToList();
+        // Distinct instance GetAwaiter members (for example from two unrelated
+        // inherited interfaces) make the await pattern ambiguous; one valid
+        // candidate is not enough.
+        if (instanceAwaiters.Count > 1)
+            return false;
+        var getAwaiter = instanceAwaiters.FirstOrDefault();
         if (getAwaiter == null && type is INamespaceOrTypeSymbol container)
         {
             // The await pattern accepts a GetAwaiter extension method in scope;
@@ -2395,9 +2402,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (argumentCount == 0)
             return false;
 
+        // Only parameters that receive supplied arguments take part in type
+        // inference; an omitted optional parameter cannot infer a type argument.
+        var suppliedParameters = method.Parameters.Take(Math.Min(argumentCount, method.Parameters.Length));
         foreach (var typeParameter in method.TypeParameters)
         {
-            if (!method.Parameters.Any(parameter =>
+            if (!suppliedParameters.Any(parameter =>
                     TypeContainsTypeParameter(parameter.Type, typeParameter)))
             {
                 return false;
