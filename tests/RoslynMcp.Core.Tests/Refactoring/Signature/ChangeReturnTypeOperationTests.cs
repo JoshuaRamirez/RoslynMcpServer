@@ -4356,6 +4356,152 @@ public class ChangeReturnTypeOperationTests
     }
 
     [SkippableFact]
+    public async Task ChangeReturnType_HiddenBaseDisposeAsyncPattern_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public class BaseAsync
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public class Derived : BaseAsync
+            {
+                public new int DisposeAsync() => 0;
+            }
+
+            public class Worker
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "Derived"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DiscardedVoidArrowAndLambdaDynamic_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get() => 7;
+
+                public void Run() => Get();
+
+                public Action Act => () => Get();
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "dynamic"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public dynamic Get() => 7;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_InheritedIsCompletedAwaiter_StillSucceeds()
+    {
+        const string source = """
+            using System;
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public class PatternAsync
+            {
+                public Awaitable DisposeAsync() => default;
+            }
+
+            public class Awaitable
+            {
+                public Awaiter GetAwaiter() => default;
+            }
+
+            public class BaseAwaiter : INotifyCompletion
+            {
+                public bool IsCompleted => true;
+
+                public void OnCompleted(Action continuation) { }
+
+                public void GetResult() { }
+            }
+
+            public class Awaiter : BaseAwaiter
+            {
+            }
+
+            public class Worker
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "PatternAsync"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public PatternAsync Get() => default;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
     public async Task ChangeReturnType_DynamicReceiverConstantStringArgument_StillSucceeds()
     {
         const string source = """

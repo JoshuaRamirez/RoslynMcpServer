@@ -1270,6 +1270,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (IsExpressionStatementInvocation(invocation))
             return;
 
+        var discardedBody = UnwrapConditionalAccess(invocation);
+        if ((discardedBody.Parent is LambdaExpressionSyntax || discardedBody.Parent is ArrowExpressionClauseSyntax) &&
+            IsDiscardedExpressionContext(discardedBody, model))
+            return;
+
         if (IsDeconstructionDiscard(invocation, model))
         {
             // A tuple element must still produce a value even when its target
@@ -1488,11 +1493,18 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     private static IEnumerable<IMethodSymbol> FindParameterlessMethods(ITypeSymbol type, string name)
     {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         for (var current = type; current != null; current = current.BaseType)
         {
             foreach (var member in current.GetMembers(name))
             {
-                if (member is IMethodSymbol { Arity: 0 } method)
+                if (member is not IMethodSymbol { Arity: 0 } method)
+                    continue;
+                // A more derived declaration with the same signature hides the base member.
+                var signature = string.Join(
+                    ",",
+                    method.Parameters.Select(parameter => $"{parameter.RefKind}:{parameter.Type.ToDisplayString()}"));
+                if (seen.Add(signature))
                     yield return method;
             }
         }
@@ -1551,14 +1563,20 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 return false;
         }
 
-        var hasIsCompleted = awaiterType.GetMembers("IsCompleted")
-            .OfType<IPropertySymbol>()
-            .Any(property =>
+        var hasIsCompleted = false;
+        for (var currentAwaiter = awaiterType; currentAwaiter != null; currentAwaiter = currentAwaiter.BaseType)
+        {
+            var members = currentAwaiter.GetMembers("IsCompleted");
+            if (members.Length == 0)
+                continue;
+            hasIsCompleted = members.OfType<IPropertySymbol>().Any(property =>
                 !property.IsStatic &&
                 property.Parameters.Length == 0 &&
                 property.Type.SpecialType == SpecialType.System_Boolean &&
                 property.GetMethod != null &&
                 IsAccessibleWithin(property.GetMethod, withinType, compilation));
+            break;
+        }
         var hasGetResult = FindParameterlessMethods(awaiterType, "GetResult")
             .Any(method =>
                 !method.IsStatic &&
