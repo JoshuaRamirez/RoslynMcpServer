@@ -1364,10 +1364,10 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             : LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
         var conditionalAccess = UnwrapConditionalAccess(invocation) as ConditionalAccessExpressionSyntax;
         SyntaxNode targetExpression = discardAssignment != null ? discardAssignment : invocation;
-        if (discardAssignment == null &&
-            conditionalAccess != null &&
-            !SymbolEqualityComparer.Default.Equals(resultType, effectiveReturnType))
+        if (discardAssignment == null && conditionalAccess != null)
         {
+            // Even when the result is not lifted (for example a dynamic return
+            // type), the consumer's conversion applies to the conditional access.
             targetExpression = conditionalAccess;
         }
 
@@ -1474,8 +1474,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 if (IsAwaitableType(method.ReturnType, withinType, compilation))
                     return true;
             }
-            else if (method.ReturnsVoid)
+            else if (method.ReturnsVoid && type.IsRefLikeType)
             {
+                // Pattern-based synchronous disposal only applies to ref-like
+                // resources; ordinary classes and structs must convert to
+                // IDisposable (checked above).
                 return true;
             }
         }
@@ -1540,7 +1543,10 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             .OfType<IPropertySymbol>()
             .Any(property =>
                 !property.IsStatic &&
-                IsAccessibleWithin(property, withinType, compilation));
+                property.Parameters.Length == 0 &&
+                property.Type.SpecialType == SpecialType.System_Boolean &&
+                property.GetMethod != null &&
+                IsAccessibleWithin(property.GetMethod, withinType, compilation));
         var hasGetResult = FindParameterlessMethods(awaiterType, "GetResult")
             .Any(method =>
                 !method.IsStatic &&
