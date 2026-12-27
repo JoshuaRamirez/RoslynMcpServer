@@ -5121,6 +5121,136 @@ public class ChangeReturnTypeOperationTests
     }
 
     [SkippableFact]
+    public async Task ChangeReturnType_AmbiguousInheritedInterfaceGetResult_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public interface ILeft
+            {
+                void GetResult();
+            }
+
+            public interface IRight
+            {
+                void GetResult();
+            }
+
+            public interface IAwaitable : INotifyCompletion, ILeft, IRight
+            {
+                bool IsCompleted { get; }
+            }
+
+            public class PatternAsync
+            {
+                public IAwaitable GetAwaiter() => default;
+
+                public IAwaitable DisposeAsync() => default;
+            }
+
+            public class Worker
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "PatternAsync"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_GenericExtensionGetAwaiterPreferredOverObject_StillSucceeds()
+    {
+        const string source = """
+            using System;
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public struct Awaitable<T>
+            {
+            }
+
+            public struct Awaiter : INotifyCompletion
+            {
+                public bool IsCompleted => true;
+
+                public void OnCompleted(Action continuation) { }
+
+                public void GetResult() { }
+            }
+
+            public static class AwaitableExtensions
+            {
+                public static Awaiter GetAwaiter<T>(this Awaitable<T> awaitable) => default;
+
+                public static int GetAwaiter(this object awaitable) => 0;
+            }
+
+            public class PatternAsync
+            {
+                public Awaitable<int> DisposeAsync() => default;
+            }
+
+            public class Worker
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "PatternAsync"
+        });
+
+        Assert.True(result.Success);
+        var text = await File.ReadAllTextAsync(workspace.SourcePath);
+        Assert.Contains("PatternAsync Get()", text);
+    }
+
+    [SkippableFact]
     public async Task ChangeReturnType_GenericOverloadWithOptionalOnlyTypeParameter_StillSucceeds()
     {
         const string source = """

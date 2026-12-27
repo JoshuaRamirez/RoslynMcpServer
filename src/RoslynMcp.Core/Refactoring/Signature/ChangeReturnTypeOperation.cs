@@ -1662,13 +1662,18 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 IsAccessibleWithin(property.GetMethod, withinType, compilation, awaiterType));
             break;
         }
-        var hasGetResult = FindParameterlessMethods(awaiterType, "GetResult")
-            .Any(method =>
+        var getResultMethods = FindParameterlessMethods(awaiterType, "GetResult")
+            .Where(method =>
                 !method.IsStatic &&
                 method.Parameters.Length == 0 &&
-                IsAccessibleWithin(method, withinType, compilation, awaiterType));
+                IsAccessibleWithin(method, withinType, compilation, awaiterType))
+            .ToList();
+        // Two unrelated inherited interface GetResult declarations make the
+        // implicit await result call ambiguous; require a unique candidate.
+        if (getResultMethods.Count != 1)
+            return false;
 
-        return hasIsCompleted && hasGetResult;
+        return hasIsCompleted;
     }
 
     private static bool ExtensionReceiverCanBeTemporary(IMethodSymbol method)
@@ -1691,7 +1696,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return candidates[0];
 
         ITypeSymbol? ReceiverParameterType(IMethodSymbol method) =>
-            (method.ReducedFrom ?? method).Parameters.FirstOrDefault()?.Type;
+            method.ReducedFrom != null
+                ? method.ReceiverType
+                : (method.ReducedFrom ?? method).Parameters.FirstOrDefault()?.Type;
 
         var applicable = candidates
             .Where(method =>
