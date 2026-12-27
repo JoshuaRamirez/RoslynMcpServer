@@ -1271,7 +1271,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return;
 
         var discardedBody = UnwrapConditionalAccess(invocation);
-        if ((discardedBody.Parent is LambdaExpressionSyntax || discardedBody.Parent is ArrowExpressionClauseSyntax) &&
+        if ((discardedBody.Parent is LambdaExpressionSyntax ||
+             discardedBody.Parent is ArrowExpressionClauseSyntax ||
+             (discardedBody is ExpressionSyntax forListExpression &&
+              discardedBody.Parent is ForStatementSyntax forStatement &&
+              (forStatement.Initializers.Contains(forListExpression) ||
+               forStatement.Incrementors.Contains(forListExpression)))) &&
             IsDiscardedExpressionContext(discardedBody, model))
             return;
 
@@ -1496,10 +1501,17 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         var seen = new HashSet<string>(StringComparer.Ordinal);
         for (var current = type; current != null; current = current.BaseType)
         {
+            var hidesBaseMethods = false;
             foreach (var member in current.GetMembers(name))
             {
                 if (member is not IMethodSymbol { Arity: 0 } method)
+                {
+                    // A field, property or other non-method member hides every
+                    // base member with the same name in C# member lookup.
+                    if (member is not IMethodSymbol)
+                        hidesBaseMethods = true;
                     continue;
+                }
                 // A more derived declaration with the same signature hides the base member.
                 var signature = string.Join(
                     ",",
@@ -1507,6 +1519,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 if (seen.Add(signature))
                     yield return method;
             }
+            if (hidesBaseMethods)
+                yield break;
         }
     }
 
@@ -1545,6 +1559,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 .FirstOrDefault(method =>
                     method.MethodKind == MethodKind.ReducedExtension &&
                     method.Parameters.Length == 0 &&
+                    HasInferableExtensionTypeArguments(method) &&
                     IsAccessibleWithin(method, withinType, compilation));
         }
         if (getAwaiter == null)
@@ -1584,6 +1599,32 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 IsAccessibleWithin(method, withinType, compilation));
 
         return hasIsCompleted && hasGetResult;
+    }
+
+    private static bool HasInferableExtensionTypeArguments(IMethodSymbol method)
+    {
+        var original = method.ReducedFrom ?? method;
+        if (original.TypeParameters.Length == 0)
+            return true;
+
+        var receiverType = original.Parameters.Length > 0 ? original.Parameters[0].Type : null;
+        return receiverType != null &&
+               original.TypeParameters.All(typeParameter =>
+                   ContainsTypeParameter(receiverType, typeParameter));
+    }
+
+    private static bool ContainsTypeParameter(ITypeSymbol type, ITypeParameterSymbol target)
+    {
+        return type switch
+        {
+            ITypeParameterSymbol typeParameter =>
+                SymbolEqualityComparer.Default.Equals(typeParameter, target),
+            IArrayTypeSymbol array => ContainsTypeParameter(array.ElementType, target),
+            IPointerTypeSymbol pointer => ContainsTypeParameter(pointer.PointedAtType, target),
+            INamedTypeSymbol named => named.TypeArguments.Any(argument =>
+                ContainsTypeParameter(argument, target)),
+            _ => false
+        };
     }
 
     private static bool IsTupleElementCompatible(ITypeSymbol type)
