@@ -1461,16 +1461,19 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         var compilation = model.Compilation;
         var disposableType = compilation.GetTypeByMetadataName(
             isAsync ? "System.IAsyncDisposable" : "System.IDisposable");
+        var hasDisposableConversion = false;
         if (disposableType != null)
         {
             var conversion = compilation.ClassifyConversion(type, disposableType);
-            if (conversion.Exists && conversion.IsImplicit)
+            hasDisposableConversion = conversion.Exists && conversion.IsImplicit;
+            if (!isAsync && hasDisposableConversion)
                 return true;
         }
 
         var enclosing = model.GetEnclosingSymbol(site.SpanStart);
         var withinType = enclosing as INamedTypeSymbol ?? enclosing?.ContainingType;
         var methodName = isAsync ? "DisposeAsync" : "Dispose";
+        var patternFound = false;
 
         foreach (var method in FindParameterlessMethods(type, methodName))
         {
@@ -1479,8 +1482,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (!IsAccessibleWithin(method, withinType, compilation))
                 continue;
 
+            patternFound = true;
             if (isAsync)
             {
+                // Async disposal resolves the accessible instance pattern before
+                // falling back to IAsyncDisposable, so a bad pattern method cannot
+                // be hidden by an explicit interface implementation.
                 if (IsAwaitableType(method.ReturnType, withinType, site.SpanStart, model))
                     return true;
             }
@@ -1492,6 +1499,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 return true;
             }
         }
+
+        if (isAsync && !patternFound && hasDisposableConversion)
+            return true;
 
         return false;
     }
@@ -1521,6 +1531,23 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             }
             if (hidesBaseMethods)
                 yield break;
+        }
+
+        if (type is INamedTypeSymbol { TypeKind: TypeKind.Interface } interfaceType)
+        {
+            foreach (var inherited in interfaceType.AllInterfaces)
+            {
+                foreach (var member in inherited.GetMembers(name))
+                {
+                    if (member is not IMethodSymbol { Arity: 0 } method)
+                        continue;
+                    var signature = string.Join(
+                        ",",
+                        method.Parameters.Select(parameter => $"{parameter.RefKind}:{parameter.Type.ToDisplayString()}"));
+                    if (seen.Add(signature))
+                        yield return method;
+                }
+            }
         }
     }
 
@@ -1553,14 +1580,17 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 IsAccessibleWithin(method, withinType, compilation));
         if (getAwaiter == null && type is INamespaceOrTypeSymbol container)
         {
-            // The await pattern accepts a GetAwaiter extension method in scope.
-            getAwaiter = model.LookupSymbols(position, container, "GetAwaiter", includeReducedExtensionMethods: true)
+            // The await pattern accepts a GetAwaiter extension method in scope;
+            // resolve ambiguous overload sets instead of taking the first candidate.
+            var extensionCandidates = model.LookupSymbols(position, container, "GetAwaiter", includeReducedExtensionMethods: true)
                 .OfType<IMethodSymbol>()
-                .FirstOrDefault(method =>
+                .Where(method =>
                     method.MethodKind == MethodKind.ReducedExtension &&
                     method.Parameters.Length == 0 &&
                     HasInferableExtensionTypeArguments(method) &&
-                    IsAccessibleWithin(method, withinType, compilation));
+                    IsAccessibleWithin(method, withinType, compilation))
+                .ToList();
+            getAwaiter = ResolveExtensionGetAwaiter(type, extensionCandidates, compilation);
         }
         if (getAwaiter == null)
             return false;
@@ -1599,6 +1629,70 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 IsAccessibleWithin(method, withinType, compilation));
 
         return hasIsCompleted && hasGetResult;
+    }
+
+    private static IMethodSymbol? ResolveExtensionGetAwaiter(
+        ITypeSymbol receiverType,
+        List<IMethodSymbol> candidates,
+        Compilation compilation)
+    {
+        if (candidates.Count == 0)
+            return null;
+        if (candidates.Count == 1)
+            return candidates[0];
+
+        ITypeSymbol? ReceiverParameterType(IMethodSymbol method) =>
+            (method.ReducedFrom ?? method).Parameters.FirstOrDefault()?.Type;
+
+        var applicable = candidates
+            .Where(method =>
+            {
+                var receiverParameterType = ReceiverParameterType(method);
+                if (receiverParameterType == null)
+                    return false;
+                var conversion = compilation.ClassifyConversion(receiverType, receiverParameterType);
+                return conversion.Exists && conversion.IsImplicit;
+            })
+            .ToList();
+        if (applicable.Count == 0)
+            return null;
+        if (applicable.Count == 1)
+            return applicable[0];
+
+        IMethodSymbol? best = null;
+        foreach (var candidate in applicable)
+        {
+            var candidateType = ReceiverParameterType(candidate)!;
+            var strictlyBetter = true;
+            foreach (var other in applicable)
+            {
+                if (SymbolEqualityComparer.Default.Equals(candidate, other))
+                    continue;
+                var otherType = ReceiverParameterType(other)!;
+                if (SymbolEqualityComparer.Default.Equals(candidateType, otherType))
+                {
+                    strictlyBetter = false;
+                    break;
+                }
+                var candidateToOther = compilation.ClassifyConversion(candidateType, otherType);
+                var otherToCandidate = compilation.ClassifyConversion(otherType, candidateType);
+                var candidateIsMoreSpecific =
+                    candidateToOther.Exists && candidateToOther.IsImplicit &&
+                    !(otherToCandidate.Exists && otherToCandidate.IsImplicit);
+                if (!candidateIsMoreSpecific)
+                {
+                    strictlyBetter = false;
+                    break;
+                }
+            }
+            if (strictlyBetter)
+            {
+                if (best != null)
+                    return null;
+                best = candidate;
+            }
+        }
+        return best;
     }
 
     private static bool HasInferableExtensionTypeArguments(IMethodSymbol method)
@@ -2290,7 +2384,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     internal static bool IsVarInferredAssignment(InvocationExpressionSyntax invocation)
     {
-        var node = UnwrapConditionalAccess(invocation);
+        var node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
         return node.Parent is EqualsValueClauseSyntax equals &&
                equals.Parent is VariableDeclaratorSyntax declarator &&
                declarator.Parent is VariableDeclarationSyntax declaration &&
