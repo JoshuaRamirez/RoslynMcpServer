@@ -1474,14 +1474,19 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         var withinType = enclosing as INamedTypeSymbol ?? enclosing?.ContainingType;
         var methodName = isAsync ? "DisposeAsync" : "Dispose";
         var patternFound = false;
+        var patternMethods = FindParameterlessMethods(type, methodName)
+            .Where(method =>
+                !method.IsStatic &&
+                method.Parameters.Length == 0 &&
+                IsAccessibleWithin(method, withinType, compilation, type))
+            .ToList();
+        // Two unrelated inherited interfaces can each declare DisposeAsync/Dispose with the
+        // same signature. Each is a distinct callable member, so the implicit call is ambiguous.
+        if (patternMethods.Count > 1)
+            return false;
 
-        foreach (var method in FindParameterlessMethods(type, methodName))
+        foreach (var method in patternMethods)
         {
-            if (method.IsStatic || method.Parameters.Length != 0)
-                continue;
-            if (!IsAccessibleWithin(method, withinType, compilation))
-                continue;
-
             patternFound = true;
             if (isAsync)
             {
@@ -1506,6 +1511,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         return false;
     }
 
+    private static string ParameterSignature(IMethodSymbol method)
+    {
+        return string.Join(
+            ",",
+            method.Parameters.Select(parameter => $"{parameter.RefKind}:{parameter.Type.ToDisplayString()}"));
+    }
+
     private static IEnumerable<IMethodSymbol> FindParameterlessMethods(ITypeSymbol type, string name)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -1523,9 +1535,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     continue;
                 }
                 // A more derived declaration with the same signature hides the base member.
-                var signature = string.Join(
-                    ",",
-                    method.Parameters.Select(parameter => $"{parameter.RefKind}:{parameter.Type.ToDisplayString()}"));
+                var signature = ParameterSignature(method);
                 if (seen.Add(signature))
                     yield return method;
             }
@@ -1535,16 +1545,37 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         if (type is INamedTypeSymbol { TypeKind: TypeKind.Interface } interfaceType)
         {
-            foreach (var inherited in interfaceType.AllInterfaces)
+            var inheritedInterfaces = interfaceType.AllInterfaces;
+            foreach (var inherited in inheritedInterfaces)
             {
                 foreach (var member in inherited.GetMembers(name))
                 {
                     if (member is not IMethodSymbol { Arity: 0 } method)
                         continue;
-                    var signature = string.Join(
-                        ",",
-                        method.Parameters.Select(parameter => $"{parameter.RefKind}:{parameter.Type.ToDisplayString()}"));
-                    if (seen.Add(signature))
+                    var signature = ParameterSignature(method);
+                    // Members declared by the interface itself or a base class hide inherited ones.
+                    if (seen.Contains(signature))
+                        continue;
+                    // A base interface member is hidden only by a more derived interface that
+                    // declares the same signature; identical members from unrelated parent
+                    // interfaces are distinct and must both survive so ambiguity is visible.
+                    var hiddenByDerived = false;
+                    foreach (var possibleDerived in inheritedInterfaces)
+                    {
+                        if (SymbolEqualityComparer.Default.Equals(possibleDerived, inherited))
+                            continue;
+                        if (!possibleDerived.AllInterfaces.Any(baseInterface =>
+                                SymbolEqualityComparer.Default.Equals(baseInterface, inherited)))
+                            continue;
+                        if (possibleDerived.GetMembers(name)
+                            .OfType<IMethodSymbol>()
+                            .Any(candidate => candidate.Arity == 0 && ParameterSignature(candidate) == signature))
+                        {
+                            hiddenByDerived = true;
+                            break;
+                        }
+                    }
+                    if (!hiddenByDerived)
                         yield return method;
                 }
             }
@@ -1554,10 +1585,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     private static bool IsAccessibleWithin(
         ISymbol symbol,
         INamedTypeSymbol? withinType,
-        Compilation compilation)
+        Compilation compilation,
+        ITypeSymbol? throughType = null)
     {
         if (withinType != null)
-            return IsAccessibleFromType(symbol, withinType, compilation);
+            return IsAccessibleFromType(symbol, withinType, compilation, throughType);
 
         return symbol.DeclaredAccessibility is Accessibility.Public or
             Accessibility.Internal or Accessibility.ProtectedOrInternal;
@@ -1577,7 +1609,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             .FirstOrDefault(method =>
                 !method.IsStatic &&
                 method.Parameters.Length == 0 &&
-                IsAccessibleWithin(method, withinType, compilation));
+                IsAccessibleWithin(method, withinType, compilation, type));
         if (getAwaiter == null && type is INamespaceOrTypeSymbol container)
         {
             // The await pattern accepts a GetAwaiter extension method in scope;
@@ -1588,6 +1620,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     method.MethodKind == MethodKind.ReducedExtension &&
                     method.Parameters.Length == 0 &&
                     HasInferableExtensionTypeArguments(method) &&
+                    ExtensionReceiverCanBeTemporary(method) &&
                     IsAccessibleWithin(method, withinType, compilation))
                 .ToList();
             getAwaiter = ResolveExtensionGetAwaiter(type, extensionCandidates, compilation);
@@ -1619,16 +1652,25 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 property.Parameters.Length == 0 &&
                 property.Type.SpecialType == SpecialType.System_Boolean &&
                 property.GetMethod != null &&
-                IsAccessibleWithin(property.GetMethod, withinType, compilation));
+                IsAccessibleWithin(property.GetMethod, withinType, compilation, awaiterType));
             break;
         }
         var hasGetResult = FindParameterlessMethods(awaiterType, "GetResult")
             .Any(method =>
                 !method.IsStatic &&
                 method.Parameters.Length == 0 &&
-                IsAccessibleWithin(method, withinType, compilation));
+                IsAccessibleWithin(method, withinType, compilation, awaiterType));
 
         return hasIsCompleted && hasGetResult;
+    }
+
+    private static bool ExtensionReceiverCanBeTemporary(IMethodSymbol method)
+    {
+        var receiverParameter = (method.ReducedFrom ?? method).Parameters.FirstOrDefault();
+        if (receiverParameter == null)
+            return false;
+        // An awaited disposal result is a temporary, so it cannot bind a writable `ref` receiver.
+        return receiverParameter.RefKind != RefKind.Ref && receiverParameter.RefKind != RefKind.Out;
     }
 
     private static IMethodSymbol? ResolveExtensionGetAwaiter(
@@ -2171,11 +2213,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     private static bool IsAccessibleFromType(
         ISymbol symbol,
         INamedTypeSymbol withinType,
-        Compilation compilation)
+        Compilation compilation,
+        ITypeSymbol? throughType = null)
     {
         try
         {
-            return compilation.IsSymbolAccessibleWithin(symbol, withinType);
+            return compilation.IsSymbolAccessibleWithin(symbol, withinType, throughType);
         }
         catch (ArgumentException)
         {

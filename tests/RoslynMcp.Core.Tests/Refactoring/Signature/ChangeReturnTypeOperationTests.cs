@@ -5004,6 +5004,172 @@ public class ChangeReturnTypeOperationTests
         Assert.Contains("public dynamic Get() => 7;", await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    [SkippableFact]
+    public async Task ChangeReturnType_AmbiguousInheritedInterfaceDisposeAsync_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public interface IA
+            {
+                ValueTask DisposeAsync();
+            }
+
+            public interface IB
+            {
+                ValueTask DisposeAsync();
+            }
+
+            public interface IResource : IA, IB
+            {
+            }
+
+            public class Worker
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "IResource"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_WritableRefExtensionGetAwaiter_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public class PatternAsync
+            {
+                public Awaitable DisposeAsync() => default;
+            }
+
+            public struct Awaitable
+            {
+            }
+
+            public struct Awaiter : INotifyCompletion
+            {
+                public bool IsCompleted => true;
+
+                public void OnCompleted(Action continuation) { }
+
+                public void GetResult() { }
+            }
+
+            public static class AwaitableExtensions
+            {
+                public static Awaiter GetAwaiter(this ref Awaitable awaitable) => default;
+            }
+
+            public class Worker
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "PatternAsync"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ProtectedDisposeAsyncThroughBaseResource_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public class BaseResource
+            {
+                protected ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public class DerivedWorker : BaseResource
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "BaseResource"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     #endregion
 
     #region Helpers
