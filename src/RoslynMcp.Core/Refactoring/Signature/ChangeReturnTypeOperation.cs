@@ -1471,7 +1471,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
             if (isAsync)
             {
-                if (IsAwaitableType(method.ReturnType, withinType, compilation))
+                if (IsAwaitableType(method.ReturnType, withinType, site.SpanStart, model))
                     return true;
             }
             else if (method.ReturnsVoid && type.IsRefLikeType)
@@ -1492,7 +1492,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             foreach (var member in current.GetMembers(name))
             {
-                if (member is IMethodSymbol method)
+                if (member is IMethodSymbol { Arity: 0 } method)
                     yield return method;
             }
         }
@@ -1513,16 +1513,28 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     private static bool IsAwaitableType(
         ITypeSymbol type,
         INamedTypeSymbol? withinType,
-        Compilation compilation)
+        int position,
+        SemanticModel model)
     {
         if (type.TypeKind is TypeKind.Dynamic or TypeKind.Error)
             return true;
 
+        var compilation = model.Compilation;
         var getAwaiter = FindParameterlessMethods(type, "GetAwaiter")
             .FirstOrDefault(method =>
                 !method.IsStatic &&
                 method.Parameters.Length == 0 &&
                 IsAccessibleWithin(method, withinType, compilation));
+        if (getAwaiter == null && type is INamespaceOrTypeSymbol container)
+        {
+            // The await pattern accepts a GetAwaiter extension method in scope.
+            getAwaiter = model.LookupSymbols(position, container, "GetAwaiter", includeReducedExtensionMethods: true)
+                .OfType<IMethodSymbol>()
+                .FirstOrDefault(method =>
+                    method.MethodKind == MethodKind.ReducedExtension &&
+                    method.Parameters.Length == 0 &&
+                    IsAccessibleWithin(method, withinType, compilation));
+        }
         if (getAwaiter == null)
             return false;
 
@@ -1964,6 +1976,23 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         // discard symbol is a discard.
         if (model != null && model.GetSymbolInfo(identifier).Symbol is not (null or IDiscardSymbol))
             return null;
+
+        // Follow chains such as `_ = (_ = Get());` so the outer discard is the
+        // consumer that validation sees.
+        while (true)
+        {
+            var outerNode = UnwrapParentheses(assignment);
+            if (outerNode.Parent is not AssignmentExpressionSyntax outer ||
+                !ReferenceEquals(outer.Right, outerNode) ||
+                outer.Left is not IdentifierNameSyntax outerIdentifier ||
+                outerIdentifier.Identifier.ValueText != "_")
+            {
+                break;
+            }
+            if (model != null && model.GetSymbolInfo(outerIdentifier).Symbol is not (null or IDiscardSymbol))
+                break;
+            assignment = outer;
+        }
 
         return assignment;
     }
