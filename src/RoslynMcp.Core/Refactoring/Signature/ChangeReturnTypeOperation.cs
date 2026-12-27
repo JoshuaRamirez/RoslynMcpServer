@@ -1636,7 +1636,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return false;
 
         var awaiterType = getAwaiter.ReturnType;
-        if (awaiterType.TypeKind is TypeKind.Dynamic or TypeKind.Error)
+        // A dynamic awaited expression is allowed, but a statically selected
+        // GetAwaiter method must return a type that satisfies the compile-time
+        // awaiter pattern; dynamic does not satisfy its member requirements.
+        if (awaiterType.TypeKind == TypeKind.Dynamic)
+            return false;
+        if (awaiterType.TypeKind == TypeKind.Error)
             return true;
 
         var notifyCompletion = compilation.GetTypeByMetadataName(
@@ -1727,6 +1732,16 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 var otherType = ReceiverParameterType(other)!;
                 if (SymbolEqualityComparer.Default.Equals(candidateType, otherType))
                 {
+                    // Equal receiver types after substitution can still be
+                    // ordered by overload tie-breakers: a non-generic method
+                    // wins over an otherwise equivalent generic method.
+                    if (candidate.IsGenericMethod && !other.IsGenericMethod)
+                    {
+                        strictlyBetter = false;
+                        break;
+                    }
+                    if (!candidate.IsGenericMethod && other.IsGenericMethod)
+                        continue;
                     strictlyBetter = false;
                     break;
                 }
