@@ -1319,7 +1319,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 "New return type is not compatible with an invocation result context.");
         }
 
-                // A resource declaration (`using var` / `await using var` / `using (...)`) 
+        // A resource declaration (`using var` / `await using var` / `using (...)`) 
         // keeps its disposal requirement even when the local's type is inferred,
         // so it is not covered by the unconditional inference allowance. The
         // inferred local is re-typed to the new return type, so validate the new
