@@ -1318,7 +1318,18 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
               (forStatement.Initializers.Contains(forListExpression) ||
                forStatement.Incrementors.Contains(forListExpression)))) &&
             IsDiscardedExpressionContext(discardedBody, model))
+        {
+            // Discarding a call result inside an expression tree does not lift
+            // the expression-tree type restrictions: a ref-like return type
+            // such as Span<T> cannot appear in an expression tree (CS8640).
+            if (IsExpressionTreeDiscardWithUnsupportedType(discardedBody, effectiveReturnType, model))
+            {
+                throw new RefactoringException(
+                    ErrorCodes.ReturnTypeIncompatible,
+                    "New return type is not compatible with an invocation result context.");
+            }
             return;
+        }
 
         if (IsDeconstructionDiscard(invocation, model))
         {
@@ -1514,8 +1525,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                        PatternAcceptsType(binary.Left, inputType, model) &&
                        PatternAcceptsType(binary.Right, inputType, model);
             case RecursivePatternSyntax recursive:
-                return recursive.Type == null ||
-                       PatternTypeCompatible(recursive.Type, inputType, model);
+                return RecursivePatternAcceptsType(recursive, inputType, model);
+            case RelationalPatternSyntax:
+            case ConstantPatternSyntax:
+            case VarPatternSyntax:
+            case DiscardPatternSyntax:
+                return true;
             default:
                 return false;
         }
@@ -1531,7 +1546,270 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return true;
         if (patternType.TypeKind == TypeKind.Dynamic)
             return true;
-        return model.Compilation.ClassifyConversion(inputType, patternType).Exists;
+        if (inputType.TypeKind == TypeKind.Dynamic)
+            return true;
+
+        // A declaration or type pattern does not convert the input value. A
+        // nullable input unwraps to its underlying type, but numeric, enum and
+        // other explicit conversions are not performed by the pattern matcher
+        // (the compiler reports CS8121 instead).
+        if (inputType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T &&
+            inputType is INamedTypeSymbol nullable &&
+            nullable.TypeArguments.Length == 1 &&
+            SymbolEqualityComparer.Default.Equals(nullable.TypeArguments[0], patternType))
+        {
+            return true;
+        }
+
+        var conversion = model.Compilation.ClassifyConversion(inputType, patternType);
+        if (!conversion.Exists)
+            return false;
+        return conversion.IsIdentity ||
+               conversion.IsReference ||
+               conversion.IsBoxing ||
+               conversion.IsUnboxing;
+    }
+
+    private static bool RecursivePatternAcceptsType(
+        RecursivePatternSyntax recursive,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        var effectiveType = inputType;
+        if (recursive.Type != null)
+        {
+            if (!PatternTypeCompatible(recursive.Type, inputType, model))
+                return false;
+            var declared = model.GetTypeInfo(recursive.Type).Type;
+            if (declared != null && declared.TypeKind != TypeKind.Error)
+                effectiveType = declared;
+        }
+
+        if (recursive.PropertyPatternClause != null)
+        {
+            foreach (var subpattern in recursive.PropertyPatternClause.Subpatterns)
+            {
+                var path = GetPatternMemberPath(subpattern);
+                if (path == null)
+                    return false;
+                var memberType = GetPatternMemberType(effectiveType, path, subpattern.SpanStart, model);
+                if (memberType == null)
+                    return false;
+                if (!PatternAcceptsType(subpattern.Pattern, memberType, model))
+                    return false;
+            }
+        }
+
+        if (recursive.PositionalPatternClause != null)
+        {
+            var subpatterns = recursive.PositionalPatternClause.Subpatterns;
+            var elementTypes = GetPositionalPatternElementTypes(
+                effectiveType,
+                subpatterns.Count,
+                recursive.PositionalPatternClause.SpanStart,
+                model);
+            if (elementTypes == null)
+                return false;
+            for (var i = 0; i < subpatterns.Count; i++)
+            {
+                if (!PatternAcceptsType(subpatterns[i].Pattern, elementTypes[i], model))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static List<string>? GetPatternMemberPath(SubpatternSyntax subpattern)
+    {
+        if (subpattern.NameColon != null)
+            return new List<string> { subpattern.NameColon.Name.Identifier.ValueText };
+
+        if (subpattern.ExpressionColon?.Expression is not { } expression)
+            return null;
+
+        var names = new List<string>();
+        SyntaxNode node = expression;
+        while (node is ParenthesizedExpressionSyntax paren)
+            node = paren.Expression;
+        while (node is MemberAccessExpressionSyntax access)
+        {
+            names.Insert(0, access.Name.Identifier.ValueText);
+            node = access.Expression;
+            while (node is ParenthesizedExpressionSyntax innerParen)
+                node = innerParen.Expression;
+        }
+        if (node is IdentifierNameSyntax identifier)
+        {
+            names.Insert(0, identifier.Identifier.ValueText);
+            return names;
+        }
+        return null;
+    }
+
+    private static ITypeSymbol? GetPatternMemberType(
+        ITypeSymbol type,
+        IReadOnlyList<string> path,
+        int position,
+        SemanticModel model)
+    {
+        var current = type;
+        foreach (var name in path)
+        {
+            current = FindPatternMemberType(current, name, position, model);
+            if (current == null)
+                return null;
+        }
+        return current;
+    }
+
+    private static ITypeSymbol? FindPatternMemberType(
+        ITypeSymbol type,
+        string name,
+        int position,
+        SemanticModel model)
+    {
+        var visited = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+        var pending = new Queue<ITypeSymbol>();
+        pending.Enqueue(type);
+        while (pending.Count > 0)
+        {
+            var current = pending.Dequeue();
+            if (!visited.Add(current))
+                continue;
+
+            foreach (var member in current.GetMembers(name))
+            {
+                if (member is not (IPropertySymbol or IFieldSymbol))
+                    continue;
+                if (member.IsStatic)
+                    continue;
+                var memberType = member switch
+                {
+                    IPropertySymbol property => property.Type,
+                    IFieldSymbol field => field.Type,
+                    _ => null
+                };
+                if (memberType == null)
+                    continue;
+                var within = GetAccessibilityWithin(model, position);
+                if (within != null && !model.Compilation.IsSymbolAccessibleWithin(member, within))
+                    continue;
+                return memberType;
+            }
+
+            if (current is INamedTypeSymbol named)
+            {
+                if (named.BaseType != null)
+                    pending.Enqueue(named.BaseType);
+                foreach (var iface in named.AllInterfaces)
+                    pending.Enqueue(iface);
+            }
+            else if (current is ITypeParameterSymbol typeParameter)
+            {
+                foreach (var constraint in typeParameter.ConstraintTypes)
+                    pending.Enqueue(constraint);
+            }
+        }
+        return null;
+    }
+
+    private static ISymbol? GetAccessibilityWithin(SemanticModel model, int position)
+    {
+        var enclosing = model.GetEnclosingSymbol(position);
+        return enclosing switch
+        {
+            INamedTypeSymbol type => type,
+            IAssemblySymbol assembly => assembly,
+            _ => enclosing?.ContainingType ?? (ISymbol?)enclosing?.ContainingAssembly
+        };
+    }
+
+    private static List<ITypeSymbol>? GetPositionalPatternElementTypes(
+        ITypeSymbol type,
+        int count,
+        int position,
+        SemanticModel model)
+    {
+        if (type is INamedTypeSymbol { IsTupleType: true } tuple)
+        {
+            if (tuple.TupleElements.Length != count)
+                return null;
+            return tuple.TupleElements.Select(e => e.Type).ToList();
+        }
+
+        var candidates = new List<IMethodSymbol>();
+        CollectDeconstructMethods(type, position, model, candidates, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default));
+        foreach (var method in candidates)
+        {
+            if (method.Parameters.Length != count || !method.ReturnsVoid)
+                continue;
+            if (!method.Parameters.All(p => p.RefKind == RefKind.Out))
+                continue;
+            return method.Parameters.Select(p => p.Type).ToList();
+        }
+
+        var within = GetAccessibilityWithin(model, position);
+        foreach (var symbol in model.LookupSymbols(position, name: "Deconstruct", includeReducedExtensionMethods: true))
+        {
+            if (symbol is not IMethodSymbol method || !method.IsExtensionMethod)
+                continue;
+            var offset = 0;
+            ITypeSymbol? receiverType;
+            if (method.ReceiverType != null)
+            {
+                receiverType = method.ReceiverType;
+            }
+            else
+            {
+                if (method.Parameters.Length < 1)
+                    continue;
+                receiverType = method.Parameters[0].Type;
+                offset = 1;
+            }
+            if (receiverType == null)
+                continue;
+            if (within != null && !model.Compilation.IsSymbolAccessibleWithin(method, within))
+                continue;
+            var conversion = model.Compilation.ClassifyConversion(type, receiverType);
+            if (!conversion.Exists || !(conversion.IsImplicit || conversion.IsIdentity))
+                continue;
+            if (method.Parameters.Length - offset != count || !method.ReturnsVoid)
+                continue;
+            if (!method.Parameters.Skip(offset).All(p => p.RefKind == RefKind.Out))
+                continue;
+            return method.Parameters.Skip(offset).Select(p => p.Type).ToList();
+        }
+
+        return null;
+    }
+
+    private static void CollectDeconstructMethods(
+        ITypeSymbol type,
+        int position,
+        SemanticModel model,
+        List<IMethodSymbol> methods,
+        HashSet<ITypeSymbol> visited)
+    {
+        if (!visited.Add(type))
+            return;
+        foreach (var member in type.GetMembers("Deconstruct"))
+        {
+            if (member is IMethodSymbol method)
+                methods.Add(method);
+        }
+        if (type is INamedTypeSymbol named)
+        {
+            if (named.BaseType != null)
+                CollectDeconstructMethods(named.BaseType, position, model, methods, visited);
+            foreach (var iface in named.AllInterfaces)
+                CollectDeconstructMethods(iface, position, model, methods, visited);
+        }
+        else if (type is ITypeParameterSymbol typeParameter)
+        {
+            foreach (var constraint in typeParameter.ConstraintTypes)
+                CollectDeconstructMethods(constraint, position, model, methods, visited);
+        }
     }
 
     private static bool IsImplicitlyTypedArrayElement(InvocationExpressionSyntax invocation)
@@ -2522,6 +2800,45 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return null;
 
         return targetTuple.Arguments[index].Expression;
+    }
+
+    private static bool IsExpressionTreeLambda(LambdaExpressionSyntax lambda, SemanticModel model)
+    {
+        var convertedType = model.GetTypeInfo(lambda).ConvertedType;
+        return convertedType is INamedTypeSymbol expressionType &&
+               expressionType.Arity == 1 &&
+               expressionType.Name == "Expression" &&
+               expressionType.ContainingNamespace?.ToDisplayString() == "System.Linq.Expressions";
+    }
+
+    private static bool IsExpressionTreeDiscardWithUnsupportedType(
+        SyntaxNode expression,
+        ITypeSymbol returnType,
+        SemanticModel model)
+    {
+        expression = UnwrapParentheses(expression);
+        if (expression.Parent is not LambdaExpressionSyntax lambda)
+            return false;
+        if (!IsExpressionTreeLambda(lambda, model))
+            return false;
+        return !IsExpressionTreeRepresentableType(returnType);
+    }
+
+    private static bool IsExpressionTreeRepresentableType(ITypeSymbol type)
+    {
+        if (type.SpecialType is SpecialType.System_Void
+            or SpecialType.System_TypedReference
+            or SpecialType.System_ArgIterator
+            or SpecialType.System_RuntimeArgumentHandle)
+        {
+            return type.SpecialType == SpecialType.System_Void;
+        }
+        if (type.IsRefLikeType ||
+            type.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer)
+            return false;
+        if (type is ITypeParameterSymbol typeParameter && typeParameter.AllowsRefLikeType)
+            return false;
+        return true;
     }
 
     private static bool IsVoidDelegateLambda(LambdaExpressionSyntax lambda, SemanticModel model)
