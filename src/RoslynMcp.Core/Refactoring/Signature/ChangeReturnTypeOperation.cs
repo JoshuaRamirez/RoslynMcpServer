@@ -1539,6 +1539,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     {
                         return false;
                     }
+                    if (label is CaseSwitchLabelSyntax valueLabel &&
+                        !CaseLabelAcceptsType(valueLabel, resultType, model))
+                    {
+                        return false;
+                    }
                 }
             }
             return true;
@@ -1699,6 +1704,37 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                !expressionConversion.IsUserDefined;
     }
 
+    private static bool CaseLabelAcceptsType(
+        CaseSwitchLabelSyntax label,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        if (inputType.TypeKind == TypeKind.Dynamic)
+            return true;
+
+        var expression = label.Value;
+        if (expression.IsKind(SyntaxKind.DefaultLiteralExpression))
+            return true;
+
+        if (expression.IsKind(SyntaxKind.NullLiteralExpression))
+        {
+            if (inputType.TypeKind == TypeKind.TypeParameter)
+                return true;
+            if (inputType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+                return true;
+            return inputType.IsReferenceType;
+        }
+
+        var expressionType = model.GetTypeInfo(expression).Type;
+        if (expressionType == null || expressionType.TypeKind == TypeKind.Error)
+            return true;
+
+        // An ordinary `case value:` label is a constant pattern over the
+        // governing expression, so the value must be implicitly convertible to
+        // the replacement input type without a user-defined operator.
+        return PatternConstantConvertible(expression, expressionType, inputType, model);
+    }
+
     private static bool SupportsRelationalPatterns(ITypeSymbol type)
     {
         if (type.TypeKind == TypeKind.Enum)
@@ -1750,6 +1786,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (declared != null && declared.TypeKind != TypeKind.Error)
                 effectiveType = declared;
         }
+        else
+        {
+            // An untyped recursive pattern unwraps a nullable input before
+            // resolving member and positional subpatterns: C# matches the
+            // underlying value, not the Nullable<T> wrapper's own members.
+            effectiveType = UnwrapNullableType(effectiveType);
+        }
 
         if (recursive.PropertyPatternClause != null)
         {
@@ -1778,7 +1821,18 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 return false;
             for (var i = 0; i < subpatterns.Count; i++)
             {
-                if (!PatternAcceptsType(subpatterns[i].Pattern, elementTypes[i], model))
+                // A named positional subpattern must use the tuple element or
+                // Deconstruct parameter name at that position; the pattern is
+                // not rebound when the input type changes.
+                if (subpatterns[i].NameColon != null &&
+                    !string.Equals(
+                        subpatterns[i].NameColon!.Name.Identifier.ValueText,
+                        elementTypes[i].Name,
+                        StringComparison.Ordinal))
+                {
+                    return false;
+                }
+                if (!PatternAcceptsType(subpatterns[i].Pattern, elementTypes[i].Type, model))
                     return false;
             }
         }
@@ -1998,7 +2052,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         };
     }
 
-    private static List<ITypeSymbol>? GetPositionalPatternElementTypes(
+    private static List<(ITypeSymbol Type, string Name)>? GetPositionalPatternElementTypes(
         ITypeSymbol type,
         int count,
         int position,
@@ -2008,7 +2062,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             if (tuple.TupleElements.Length != count)
                 return null;
-            return tuple.TupleElements.Select(e => e.Type).ToList();
+            return tuple.TupleElements.Select(e => (e.Type, e.Name)).ToList();
         }
 
         var within = GetAccessibilityWithin(model, position);
@@ -2044,7 +2098,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             if (applicable.Count != 1)
                 return null;
-            return applicable[0].Parameters.Select(p => p.Type).ToList();
+            return applicable[0].Parameters.Select(p => (p.Type, p.Name)).ToList();
         }
 
         var extensionCandidates = new List<IMethodSymbol>();
@@ -2087,7 +2141,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return null;
         var extension = extensionCandidates[0];
         var extensionOffset = extension.ReceiverType != null ? 0 : 1;
-        return extension.Parameters.Skip(extensionOffset).Select(p => p.Type).ToList();
+        return extension.Parameters.Skip(extensionOffset).Select(p => (p.Type, p.Name)).ToList();
     }
 
     private static bool HasSameDeconstructSignature(IMethodSymbol first, IMethodSymbol second)
@@ -3504,6 +3558,24 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     internal static bool IsVarInferredAssignment(InvocationExpressionSyntax invocation)
     {
         var node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
+        while (true)
+        {
+            var next = UnwrapParentheses(node);
+            if (next != node)
+            {
+                node = next;
+                continue;
+            }
+            // The null-forgiving operator has no runtime effect and the
+            // initializer is still inferred from the invocation's result.
+            if (node.Parent is PostfixUnaryExpressionSyntax suppress &&
+                suppress.IsKind(SyntaxKind.SuppressNullableWarningExpression))
+            {
+                node = suppress;
+                continue;
+            }
+            break;
+        }
         return node.Parent is EqualsValueClauseSyntax equals &&
                equals.Parent is VariableDeclaratorSyntax declarator &&
                declarator.Parent is VariableDeclarationSyntax declaration &&
