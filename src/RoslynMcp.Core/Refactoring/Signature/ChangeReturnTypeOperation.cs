@@ -1492,12 +1492,27 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         SemanticModel model)
     {
         var node = UnwrapParentheses(expression);
+        // A void result cannot be examined by a type test or a pattern.
+        if (resultType.SpecialType == SpecialType.System_Void)
+            return false;
+
         if (node.Parent is BinaryExpressionSyntax isType &&
             isType.IsKind(SyntaxKind.IsExpression) &&
             isType.Left == node &&
             isType.Right is TypeSyntax isTypeSyntax)
         {
             return PatternTypeCompatible(isTypeSyntax, resultType, model);
+        }
+
+        if (node.Parent is BinaryExpressionSyntax asExpression &&
+            asExpression.IsKind(SyntaxKind.AsExpression) &&
+            asExpression.Left == node &&
+            asExpression.Right is TypeSyntax asTypeSyntax)
+        {
+            // `x as T` performs a static type test like `x is T` and does not
+            // convert the operand to its old type, so the old converted type is
+            // not a constraint there either.
+            return PatternTypeCompatible(asTypeSyntax, resultType, model);
         }
 
         if (node.Parent is not IsPatternExpressionSyntax isPattern ||
@@ -1786,73 +1801,146 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         int position,
         SemanticModel model)
     {
-        var visited = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
-        var pending = new Queue<ITypeSymbol>();
-        pending.Enqueue(type);
-        while (pending.Count > 0)
+        var within = GetAccessibilityWithin(model, position);
+        // An interface (or a type parameter with several constraints) can
+        // inherit the same member name from more than one parent. Resolve the
+        // complete visible member set: a member declared in a more derived
+        // interface hides base declarations, and two unrelated declarations
+        // make the lookup ambiguous.
+        if (type is INamedTypeSymbol { TypeKind: TypeKind.Interface } ||
+            type is ITypeParameterSymbol)
         {
-            var current = pending.Dequeue();
-            if (!visited.Add(current))
-                continue;
+            var declaringTypes = new List<ITypeSymbol>();
+            CollectPatternMemberDeclaringTypes(type, declaringTypes, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default));
+            var members = new List<(ISymbol Symbol, ITypeSymbol Declaring, ITypeSymbol MemberType)>();
+            foreach (var declaring in declaringTypes)
+            {
+                foreach (var member in declaring.GetMembers(name))
+                {
+                    if (member.IsStatic)
+                        continue;
+                    var memberType = GetAccessiblePatternMemberType(member, within, model);
+                    if (memberType == null)
+                        continue;
+                    if (members.Any(m => SymbolEqualityComparer.Default.Equals(m.Symbol, member)))
+                        continue;
+                    members.Add((member, declaring, memberType));
+                }
+            }
 
-            var within = GetAccessibilityWithin(model, position);
+            var visible = members
+                .Where(candidate => !members.Any(other =>
+                    !SymbolEqualityComparer.Default.Equals(other.Symbol, candidate.Symbol) &&
+                    HidesPatternMember(other.Declaring, candidate.Declaring)))
+                .ToList();
+            return visible.Count == 1 ? visible[0].MemberType : null;
+        }
+
+        // A class or struct has single inheritance: the first accessible
+        // declaration found while walking the base chain hides the rest.
+        // Interface members are visible only through an interface input or a
+        // type-parameter constraint. A class that implements an interface
+        // (explicitly or not) does not surface those members to a property
+        // pattern on the class itself.
+        for (var current = type; current != null; current = GetPatternMemberBaseType(current))
+        {
+            var found = false;
+            ITypeSymbol? foundType = null;
             foreach (var member in current.GetMembers(name))
             {
                 if (member.IsStatic)
                     continue;
-                ITypeSymbol? memberType;
-                switch (member)
-                {
-                    case IPropertySymbol property:
-                        // A property pattern reads the member through its getter,
-                        // so a write-only or inaccessible getter cannot match.
-                        if (property.GetMethod == null)
-                            continue;
-                        if (within != null &&
-                            (!model.Compilation.IsSymbolAccessibleWithin(property, within) ||
-                             !model.Compilation.IsSymbolAccessibleWithin(property.GetMethod, within)))
-                        {
-                            continue;
-                        }
-                        memberType = property.Type;
-                        break;
-                    case IFieldSymbol field:
-                        if (within != null &&
-                            !model.Compilation.IsSymbolAccessibleWithin(field, within))
-                        {
-                            continue;
-                        }
-                        memberType = field.Type;
-                        break;
-                    default:
-                        continue;
-                }
+                var memberType = GetAccessiblePatternMemberType(member, within, model);
                 if (memberType == null)
                     continue;
-                return memberType;
+                if (found)
+                    return null;
+                found = true;
+                foundType = memberType;
             }
-
-            if (current is INamedTypeSymbol named)
-            {
-                if (named.BaseType != null)
-                    pending.Enqueue(named.BaseType);
-                // Interface members are visible only through an interface input or
-                // a type-parameter constraint. A class that implements an interface
-                // (explicitly or not) does not surface those members to a property
-                // pattern on the class itself.
-                if (named.TypeKind == TypeKind.Interface)
-                {
-                    foreach (var iface in named.AllInterfaces)
-                        pending.Enqueue(iface);
-                }
-            }
-            else if (current is ITypeParameterSymbol typeParameter)
-            {
-                foreach (var constraint in typeParameter.ConstraintTypes)
-                    pending.Enqueue(constraint);
-            }
+            if (found)
+                return foundType;
         }
         return null;
+    }
+
+    private static ITypeSymbol? GetPatternMemberBaseType(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol named)
+            return named.BaseType;
+        return null;
+    }
+
+    private static void CollectPatternMemberDeclaringTypes(
+        ITypeSymbol type,
+        List<ITypeSymbol> target,
+        HashSet<ITypeSymbol> visited)
+    {
+        if (!visited.Add(type))
+            return;
+        target.Add(type);
+        if (type is INamedTypeSymbol named)
+        {
+            if (named.BaseType != null)
+                CollectPatternMemberDeclaringTypes(named.BaseType, target, visited);
+            foreach (var iface in named.AllInterfaces)
+                CollectPatternMemberDeclaringTypes(iface, target, visited);
+        }
+        else if (type is ITypeParameterSymbol typeParameter)
+        {
+            foreach (var constraint in typeParameter.ConstraintTypes)
+                CollectPatternMemberDeclaringTypes(constraint, target, visited);
+        }
+    }
+
+    private static bool HidesPatternMember(ITypeSymbol derived, ITypeSymbol hidden)
+    {
+        if (SymbolEqualityComparer.Default.Equals(derived, hidden))
+            return false;
+        if (derived is not INamedTypeSymbol named)
+            return false;
+        foreach (var iface in named.AllInterfaces)
+        {
+            if (SymbolEqualityComparer.Default.Equals(iface, hidden))
+                return true;
+        }
+        for (var baseType = named.BaseType; baseType != null; baseType = baseType.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(baseType, hidden))
+                return true;
+        }
+        return false;
+    }
+
+    private static ITypeSymbol? GetAccessiblePatternMemberType(
+        ISymbol member,
+        ISymbol? within,
+        SemanticModel model)
+    {
+        switch (member)
+        {
+            case IPropertySymbol property:
+                // A property pattern reads the member through its getter,
+                // so a write-only or inaccessible getter cannot match.
+                if (property.GetMethod == null)
+                    return null;
+                if (within != null &&
+                    (!model.Compilation.IsSymbolAccessibleWithin(property, within) ||
+                     !model.Compilation.IsSymbolAccessibleWithin(property.GetMethod, within)))
+                {
+                    return null;
+                }
+                return property.Type;
+            case IFieldSymbol field:
+                if (within != null &&
+                    !model.Compilation.IsSymbolAccessibleWithin(field, within))
+                {
+                    return null;
+                }
+                return field.Type;
+            default:
+                return null;
+        }
     }
 
     private static ISymbol? GetAccessibilityWithin(SemanticModel model, int position)
@@ -1882,6 +1970,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         var within = GetAccessibilityWithin(model, position);
         var candidates = new List<IMethodSymbol>();
         CollectDeconstructMethods(type, position, model, candidates, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default));
+        var applicable = new List<IMethodSymbol>();
         foreach (var method in candidates)
         {
             if (method.IsStatic)
@@ -1894,9 +1983,23 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 continue;
             if (!method.Parameters.All(p => p.RefKind == RefKind.Out))
                 continue;
-            return method.Parameters.Select(p => p.Type).ToList();
+            // A derived override or `new` method with the same signature hides
+            // the base method; it is one candidate, not an ambiguity.
+            if (applicable.Any(existing => HasSameDeconstructSignature(existing, method)))
+                continue;
+            applicable.Add(method);
         }
 
+        // Two different applicable Deconstruct overloads make the implicit
+        // call ambiguous (CS0121), so only a unique method is accepted.
+        if (applicable.Count > 0)
+        {
+            if (applicable.Count != 1)
+                return null;
+            return applicable[0].Parameters.Select(p => p.Type).ToList();
+        }
+
+        var extensionCandidates = new List<IMethodSymbol>();
         foreach (var symbol in model.LookupSymbols(position, name: "Deconstruct", includeReducedExtensionMethods: true))
         {
             if (symbol is not IMethodSymbol method || !method.IsExtensionMethod)
@@ -1925,10 +2028,30 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 continue;
             if (!method.Parameters.Skip(offset).All(p => p.RefKind == RefKind.Out))
                 continue;
-            return method.Parameters.Skip(offset).Select(p => p.Type).ToList();
+            if (extensionCandidates.Any(existing => SymbolEqualityComparer.Default.Equals(existing, method)))
+                continue;
+            extensionCandidates.Add(method);
         }
 
-        return null;
+        if (extensionCandidates.Count != 1)
+            return null;
+        var extension = extensionCandidates[0];
+        var extensionOffset = extension.ReceiverType != null ? 0 : 1;
+        return extension.Parameters.Skip(extensionOffset).Select(p => p.Type).ToList();
+    }
+
+    private static bool HasSameDeconstructSignature(IMethodSymbol first, IMethodSymbol second)
+    {
+        if (first.Parameters.Length != second.Parameters.Length)
+            return false;
+        for (var i = 0; i < first.Parameters.Length; i++)
+        {
+            if (first.Parameters[i].RefKind != second.Parameters[i].RefKind)
+                return false;
+            if (!SymbolEqualityComparer.Default.Equals(first.Parameters[i].Type, second.Parameters[i].Type))
+                return false;
+        }
+        return true;
     }
 
     private static void CollectDeconstructMethods(
