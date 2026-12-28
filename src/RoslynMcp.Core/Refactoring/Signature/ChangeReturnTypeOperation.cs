@@ -1433,6 +1433,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (IsImplicitlyTypedArrayElement(invocation))
                 return;
 
+            // A tuple element in an implicitly typed tuple (`var t = (Get(), 0)`)
+            // is re-inferred too, so the result becomes (dynamic, int) with no
+            // conversion back to the old element type.
+            if (IsImplicitlyTypedTupleElement(invocation))
+                return;
+
             // A dynamic source only converts safely when the target is object or
             // dynamic (an identity conversion); any other target invokes the
             // runtime binder, so reject it.
@@ -1464,12 +1470,27 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             if (initializer.Parent is ImplicitArrayCreationExpressionSyntax)
                 return true;
-            if (initializer.Parent is not InitializerExpressionSyntax outer ||
-                !outer.IsKind(SyntaxKind.ArrayInitializerExpression))
+            // Advance one initializer level at a time so a multidimensional
+            // initializer (`new[,] { { Get() } }`) reaches the outer array.
+            node = initializer;
+        }
+        return false;
+    }
+
+    private static bool IsImplicitlyTypedTupleElement(InvocationExpressionSyntax invocation)
+    {
+        SyntaxNode node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
+        while (node.Parent is ArgumentSyntax argument &&
+               argument.Parent is TupleExpressionSyntax tuple)
+        {
+            if (tuple.Parent is EqualsValueClauseSyntax equals &&
+                equals.Parent is VariableDeclaratorSyntax declarator &&
+                declarator.Parent is VariableDeclarationSyntax declaration &&
+                declaration.Type.IsVar)
             {
-                break;
+                return true;
             }
-            node = outer;
+            node = tuple;
         }
         return false;
     }
@@ -1577,6 +1598,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             method.Parameters.Select(parameter => $"{parameter.RefKind}:{parameter.Type.ToDisplayString()}"));
     }
 
+    private static string MethodHidingSignature(IMethodSymbol method)
+    {
+        return $"{method.Arity}:{ParameterSignature(method)}";
+    }
+
     private static bool IsZeroArgumentApplicable(IMethodSymbol method)
     {
         if (method.IsStatic || method.Arity != 0)
@@ -1668,6 +1694,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             // Normal member lookup on a class or struct: the most derived
             // declaring type with an applicable member wins over base types,
             // and optional-parameter overloads compete with parameterless ones.
+            var hiddenSignatures = new HashSet<string>(StringComparer.Ordinal);
             for (var current = type; current != null; current = current.BaseType)
             {
                 var members = current.GetMembers(name);
@@ -1677,16 +1704,23 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 // base member with the same name in C# member lookup.
                 if (members.Any(member => member is not IMethodSymbol))
                     return;
-                var level = members
-                    .OfType<IMethodSymbol>()
+                var methods = members.OfType<IMethodSymbol>().ToList();
+                var level = methods
                     .Where(method =>
                         IsZeroArgumentApplicable(method) &&
+                        !hiddenSignatures.Contains(MethodHidingSignature(method)) &&
                         IsAccessibleWithin(method, withinType, compilation, type))
                     .ToList();
-                if (level.Count == 0)
-                    continue;
-                AddBestZeroArgumentOverload(level, results);
-                return;
+                if (level.Count > 0)
+                {
+                    AddBestZeroArgumentOverload(level, results);
+                    return;
+                }
+                // A method declared at this level hides base methods with the
+                // same signature even when it is static, generic or otherwise
+                // not applicable to the await/using pattern.
+                foreach (var method in methods)
+                    hiddenSignatures.Add(MethodHidingSignature(method));
             }
             return;
         }
@@ -1812,18 +1846,51 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         }
 
         var hasIsCompleted = false;
-        for (var currentAwaiter = awaiterType; currentAwaiter != null; currentAwaiter = currentAwaiter.BaseType)
+        if (awaiterType is INamedTypeSymbol namedAwaiter && namedAwaiter.TypeKind == TypeKind.Interface)
         {
-            var members = currentAwaiter.GetMembers("IsCompleted");
-            if (members.Length == 0)
-                continue;
-            hasIsCompleted = members.OfType<IPropertySymbol>().Any(property =>
-                !property.IsStatic &&
-                property.Parameters.Length == 0 &&
-                property.Type.SpecialType == SpecialType.System_Boolean &&
-                property.GetMethod != null &&
-                IsAccessibleWithin(property.GetMethod, withinType, compilation, awaiterType));
-            break;
+            // An interface awaiter inherits IsCompleted from its base interfaces,
+            // because the interface itself has no BaseType chain.
+            var interfaceLevels = new List<INamedTypeSymbol> { namedAwaiter };
+            interfaceLevels.AddRange(namedAwaiter.AllInterfaces);
+            foreach (var level in interfaceLevels)
+            {
+                var members = level.GetMembers("IsCompleted");
+                if (members.Length == 0)
+                    continue;
+                // A more derived interface that declares IsCompleted hides a base
+                // interface declaration of the same name.
+                if (interfaceLevels.Any(other =>
+                        !SymbolEqualityComparer.Default.Equals(other, level) &&
+                        other.AllInterfaces.Any(baseInterface =>
+                            SymbolEqualityComparer.Default.Equals(baseInterface, level)) &&
+                        other.GetMembers("IsCompleted").Length > 0))
+                {
+                    continue;
+                }
+                hasIsCompleted = members.OfType<IPropertySymbol>().Any(property =>
+                    !property.IsStatic &&
+                    property.Parameters.Length == 0 &&
+                    property.Type.SpecialType == SpecialType.System_Boolean &&
+                    property.GetMethod != null &&
+                    IsAccessibleWithin(property.GetMethod, withinType, compilation, awaiterType));
+                break;
+            }
+        }
+        else
+        {
+            for (var currentAwaiter = awaiterType; currentAwaiter != null; currentAwaiter = currentAwaiter.BaseType)
+            {
+                var members = currentAwaiter.GetMembers("IsCompleted");
+                if (members.Length == 0)
+                    continue;
+                hasIsCompleted = members.OfType<IPropertySymbol>().Any(property =>
+                    !property.IsStatic &&
+                    property.Parameters.Length == 0 &&
+                    property.Type.SpecialType == SpecialType.System_Boolean &&
+                    property.GetMethod != null &&
+                    IsAccessibleWithin(property.GetMethod, withinType, compilation, awaiterType));
+                break;
+            }
         }
         var getResultMethods = FindZeroArgumentMethods(awaiterType, "GetResult", withinType, compilation);
         // Two unrelated inherited interface GetResult declarations make the
