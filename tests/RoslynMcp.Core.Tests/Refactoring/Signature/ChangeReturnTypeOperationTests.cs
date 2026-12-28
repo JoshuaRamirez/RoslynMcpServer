@@ -6275,5 +6275,162 @@ public class ChangeReturnTypeOperationTests
         }
     }
 
+    [SkippableFact]
+    public async Task ChangeReturnType_AmbiguousInheritedIsCompletedAwaiter_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public interface ILeft
+            {
+                bool IsCompleted { get; }
+            }
+
+            public interface IRight
+            {
+                bool IsCompleted { get; }
+            }
+
+            public interface IAwaiter : ILeft, IRight, INotifyCompletion
+            {
+                void GetResult();
+            }
+
+            public class PatternAsync
+            {
+                public Awaitable DisposeAsync() => default;
+            }
+
+            public class Awaitable
+            {
+                public IAwaiter GetAwaiter() => default;
+            }
+
+            public class Worker
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "PatternAsync"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_IsCompletedFromTypeParameterConstraint_StillSucceeds()
+    {
+        const string source = """
+            using System;
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public class ResourceA : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public interface IAwaiter : INotifyCompletion
+            {
+                bool IsCompleted { get; }
+                void GetResult();
+            }
+
+            public class Awaitable<TAwaiter> where TAwaiter : IAwaiter
+            {
+                public TAwaiter GetAwaiter() => default;
+            }
+
+            public class PatternAsync<TAwaiter> where TAwaiter : IAwaiter
+            {
+                public Awaitable<TAwaiter> DisposeAsync() => default;
+            }
+
+            public class Worker<TAwaiter> where TAwaiter : IAwaiter
+            {
+                public ResourceA Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "PatternAsync<TAwaiter>"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public PatternAsync<TAwaiter> Get() => default;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ConditionalExpressionVarInferenceDynamic_StillSucceeds()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    var flag = true;
+                    var value = flag ? Get() : 0;
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "dynamic"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public dynamic Get() => 7;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     #endregion
 }

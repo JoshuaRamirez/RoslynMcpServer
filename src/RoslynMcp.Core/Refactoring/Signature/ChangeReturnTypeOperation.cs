@@ -1439,6 +1439,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (IsImplicitlyTypedTupleElement(invocation))
                 return;
 
+            // An operand of a conditional expression used to infer a `var`
+            // local is re-inferred: a dynamic operand makes the conditional
+            // expression dynamic with no conversion back to the old type.
+            if (IsImplicitlyTypedConditionalOperand(invocation))
+                return;
+
             // A dynamic source only converts safely when the target is object or
             // dynamic (an identity conversion); any other target invokes the
             // runtime binder, so reject it.
@@ -1491,6 +1497,26 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 return true;
             }
             node = tuple;
+        }
+        return false;
+    }
+
+    private static bool IsImplicitlyTypedConditionalOperand(InvocationExpressionSyntax invocation)
+    {
+        SyntaxNode node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
+        while (node.Parent is ConditionalExpressionSyntax conditional &&
+               (conditional.WhenTrue == node || conditional.WhenFalse == node))
+        {
+            var unwrapped = UnwrapParentheses(conditional);
+            if (unwrapped.Parent is EqualsValueClauseSyntax equals &&
+                equals.Value == unwrapped &&
+                equals.Parent is VariableDeclaratorSyntax declarator &&
+                declarator.Parent is VariableDeclarationSyntax declaration &&
+                declaration.Type.IsVar)
+            {
+                return true;
+            }
+            node = unwrapped;
         }
         return false;
     }
@@ -1845,53 +1871,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 return false;
         }
 
-        var hasIsCompleted = false;
-        if (awaiterType is INamedTypeSymbol namedAwaiter && namedAwaiter.TypeKind == TypeKind.Interface)
-        {
-            // An interface awaiter inherits IsCompleted from its base interfaces,
-            // because the interface itself has no BaseType chain.
-            var interfaceLevels = new List<INamedTypeSymbol> { namedAwaiter };
-            interfaceLevels.AddRange(namedAwaiter.AllInterfaces);
-            foreach (var level in interfaceLevels)
-            {
-                var members = level.GetMembers("IsCompleted");
-                if (members.Length == 0)
-                    continue;
-                // A more derived interface that declares IsCompleted hides a base
-                // interface declaration of the same name.
-                if (interfaceLevels.Any(other =>
-                        !SymbolEqualityComparer.Default.Equals(other, level) &&
-                        other.AllInterfaces.Any(baseInterface =>
-                            SymbolEqualityComparer.Default.Equals(baseInterface, level)) &&
-                        other.GetMembers("IsCompleted").Length > 0))
-                {
-                    continue;
-                }
-                hasIsCompleted = members.OfType<IPropertySymbol>().Any(property =>
-                    !property.IsStatic &&
-                    property.Parameters.Length == 0 &&
-                    property.Type.SpecialType == SpecialType.System_Boolean &&
-                    property.GetMethod != null &&
-                    IsAccessibleWithin(property.GetMethod, withinType, compilation, awaiterType));
-                break;
-            }
-        }
-        else
-        {
-            for (var currentAwaiter = awaiterType; currentAwaiter != null; currentAwaiter = currentAwaiter.BaseType)
-            {
-                var members = currentAwaiter.GetMembers("IsCompleted");
-                if (members.Length == 0)
-                    continue;
-                hasIsCompleted = members.OfType<IPropertySymbol>().Any(property =>
-                    !property.IsStatic &&
-                    property.Parameters.Length == 0 &&
-                    property.Type.SpecialType == SpecialType.System_Boolean &&
-                    property.GetMethod != null &&
-                    IsAccessibleWithin(property.GetMethod, withinType, compilation, awaiterType));
-                break;
-            }
-        }
+        var hasIsCompleted = HasAccessibleIsCompletedProperty(awaiterType, withinType, compilation);
         var getResultMethods = FindZeroArgumentMethods(awaiterType, "GetResult", withinType, compilation);
         // Two unrelated inherited interface GetResult declarations make the
         // implicit await result call ambiguous; require a unique candidate.
@@ -1899,6 +1879,122 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return false;
 
         return hasIsCompleted;
+    }
+
+    private static bool HasAccessibleIsCompletedProperty(
+        ITypeSymbol awaiterType,
+        INamedTypeSymbol? withinType,
+        Compilation compilation)
+    {
+        bool IsValid(IPropertySymbol property) =>
+            !property.IsStatic &&
+            property.Parameters.Length == 0 &&
+            property.Type.SpecialType == SpecialType.System_Boolean &&
+            property.GetMethod != null &&
+            IsAccessibleWithin(property.GetMethod, withinType, compilation, awaiterType);
+
+        if (awaiterType is ITypeParameterSymbol typeParameter)
+        {
+            // A type parameter's members come from its constraint types. C#
+            // lookup gives a class constraint precedence over interface
+            // constraints.
+            var classProperties = new List<IPropertySymbol>();
+            var classInvalid = false;
+            foreach (var constraint in typeParameter.ConstraintTypes)
+            {
+                if (constraint.TypeKind == TypeKind.Interface)
+                    continue;
+                CollectClassIsCompleted(constraint, IsValid, classProperties, ref classInvalid);
+            }
+            if (classProperties.Count > 0 || classInvalid)
+                return !classInvalid && classProperties.Count == 1;
+
+            var interfaceProperties = new List<IPropertySymbol>();
+            var interfaceInvalid = false;
+            foreach (var constraint in typeParameter.ConstraintTypes)
+            {
+                if (constraint.TypeKind != TypeKind.Interface)
+                    continue;
+                CollectInterfaceIsCompleted(
+                    (INamedTypeSymbol)constraint, IsValid, interfaceProperties, ref interfaceInvalid);
+            }
+            return !interfaceInvalid && interfaceProperties.Count == 1;
+        }
+
+        if (awaiterType is INamedTypeSymbol namedAwaiter && namedAwaiter.TypeKind == TypeKind.Interface)
+        {
+            // An interface awaiter inherits IsCompleted from its base interfaces,
+            // because the interface itself has no BaseType chain. Two unrelated
+            // inherited declarations make the await pattern ambiguous.
+            var interfaceProperties = new List<IPropertySymbol>();
+            var interfaceInvalid = false;
+            CollectInterfaceIsCompleted(namedAwaiter, IsValid, interfaceProperties, ref interfaceInvalid);
+            return !interfaceInvalid && interfaceProperties.Count == 1;
+        }
+
+        for (var currentAwaiter = awaiterType; currentAwaiter != null; currentAwaiter = currentAwaiter.BaseType)
+        {
+            var members = currentAwaiter.GetMembers("IsCompleted");
+            if (members.Length == 0)
+                continue;
+            var matches = members.OfType<IPropertySymbol>().Where(IsValid).ToList();
+            return matches.Count == 1;
+        }
+        return false;
+    }
+
+    private static void CollectClassIsCompleted(
+        ITypeSymbol type,
+        Func<IPropertySymbol, bool> isValid,
+        List<IPropertySymbol> results,
+        ref bool hasInvalid)
+    {
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            var members = current.GetMembers("IsCompleted");
+            if (members.Length == 0)
+                continue;
+            foreach (var member in members)
+            {
+                if (member is IPropertySymbol property && isValid(property))
+                    results.Add(property);
+                else
+                    hasInvalid = true;
+            }
+            return;
+        }
+    }
+
+    private static void CollectInterfaceIsCompleted(
+        INamedTypeSymbol interfaceType,
+        Func<IPropertySymbol, bool> isValid,
+        List<IPropertySymbol> results,
+        ref bool hasInvalid)
+    {
+        var interfaceLevels = new List<INamedTypeSymbol> { interfaceType };
+        interfaceLevels.AddRange(interfaceType.AllInterfaces);
+        foreach (var level in interfaceLevels)
+        {
+            var members = level.GetMembers("IsCompleted");
+            if (members.Length == 0)
+                continue;
+            // A more derived interface that declares IsCompleted hides a base
+            // interface declaration of the same name.
+            var hiddenByDerived = interfaceLevels.Any(other =>
+                !SymbolEqualityComparer.Default.Equals(other, level) &&
+                other.AllInterfaces.Any(baseInterface =>
+                    SymbolEqualityComparer.Default.Equals(baseInterface, level)) &&
+                other.GetMembers("IsCompleted").Length > 0);
+            if (hiddenByDerived)
+                continue;
+            foreach (var member in members)
+            {
+                if (member is IPropertySymbol property && isValid(property))
+                    results.Add(property);
+                else
+                    hasInvalid = true;
+            }
+        }
     }
 
     private static bool ExtensionReceiverCanBeTemporary(IMethodSymbol method)
