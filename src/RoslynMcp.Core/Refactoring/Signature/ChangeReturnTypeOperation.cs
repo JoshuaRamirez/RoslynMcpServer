@@ -1492,6 +1492,14 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         SemanticModel model)
     {
         var node = UnwrapParentheses(expression);
+        if (node.Parent is BinaryExpressionSyntax isType &&
+            isType.IsKind(SyntaxKind.IsExpression) &&
+            isType.Left == node &&
+            isType.Right is TypeSyntax isTypeSyntax)
+        {
+            return PatternTypeCompatible(isTypeSyntax, resultType, model);
+        }
+
         if (node.Parent is not IsPatternExpressionSyntax isPattern ||
             isPattern.Expression != node)
         {
@@ -1526,8 +1534,10 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                        PatternAcceptsType(binary.Right, inputType, model);
             case RecursivePatternSyntax recursive:
                 return RecursivePatternAcceptsType(recursive, inputType, model);
-            case RelationalPatternSyntax:
-            case ConstantPatternSyntax:
+            case RelationalPatternSyntax relational:
+                return RelationalPatternAcceptsType(relational, inputType, model);
+            case ConstantPatternSyntax constant:
+                return ConstantPatternAcceptsType(constant, inputType, model);
             case VarPatternSyntax:
             case DiscardPatternSyntax:
                 return true;
@@ -1568,6 +1578,113 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                conversion.IsReference ||
                conversion.IsBoxing ||
                conversion.IsUnboxing;
+    }
+
+    private static bool ConstantPatternAcceptsType(
+        ConstantPatternSyntax constant,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        var expression = constant.Expression;
+        if (expression.IsKind(SyntaxKind.DefaultLiteralExpression))
+            return true;
+
+        if (expression.IsKind(SyntaxKind.NullLiteralExpression))
+        {
+            if (inputType.TypeKind == TypeKind.TypeParameter)
+                return true;
+            if (inputType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+                return true;
+            return inputType.IsReferenceType;
+        }
+
+        var expressionType = model.GetTypeInfo(expression).Type;
+        if (expressionType == null || expressionType.TypeKind == TypeKind.Error)
+            return true;
+
+        return PatternConstantConvertible(expression, expressionType, inputType, model);
+    }
+
+    private static bool RelationalPatternAcceptsType(
+        RelationalPatternSyntax relational,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        if (!SupportsRelationalPatterns(UnwrapNullableType(inputType)))
+            return false;
+
+        var expression = relational.Expression;
+        if (expression.IsKind(SyntaxKind.DefaultLiteralExpression))
+            return true;
+
+        var expressionType = model.GetTypeInfo(expression).Type;
+        if (expressionType == null || expressionType.TypeKind == TypeKind.Error)
+            return true;
+
+        return PatternConstantConvertible(expression, expressionType, inputType, model);
+    }
+
+    private static bool PatternConstantConvertible(
+        ExpressionSyntax expression,
+        ITypeSymbol constantType,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        // The constant must be implicitly convertible to the replacement input
+        // type. Nullable inputs accept the constant through the nullable
+        // conversion; object and interface inputs accept it through boxing or a
+        // reference conversion. Numeric narrowing only works when the constant
+        // value fits the target type (implicit constant conversion).
+        var conversion = model.Compilation.ClassifyConversion(constantType, inputType);
+        if (conversion.Exists &&
+            (conversion.IsIdentity || conversion.IsImplicit ||
+             conversion.IsBoxing || conversion.IsReference))
+        {
+            return true;
+        }
+
+        if (!conversion.Exists && !constantType.IsValueType)
+            return false;
+
+        var expressionConversion = model.ClassifyConversion(expression, inputType);
+        return expressionConversion.Exists && expressionConversion.IsImplicit;
+    }
+
+    private static bool SupportsRelationalPatterns(ITypeSymbol type)
+    {
+        if (type.TypeKind == TypeKind.Enum)
+            return true;
+        switch (type.SpecialType)
+        {
+            case SpecialType.System_SByte:
+            case SpecialType.System_Byte:
+            case SpecialType.System_Int16:
+            case SpecialType.System_UInt16:
+            case SpecialType.System_Int32:
+            case SpecialType.System_UInt32:
+            case SpecialType.System_Int64:
+            case SpecialType.System_UInt64:
+            case SpecialType.System_Single:
+            case SpecialType.System_Double:
+            case SpecialType.System_Decimal:
+            case SpecialType.System_Char:
+            case SpecialType.System_IntPtr:
+            case SpecialType.System_UIntPtr:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static ITypeSymbol UnwrapNullableType(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol named &&
+            named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T &&
+            named.TypeArguments.Length == 1)
+        {
+            return named.TypeArguments[0];
+        }
+        return type;
     }
 
     private static bool RecursivePatternAcceptsType(
@@ -1678,22 +1795,39 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (!visited.Add(current))
                 continue;
 
+            var within = GetAccessibilityWithin(model, position);
             foreach (var member in current.GetMembers(name))
             {
-                if (member is not (IPropertySymbol or IFieldSymbol))
-                    continue;
                 if (member.IsStatic)
                     continue;
-                var memberType = member switch
+                ITypeSymbol? memberType;
+                switch (member)
                 {
-                    IPropertySymbol property => property.Type,
-                    IFieldSymbol field => field.Type,
-                    _ => null
-                };
+                    case IPropertySymbol property:
+                        // A property pattern reads the member through its getter,
+                        // so a write-only or inaccessible getter cannot match.
+                        if (property.GetMethod == null)
+                            continue;
+                        if (within != null &&
+                            (!model.Compilation.IsSymbolAccessibleWithin(property, within) ||
+                             !model.Compilation.IsSymbolAccessibleWithin(property.GetMethod, within)))
+                        {
+                            continue;
+                        }
+                        memberType = property.Type;
+                        break;
+                    case IFieldSymbol field:
+                        if (within != null &&
+                            !model.Compilation.IsSymbolAccessibleWithin(field, within))
+                        {
+                            continue;
+                        }
+                        memberType = field.Type;
+                        break;
+                    default:
+                        continue;
+                }
                 if (memberType == null)
-                    continue;
-                var within = GetAccessibilityWithin(model, position);
-                if (within != null && !model.Compilation.IsSymbolAccessibleWithin(member, within))
                     continue;
                 return memberType;
             }
@@ -1702,8 +1836,15 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             {
                 if (named.BaseType != null)
                     pending.Enqueue(named.BaseType);
-                foreach (var iface in named.AllInterfaces)
-                    pending.Enqueue(iface);
+                // Interface members are visible only through an interface input or
+                // a type-parameter constraint. A class that implements an interface
+                // (explicitly or not) does not surface those members to a property
+                // pattern on the class itself.
+                if (named.TypeKind == TypeKind.Interface)
+                {
+                    foreach (var iface in named.AllInterfaces)
+                        pending.Enqueue(iface);
+                }
             }
             else if (current is ITypeParameterSymbol typeParameter)
             {
@@ -1738,10 +1879,17 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return tuple.TupleElements.Select(e => e.Type).ToList();
         }
 
+        var within = GetAccessibilityWithin(model, position);
         var candidates = new List<IMethodSymbol>();
         CollectDeconstructMethods(type, position, model, candidates, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default));
         foreach (var method in candidates)
         {
+            if (method.IsStatic)
+                continue;
+            // The positional pattern binds only a Deconstruct method that is
+            // accessible from the pattern site.
+            if (within != null && !model.Compilation.IsSymbolAccessibleWithin(method, within))
+                continue;
             if (method.Parameters.Length != count || !method.ReturnsVoid)
                 continue;
             if (!method.Parameters.All(p => p.RefKind == RefKind.Out))
@@ -1749,7 +1897,6 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return method.Parameters.Select(p => p.Type).ToList();
         }
 
-        var within = GetAccessibilityWithin(model, position);
         foreach (var symbol in model.LookupSymbols(position, name: "Deconstruct", includeReducedExtensionMethods: true))
         {
             if (symbol is not IMethodSymbol method || !method.IsExtensionMethod)
@@ -1802,8 +1949,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             if (named.BaseType != null)
                 CollectDeconstructMethods(named.BaseType, position, model, methods, visited);
-            foreach (var iface in named.AllInterfaces)
-                CollectDeconstructMethods(iface, position, model, methods, visited);
+            if (named.TypeKind == TypeKind.Interface)
+            {
+                foreach (var iface in named.AllInterfaces)
+                    CollectDeconstructMethods(iface, position, model, methods, visited);
+            }
         }
         else if (type is ITypeParameterSymbol typeParameter)
         {
