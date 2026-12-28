@@ -1421,6 +1421,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             targetExpression = conditionalAccess;
         }
 
+        // A type pattern examines the value at run time and does not convert
+        // the operand to its old type, so the old converted type is not a
+        // constraint there. Only accept the pattern when the new result type
+        // can still be handled by the pattern.
+        if (IsTypePatternTestContext(targetExpression, resultType, model))
+            return;
+
         var converted = model.GetTypeInfo(targetExpression).ConvertedType;
         if (converted == null || converted.TypeKind == TypeKind.Error)
             return;
@@ -1466,6 +1473,65 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         throw new RefactoringException(
             ErrorCodes.ReturnTypeIncompatible,
             "New return type is not compatible with an invocation result context.");
+    }
+
+    private static bool IsTypePatternTestContext(
+        SyntaxNode expression,
+        ITypeSymbol resultType,
+        SemanticModel model)
+    {
+        var node = UnwrapParentheses(expression);
+        if (node.Parent is not IsPatternExpressionSyntax isPattern ||
+            isPattern.Expression != node)
+        {
+            return false;
+        }
+
+        return PatternAcceptsType(isPattern.Pattern, resultType, model);
+    }
+
+    private static bool PatternAcceptsType(
+        PatternSyntax pattern,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        if (inputType.TypeKind == TypeKind.Dynamic)
+            return true;
+
+        switch (pattern)
+        {
+            case DeclarationPatternSyntax declaration:
+                return PatternTypeCompatible(declaration.Type, inputType, model);
+            case TypePatternSyntax typePattern:
+                return PatternTypeCompatible(typePattern.Type, inputType, model);
+            case ParenthesizedPatternSyntax parenthesized:
+                return PatternAcceptsType(parenthesized.Pattern, inputType, model);
+            case UnaryPatternSyntax unary when unary.Pattern is not null:
+                return PatternAcceptsType(unary.Pattern, inputType, model);
+            case BinaryPatternSyntax binary:
+                return binary.Left is not null &&
+                       binary.Right is not null &&
+                       PatternAcceptsType(binary.Left, inputType, model) &&
+                       PatternAcceptsType(binary.Right, inputType, model);
+            case RecursivePatternSyntax recursive:
+                return recursive.Type == null ||
+                       PatternTypeCompatible(recursive.Type, inputType, model);
+            default:
+                return false;
+        }
+    }
+
+    private static bool PatternTypeCompatible(
+        TypeSyntax typeSyntax,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        var patternType = model.GetTypeInfo(typeSyntax).Type;
+        if (patternType == null || patternType.TypeKind == TypeKind.Error)
+            return true;
+        if (patternType.TypeKind == TypeKind.Dynamic)
+            return true;
+        return model.Compilation.ClassifyConversion(inputType, patternType).Exists;
     }
 
     private static bool IsImplicitlyTypedArrayElement(InvocationExpressionSyntax invocation)
@@ -1633,7 +1699,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     {
         if (method.IsStatic || method.Arity != 0)
             return false;
-        return method.Parameters.All(parameter => parameter.IsOptional);
+        // A trailing `params` parameter can be supplied in expanded form with
+        // no arguments, so the method is applicable to a zero-argument call.
+        return method.Parameters.All(parameter => parameter.IsOptional || parameter.IsParams);
     }
 
     private static void AddBestZeroArgumentOverload(List<IMethodSymbol> applicable, List<IMethodSymbol> results)
@@ -1990,7 +2058,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             foreach (var member in members)
             {
                 if (member is IPropertySymbol property && isValid(property))
-                    results.Add(property);
+                {
+                    // The same declaration can be reached through more than one
+                    // constraint traversal (for example ILeft and IRight both
+                    // inheriting ICompletion), so collect it only once.
+                    if (!results.Any(existing => SymbolEqualityComparer.Default.Equals(existing, property)))
+                        results.Add(property);
+                }
                 else
                     hasInvalid = true;
             }
@@ -2452,7 +2526,19 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     private static bool IsVoidDelegateLambda(LambdaExpressionSyntax lambda, SemanticModel model)
     {
-        if (model.GetTypeInfo(lambda).ConvertedType is not INamedTypeSymbol
+        var convertedType = model.GetTypeInfo(lambda).ConvertedType;
+        if (convertedType is INamedTypeSymbol expressionType &&
+            expressionType.Arity == 1 &&
+            expressionType.Name == "Expression" &&
+            expressionType.ContainingNamespace?.ToDisplayString() == "System.Linq.Expressions")
+        {
+            // An expression-tree lambda still discards its body the same way
+            // the wrapped delegate does; Expression<TDelegate> itself has no
+            // DelegateInvokeMethod.
+            convertedType = expressionType.TypeArguments[0];
+        }
+
+        if (convertedType is not INamedTypeSymbol
             {
                 DelegateInvokeMethod: { } invoke
             })
