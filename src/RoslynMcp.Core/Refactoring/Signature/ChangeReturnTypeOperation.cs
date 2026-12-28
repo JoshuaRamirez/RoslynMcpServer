@@ -1515,6 +1515,35 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return PatternTypeCompatible(asTypeSyntax, resultType, model);
         }
 
+        if (node.Parent is SwitchExpressionSyntax switchExpression &&
+            switchExpression.GoverningExpression == node)
+        {
+            // A switch expression examines its governing expression with each
+            // arm pattern like `is`, so the old converted type is not a
+            // constraint and each arm pattern must still accept the new type.
+            return switchExpression.Arms.All(arm =>
+                PatternAcceptsType(arm.Pattern, resultType, model));
+        }
+
+        if (node.Parent is SwitchStatementSyntax switchStatement &&
+            switchStatement.Expression == node)
+        {
+            // A switch statement tests its governing expression with each
+            // case pattern instead of converting it to the old type.
+            foreach (var section in switchStatement.Sections)
+            {
+                foreach (var label in section.Labels)
+                {
+                    if (label is CasePatternSwitchLabelSyntax patternLabel &&
+                        !PatternAcceptsType(patternLabel.Pattern, resultType, model))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         if (node.Parent is not IsPatternExpressionSyntax isPattern ||
             isPattern.Expression != node)
         {
@@ -1650,8 +1679,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         // conversion; object and interface inputs accept it through boxing or a
         // reference conversion. Numeric narrowing only works when the constant
         // value fits the target type (implicit constant conversion).
+        // A pattern constant is never converted with a user-defined operator, so
+        // a user-defined conversion cannot make the constant pattern compile.
         var conversion = model.Compilation.ClassifyConversion(constantType, inputType);
         if (conversion.Exists &&
+            !conversion.IsUserDefined &&
             (conversion.IsIdentity || conversion.IsImplicit ||
              conversion.IsBoxing || conversion.IsReference))
         {
@@ -1662,7 +1694,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return false;
 
         var expressionConversion = model.ClassifyConversion(expression, inputType);
-        return expressionConversion.Exists && expressionConversion.IsImplicit;
+        return expressionConversion.Exists &&
+               expressionConversion.IsImplicit &&
+               !expressionConversion.IsUserDefined;
     }
 
     private static bool SupportsRelationalPatterns(ITypeSymbol type)
@@ -1812,28 +1846,33 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             var declaringTypes = new List<ITypeSymbol>();
             CollectPatternMemberDeclaringTypes(type, declaringTypes, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default));
-            var members = new List<(ISymbol Symbol, ITypeSymbol Declaring, ITypeSymbol MemberType)>();
+            var members = new List<(ISymbol Symbol, ITypeSymbol Declaring)>();
             foreach (var declaring in declaringTypes)
             {
                 foreach (var member in declaring.GetMembers(name))
                 {
-                    if (member.IsStatic)
-                        continue;
-                    var memberType = GetAccessiblePatternMemberType(member, within, model);
-                    if (memberType == null)
+                    if (member.IsImplicitlyDeclared)
                         continue;
                     if (members.Any(m => SymbolEqualityComparer.Default.Equals(m.Symbol, member)))
                         continue;
-                    members.Add((member, declaring, memberType));
+                    members.Add((member, declaring));
                 }
             }
 
+            // Name hiding applies before member kind or staticness is checked,
+            // so a hiding declaration that cannot be used by a property pattern
+            // rejects the lookup instead of falling back to a base member.
             var visible = members
                 .Where(candidate => !members.Any(other =>
                     !SymbolEqualityComparer.Default.Equals(other.Symbol, candidate.Symbol) &&
                     HidesPatternMember(other.Declaring, candidate.Declaring)))
                 .ToList();
-            return visible.Count == 1 ? visible[0].MemberType : null;
+            if (visible.Count != 1)
+                return null;
+            var single = visible[0].Symbol;
+            if (single.IsStatic)
+                return null;
+            return GetAccessiblePatternMemberType(single, within, model);
         }
 
         // A class or struct has single inheritance: the first accessible
@@ -1844,22 +1883,27 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         // pattern on the class itself.
         for (var current = type; current != null; current = GetPatternMemberBaseType(current))
         {
-            var found = false;
+            var declarations = current.GetMembers(name)
+                .Where(member => !member.IsImplicitlyDeclared)
+                .ToList();
+            if (declarations.Count == 0)
+                continue;
+            // The first declaration found in the base chain hides every base
+            // declaration even when it is static, a method, or unusable by a
+            // property pattern, so the lookup is rejected in that case.
             ITypeSymbol? foundType = null;
-            foreach (var member in current.GetMembers(name))
+            foreach (var member in declarations)
             {
                 if (member.IsStatic)
-                    continue;
+                    return null;
                 var memberType = GetAccessiblePatternMemberType(member, within, model);
                 if (memberType == null)
-                    continue;
-                if (found)
                     return null;
-                found = true;
+                if (foundType != null)
+                    return null;
                 foundType = memberType;
             }
-            if (found)
-                return foundType;
+            return foundType;
         }
         return null;
     }
@@ -1975,6 +2019,10 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             if (method.IsStatic)
                 continue;
+            // The positional pattern supplies no inputs from which to infer
+            // type arguments, so a generic Deconstruct cannot be bound.
+            if (method.TypeParameters.Length > 0)
+                continue;
             // The positional pattern binds only a Deconstruct method that is
             // accessible from the pattern site.
             if (within != null && !model.Compilation.IsSymbolAccessibleWithin(method, within))
@@ -2018,6 +2066,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 offset = 1;
             }
             if (receiverType == null)
+                continue;
+            if (method.TypeParameters.Length > 0)
                 continue;
             if (within != null && !model.Compilation.IsSymbolAccessibleWithin(method, within))
                 continue;
