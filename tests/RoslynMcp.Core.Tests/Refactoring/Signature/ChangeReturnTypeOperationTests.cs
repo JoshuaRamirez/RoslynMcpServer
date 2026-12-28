@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -5685,6 +5686,143 @@ public class ChangeReturnTypeOperationTests
     }
 
     #endregion
+
+    [SkippableFact]
+    public async Task ChangeReturnType_LateBoundInvocationIndexDoesNotPinSupersededTrees()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get() => 7;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+        var reference = IndexLateBoundTree(operation);
+        for (var i = 0; i < 5 && reference.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+
+        Assert.False(reference.IsAlive);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference IndexLateBoundTree(ChangeReturnTypeOperation operation)
+    {
+        var tree = CSharpSyntaxTree.ParseText("class C { void M() { dynamic d = this; d.Get(); } }");
+        operation.GetLateBoundInvocationIndex(tree.GetRoot());
+        return new WeakReference(tree);
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ImplicitlyTypedArrayElement_DynamicStillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    var values = new[] { Get() };
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "dynamic"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public dynamic Get() => 7;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ExplicitlyTypedArrayElement_DynamicThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get() => 7;
+
+                public int[] Run() => new int[] { Get() };
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "dynamic"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ClassConstraintMemberPrecedence_StillSucceeds()
+    {
+        const string source = """
+            using System.Threading.Tasks;
+
+            namespace TestApp;
+
+            public interface IPattern
+            {
+                ValueTask DisposeAsync();
+            }
+
+            public class Base
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public class Worker<T> where T : Base, IPattern
+            {
+                public Base Get() => default;
+
+                public async Task Run()
+                {
+                    await using var resource = Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "T"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public T Get() => default;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
 
     #region Helpers
 

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -25,9 +26,12 @@ namespace RoslynMcp.Core.Refactoring.Signature;
 public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeReturnTypeParams>
 {
     // Per-syntax-tree index of member invocations by name, reused across bulk
-    // return-type candidates so each tree is walked once per pass.
-    private readonly Dictionary<SyntaxTree, Dictionary<string, List<InvocationExpressionSyntax>>> _lateBoundInvocationIndex =
-        new(ReferenceEqualityComparer.Instance);
+    // return-type candidates so each tree is walked once per pass. Weak keys
+    // let superseded trees (each rewrite replaces the document root) be
+    // collected instead of retaining every intermediate tree and its
+    // invocation lists until the request completes.
+    private readonly ConditionalWeakTable<SyntaxTree, Dictionary<string, List<InvocationExpressionSyntax>>> _lateBoundInvocationIndex =
+        new();
 
     /// <summary>
     /// Creates a new change return type operation.
@@ -1188,7 +1192,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         }
     }
 
-    private Dictionary<string, List<InvocationExpressionSyntax>> GetLateBoundInvocationIndex(SyntaxNode root)
+    internal Dictionary<string, List<InvocationExpressionSyntax>> GetLateBoundInvocationIndex(SyntaxNode root)
     {
         var tree = root.SyntaxTree;
         if (_lateBoundInvocationIndex.TryGetValue(tree, out var cached))
@@ -1212,7 +1216,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             }
             invocations.Add(invocation);
         }
-        _lateBoundInvocationIndex[tree] = index;
+        _lateBoundInvocationIndex.Add(tree, index);
         return index;
     }
 
@@ -1423,6 +1427,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         if (resultType.TypeKind == TypeKind.Dynamic)
         {
+            // An implicitly typed array (`new[] { Get() }`) is re-inferred from
+            // the new element type, so a dynamic result becomes dynamic[] with
+            // no conversion back to the old element type.
+            if (IsImplicitlyTypedArrayElement(invocation))
+                return;
+
             // A dynamic source only converts safely when the target is object or
             // dynamic (an identity conversion); any other target invokes the
             // runtime binder, so reject it.
@@ -1444,6 +1454,24 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         throw new RefactoringException(
             ErrorCodes.ReturnTypeIncompatible,
             "New return type is not compatible with an invocation result context.");
+    }
+
+    private static bool IsImplicitlyTypedArrayElement(InvocationExpressionSyntax invocation)
+    {
+        SyntaxNode node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
+        while (node.Parent is InitializerExpressionSyntax initializer &&
+               initializer.IsKind(SyntaxKind.ArrayInitializerExpression))
+        {
+            if (initializer.Parent is ImplicitArrayCreationExpressionSyntax)
+                return true;
+            if (initializer.Parent is not InitializerExpressionSyntax outer ||
+                !outer.IsKind(SyntaxKind.ArrayInitializerExpression))
+            {
+                break;
+            }
+            node = outer;
+        }
+        return false;
     }
 
     private static bool IsVarInferredDiscardAssignment(AssignmentExpressionSyntax assignment)
@@ -1610,9 +1638,28 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         if (type is ITypeParameterSymbol typeParameter)
         {
-            // Members of a type parameter come from its constraint types.
+            // Members of a type parameter come from its constraint types. C#
+            // lookup gives a class constraint precedence over interface
+            // constraints, so a matching class-constraint member hides the
+            // same-name interface members instead of making the call ambiguous.
+            var classResults = new List<IMethodSymbol>();
             foreach (var constraint in typeParameter.ConstraintTypes)
+            {
+                if (constraint.TypeKind == TypeKind.Interface)
+                    continue;
+                CollectZeroArgumentMethods(constraint, name, withinType, compilation, classResults);
+            }
+            if (classResults.Count > 0)
+            {
+                results.AddRange(classResults);
+                return;
+            }
+            foreach (var constraint in typeParameter.ConstraintTypes)
+            {
+                if (constraint.TypeKind != TypeKind.Interface)
+                    continue;
                 CollectZeroArgumentMethods(constraint, name, withinType, compilation, results);
+            }
             return;
         }
 
