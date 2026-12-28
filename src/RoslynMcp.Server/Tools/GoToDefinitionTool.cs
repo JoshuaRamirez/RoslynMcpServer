@@ -33,7 +33,7 @@ public sealed class GoToDefinitionTool : IToolHandler
     public string Name => "go_to_definition";
 
     /// <inheritdoc />
-    public string Description => "Find where a C# symbol is declared: file, line and column of each definition (several for partial types). definitionFile and projectPath filter before maxResults and exclude metadata definitions.";
+    public string Description => "Find where a C# symbol is declared: file, line and column of each definition (several for partial types). definitionFile and projectPath filter before maxResults and exclude metadata definitions. summary returns per-file definition counts (files, fileCount, metadataCount) instead of rows and ignores maxResults.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -49,7 +49,8 @@ public sealed class GoToDefinitionTool : IToolHandler
             column = ColumnOf("the symbol"),
             maxResults = MaxResults,
             definitionFile = Str("Absolute .cs path; only definitions in it"),
-            projectPath = ProjectPath
+            projectPath = ProjectPath,
+            summary = Bool(false, "Counts of definitions per source file (plus metadataCount) over every matching definition, no definition rows; maxResults does not apply")
         },
         additionalProperties = false
     };
@@ -77,7 +78,8 @@ public sealed class GoToDefinitionTool : IToolHandler
                 Column = args.Column,
                 MaxResults = args.MaxResults,
                 DefinitionFile = args.DefinitionFile,
-                ProjectPath = args.ProjectPath
+                ProjectPath = args.ProjectPath,
+                Summary = args.Summary
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -111,5 +113,6 @@ public sealed class GoToDefinitionTool : IToolHandler
         public int? MaxResults { get; init; }
         public string? DefinitionFile { get; init; }
         public string? ProjectPath { get; init; }
+        public bool? Summary { get; init; }
     }
 }

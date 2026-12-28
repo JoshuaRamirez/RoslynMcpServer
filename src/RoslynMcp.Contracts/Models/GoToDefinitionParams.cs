@@ -57,4 +57,15 @@ public sealed class GoToDefinitionParams
     /// the symbol and may be in another project.
     /// </summary>
     public string? ProjectPath { get; init; }
+
+    /// <summary>
+    /// When <c>true</c>, return per-file definition counts in <see cref="GoToDefinitionResult.Files"/>,
+    /// <see cref="GoToDefinitionResult.FileCount"/>, and <see cref="GoToDefinitionResult.MetadataCount"/>
+    /// instead of row entries (<see cref="GoToDefinitionResult.Definitions"/> is empty). Counts cover
+    /// every matching definition after <see cref="DefinitionFile"/> and <see cref="ProjectPath"/>;
+    /// <see cref="MaxResults"/> does not apply and <see cref="GoToDefinitionResult.Truncated"/> is
+    /// <c>false</c>. When omitted or <c>false</c>, the existing row result is returned and summary
+    /// fields are omitted from JSON.
+    /// </summary>
+    public bool? Summary { get; init; }
 }

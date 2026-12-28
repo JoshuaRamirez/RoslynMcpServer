@@ -19,6 +19,8 @@ namespace RoslynMcp.Core.Query;
 /// </summary>
 public sealed class GoToDefinitionOperation : QueryOperationBase<GoToDefinitionParams, GoToDefinitionResult>
 {
+    private const string MetadataFileSentinel = "(metadata)";
+
     /// <inheritdoc />
     public GoToDefinitionOperation(WorkspaceContext context) : base(context)
     {
@@ -140,7 +142,7 @@ public sealed class GoToDefinitionOperation : QueryOperationBase<GoToDefinitionP
             // projectPath is set.
             definitions.Add(new DefinitionLocation
             {
-                File = "(metadata)",
+                File = MetadataFileSentinel,
                 Line = 0,
                 Column = 0,
                 SymbolName = symbol.Name,
@@ -151,6 +153,45 @@ public sealed class GoToDefinitionOperation : QueryOperationBase<GoToDefinitionP
         }
 
         var totalCount = definitions.Count;
+
+        if (@params.Summary == true)
+        {
+            // Summary mode: count every matching definition per source file; maxResults does not apply.
+            // The first definition of a file uses the same order as the row list. The "(metadata)"
+            // sentinel is excluded from Files and counted in MetadataCount so sum(Files[].Count) +
+            // MetadataCount == TotalCount.
+            var files = definitions
+                .Where(d => !string.Equals(d.File, MetadataFileSentinel, StringComparison.Ordinal))
+                .GroupBy(d => d.File, StringComparer.Ordinal)
+                .Select(g =>
+                {
+                    var first = g.First();
+                    return new DefinitionFileSummary
+                    {
+                        File = g.Key,
+                        Count = g.Count(),
+                        Line = first.Line,
+                        Column = first.Column
+                    };
+                })
+                .OrderByDescending(f => f.Count)
+                .ThenBy(f => f.File, StringComparer.Ordinal)
+                .ToList();
+
+            var metadataCount = definitions.Count(d =>
+                string.Equals(d.File, MetadataFileSentinel, StringComparison.Ordinal));
+
+            return QueryResult<GoToDefinitionResult>.Succeeded(operationId, new GoToDefinitionResult
+            {
+                Definitions = [],
+                TotalCount = totalCount,
+                Truncated = false,
+                Files = files,
+                FileCount = files.Count,
+                MetadataCount = metadataCount
+            });
+        }
+
         IReadOnlyList<DefinitionLocation> returnedDefinitions = definitions;
         if (@params.MaxResults.HasValue && definitions.Count > @params.MaxResults.Value)
         {

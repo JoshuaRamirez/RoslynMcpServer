@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-28
+
+`go_to_definition` can count matching definitions per source file instead of listing every definition row. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `go_to_definition` takes `summary` (CLI `go-to-definition --summary`, default `false`) (#3727). With `summary: true` the result has no definition rows (`definitions` is empty). Instead, `files` has one entry per source file holding a matching definition: `file`, `count` (definitions in that file), and the `line` and `column` of the first definition in that file in the same order the row list uses. Entries are sorted most definitions first, ties by file path (ordinal). The `"(metadata)"` sentinel is not counted as a source file; metadata definitions are counted in `metadataCount`, and `fileCount` is the number of distinct source files, so the file counts plus `metadataCount` add up to `totalCount` (`totalCount` is unchanged). `maxResults` does not apply, so `truncated` is `false`. `definitionFile` and `projectPath` still apply and still exclude metadata definitions (so `metadataCount` is `0` when either is set). No match gives empty `files`, `fileCount: 0`, `metadataCount: 0` and `totalCount: 0`. A non-boolean `summary` is rejected with `INTERNAL_ERROR`. Without `summary`, or with `false`, the result is unchanged and `files`, `fileCount` and `metadataCount` are left out of the JSON.
+
 ## [0.29.0] - 2026-12-26
 
 `get_symbol_info` can count a type's members per kind instead of list. This is a minor version because it adds an option and result fields; nothing existing changed.
