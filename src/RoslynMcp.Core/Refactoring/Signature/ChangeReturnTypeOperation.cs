@@ -1469,6 +1469,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (IsImplicitlyTypedNullCoalescingOperand(invocation))
                 return;
 
+            // An anonymous-object member initializer is inferred from its
+            // expression, so a dynamic result becomes a dynamic property with
+            // no conversion back to the old member type.
+            if (IsAnonymousObjectMemberInitializer(invocation))
+                return;
+
             // A dynamic source only converts safely when the target is object or
             // dynamic (an identity conversion); any other target invokes the
             // runtime binder, so reject it.
@@ -2088,7 +2094,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 continue;
             // The positional pattern binds only a Deconstruct method that is
             // accessible from the pattern site.
-            if (within != null && !model.Compilation.IsSymbolAccessibleWithin(method, within))
+            if (within != null && !model.Compilation.IsSymbolAccessibleWithin(method, within, type))
                 continue;
             if (method.Parameters.Length != count)
                 continue;
@@ -2135,7 +2141,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 continue;
             if (method.TypeParameters.Length > 0)
                 continue;
-            if (within != null && !model.Compilation.IsSymbolAccessibleWithin(method, within))
+            if (within != null && !model.Compilation.IsSymbolAccessibleWithin(method, within, type))
                 continue;
             var conversion = model.Compilation.ClassifyConversion(type, receiverType);
             if (!conversion.Exists || !(conversion.IsImplicit || conversion.IsIdentity))
@@ -2275,6 +2281,30 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         return false;
     }
 
+    private static bool IsAnonymousObjectMemberInitializer(InvocationExpressionSyntax invocation)
+    {
+        SyntaxNode node = UnwrapConditionalAccess(invocation);
+        while (true)
+        {
+            if (node.Parent is ParenthesizedExpressionSyntax paren && paren.Expression == node)
+            {
+                node = paren;
+                continue;
+            }
+            if (node.Parent is PostfixUnaryExpressionSyntax suppress &&
+                suppress.IsKind(SyntaxKind.SuppressNullableWarningExpression) &&
+                suppress.Operand == node)
+            {
+                node = suppress;
+                continue;
+            }
+            break;
+        }
+        return node.Parent is AnonymousObjectMemberDeclaratorSyntax declarator &&
+               declarator.Expression == node &&
+               declarator.Parent is AnonymousObjectCreationExpressionSyntax;
+    }
+
     private static bool IsVarInferredDiscardAssignment(AssignmentExpressionSyntax assignment)
     {
         return UnwrapParentheses(assignment).Parent is EqualsValueClauseSyntax equals &&
@@ -2292,7 +2322,27 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     private static ResourceDeclarationKind GetResourceDeclarationKind(SyntaxNode expression)
     {
-        if (UnwrapParentheses(expression).Parent is not EqualsValueClauseSyntax equals ||
+        // The resource declaration is still inferred through transparent
+        // wrappers such as parentheses and null-forgiving operators, so climb
+        // out of them before reading the declaration.
+        var node = UnwrapParentheses(expression);
+        while (true)
+        {
+            if (node.Parent is ParenthesizedExpressionSyntax paren && paren.Expression == node)
+            {
+                node = paren;
+                continue;
+            }
+            if (node.Parent is PostfixUnaryExpressionSyntax suppress &&
+                suppress.IsKind(SyntaxKind.SuppressNullableWarningExpression) &&
+                suppress.Operand == node)
+            {
+                node = suppress;
+                continue;
+            }
+            break;
+        }
+        if (node.Parent is not EqualsValueClauseSyntax equals ||
             equals.Parent is not VariableDeclaratorSyntax declarator ||
             declarator.Parent is not VariableDeclarationSyntax declaration)
         {
