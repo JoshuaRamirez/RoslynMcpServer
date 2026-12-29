@@ -1534,7 +1534,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             // arm pattern like `is`, so the old converted type is not a
             // constraint and each arm pattern must still accept the new type.
             return switchExpression.Arms.All(arm =>
-                PatternAcceptsType(arm.Pattern, resultType, model));
+                       PatternAcceptsType(arm.Pattern, resultType, model)) &&
+                   !HasDuplicateSwitchArmConstants(switchExpression, resultType, model);
         }
 
         if (node.Parent is SwitchStatementSyntax switchStatement &&
@@ -1542,6 +1543,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             // A switch statement tests its governing expression with each
             // case pattern instead of converting it to the old type.
+            var seenSwitchConstants = new HashSet<string>(StringComparer.Ordinal);
             foreach (var section in switchStatement.Sections)
             {
                 foreach (var label in section.Labels)
@@ -1551,10 +1553,17 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     {
                         return false;
                     }
-                    if (label is CaseSwitchLabelSyntax valueLabel &&
-                        !CaseLabelAcceptsType(valueLabel, resultType, model))
+                    if (label is CaseSwitchLabelSyntax valueLabel)
                     {
-                        return false;
+                        if (!CaseLabelAcceptsType(valueLabel, resultType, model))
+                        {
+                            return false;
+                        }
+                        var key = ConvertedSwitchConstantKey(valueLabel.Value, resultType, model);
+                        if (key != null && !seenSwitchConstants.Add(key))
+                        {
+                            return false;
+                        }
                     }
                 }
             }
@@ -1570,13 +1579,119 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         return PatternAcceptsType(isPattern.Pattern, resultType, model);
     }
 
+    private static bool HasDuplicateSwitchArmConstants(
+        SwitchExpressionSyntax switchExpression,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var arm in switchExpression.Arms)
+        {
+            var constants = new List<ExpressionSyntax>();
+            CollectSwitchConstantExpressions(arm.Pattern, constants);
+            foreach (var expression in constants)
+            {
+                var key = ConvertedSwitchConstantKey(expression, inputType, model);
+                if (key != null && !seen.Add(key))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static void CollectSwitchConstantExpressions(
+        PatternSyntax pattern,
+        List<ExpressionSyntax> constants)
+    {
+        switch (pattern)
+        {
+            case ConstantPatternSyntax constant:
+                constants.Add(constant.Expression);
+                break;
+            case ParenthesizedPatternSyntax parenthesized:
+                CollectSwitchConstantExpressions(parenthesized.Pattern, constants);
+                break;
+            case BinaryPatternSyntax binary when binary.IsKind(SyntaxKind.OrPattern):
+                if (binary.Left is not null)
+                    CollectSwitchConstantExpressions(binary.Left, constants);
+                if (binary.Right is not null)
+                    CollectSwitchConstantExpressions(binary.Right, constants);
+                break;
+        }
+    }
+
+    // A constant pattern converted to a new floating-point input type can collide
+    // with another arm (for example 16777216 and 16777217 both convert to
+    // 16777216f), making the later label unreachable (CS8510).
+    private static string? ConvertedSwitchConstantKey(
+        ExpressionSyntax expression,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        var target = UnwrapNullableType(inputType);
+        if (target.SpecialType != SpecialType.System_Single &&
+            target.SpecialType != SpecialType.System_Double)
+        {
+            return null;
+        }
+        var constant = model.GetConstantValue(expression);
+        if (!constant.HasValue || constant.Value is null)
+            return null;
+        try
+        {
+            if (target.SpecialType == SpecialType.System_Single)
+            {
+                var value = System.Convert.ToSingle(constant.Value, System.Globalization.CultureInfo.InvariantCulture);
+                if (float.IsNaN(value))
+                    return null;
+                if (value == 0f)
+                    value = 0f;
+                return "f:" + BitConverter.SingleToInt32Bits(value)
+                    .ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+            else
+            {
+                var value = System.Convert.ToDouble(constant.Value, System.Globalization.CultureInfo.InvariantCulture);
+                if (double.IsNaN(value))
+                    return null;
+                if (value == 0d)
+                    value = 0d;
+                return "d:" + BitConverter.DoubleToInt64Bits(value)
+                    .ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     private static bool PatternAcceptsType(
         PatternSyntax pattern,
         ITypeSymbol inputType,
         SemanticModel model)
     {
         if (inputType.TypeKind == TypeKind.Dynamic)
-            return true;
+        {
+            // A dynamic input accepts type and constant patterns, but a recursive
+            // property or positional subpattern is still bound statically against
+            // the (dynamic) input type, so validate it with the static rules.
+            switch (pattern)
+            {
+                case ParenthesizedPatternSyntax dynamicParenthesized:
+                    return PatternAcceptsType(dynamicParenthesized.Pattern, inputType, model);
+                case UnaryPatternSyntax dynamicUnary when dynamicUnary.Pattern is not null:
+                    return PatternAcceptsType(dynamicUnary.Pattern, inputType, model);
+                case BinaryPatternSyntax dynamicBinary
+                    when dynamicBinary.Left is not null && dynamicBinary.Right is not null:
+                    return PatternAcceptsType(dynamicBinary.Left, inputType, model) &&
+                           PatternAcceptsType(dynamicBinary.Right, inputType, model);
+                case RecursivePatternSyntax dynamicRecursive:
+                    return RecursivePatternAcceptsType(dynamicRecursive, inputType, model);
+                default:
+                    return true;
+            }
+        }
 
         switch (pattern)
         {
