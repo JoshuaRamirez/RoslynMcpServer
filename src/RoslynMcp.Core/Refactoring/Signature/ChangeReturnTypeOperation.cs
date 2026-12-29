@@ -1463,6 +1463,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (IsImplicitlyTypedConditionalOperand(invocation))
                 return;
 
+            // An operand of a null-coalescing expression used to infer a `var`
+            // local is re-inferred: a dynamic operand makes the coalescing
+            // expression dynamic with no conversion back to the old type.
+            if (IsImplicitlyTypedNullCoalescingOperand(invocation))
+                return;
+
             // A dynamic source only converts safely when the target is object or
             // dynamic (an identity conversion); any other target invokes the
             // runtime binder, so reject it.
@@ -1926,7 +1932,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             var single = visible[0].Symbol;
             if (single.IsStatic)
                 return null;
-            return GetAccessiblePatternMemberType(single, within, model);
+            return GetAccessiblePatternMemberType(single, within, type, model);
         }
 
         // A class or struct has single inheritance: the first accessible
@@ -1950,7 +1956,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             {
                 if (member.IsStatic)
                     return null;
-                var memberType = GetAccessiblePatternMemberType(member, within, model);
+                var memberType = GetAccessiblePatternMemberType(member, within, type, model);
                 if (memberType == null)
                     return null;
                 if (foundType != null)
@@ -2013,6 +2019,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     private static ITypeSymbol? GetAccessiblePatternMemberType(
         ISymbol member,
         ISymbol? within,
+        ITypeSymbol receiverType,
         SemanticModel model)
     {
         switch (member)
@@ -2022,16 +2029,18 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 // so a write-only or inaccessible getter cannot match.
                 if (property.GetMethod == null)
                     return null;
+                // A protected member is accessible only through a receiver of
+                // the pattern input type, not through an unrelated derived type.
                 if (within != null &&
-                    (!model.Compilation.IsSymbolAccessibleWithin(property, within) ||
-                     !model.Compilation.IsSymbolAccessibleWithin(property.GetMethod, within)))
+                    (!model.Compilation.IsSymbolAccessibleWithin(property, within, receiverType) ||
+                     !model.Compilation.IsSymbolAccessibleWithin(property.GetMethod, within, receiverType)))
                 {
                     return null;
                 }
                 return property.Type;
             case IFieldSymbol field:
                 if (within != null &&
-                    !model.Compilation.IsSymbolAccessibleWithin(field, within))
+                    !model.Compilation.IsSymbolAccessibleWithin(field, within, receiverType))
                 {
                     return null;
                 }
@@ -2081,7 +2090,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             // accessible from the pattern site.
             if (within != null && !model.Compilation.IsSymbolAccessibleWithin(method, within))
                 continue;
-            if (method.Parameters.Length != count || !method.ReturnsVoid)
+            if (method.Parameters.Length != count)
                 continue;
             if (!method.Parameters.All(p => p.RefKind == RefKind.Out))
                 continue;
@@ -2092,11 +2101,14 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             applicable.Add(method);
         }
 
+        // Member hiding and overload selection happen before the return shape
+        // is validated: a selected Deconstruct that does not return void cannot
+        // fall back to a hidden base method.
         // Two different applicable Deconstruct overloads make the implicit
         // call ambiguous (CS0121), so only a unique method is accepted.
         if (applicable.Count > 0)
         {
-            if (applicable.Count != 1)
+            if (applicable.Count != 1 || !applicable[0].ReturnsVoid)
                 return null;
             return applicable[0].Parameters.Select(p => (p.Type, p.Name)).ToList();
         }
@@ -2128,7 +2140,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             var conversion = model.Compilation.ClassifyConversion(type, receiverType);
             if (!conversion.Exists || !(conversion.IsImplicit || conversion.IsIdentity))
                 continue;
-            if (method.Parameters.Length - offset != count || !method.ReturnsVoid)
+            if (method.Parameters.Length - offset != count)
                 continue;
             if (!method.Parameters.Skip(offset).All(p => p.RefKind == RefKind.Out))
                 continue;
@@ -2137,7 +2149,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             extensionCandidates.Add(method);
         }
 
-        if (extensionCandidates.Count != 1)
+        if (extensionCandidates.Count != 1 || !extensionCandidates[0].ReturnsVoid)
             return null;
         var extension = extensionCandidates[0];
         var extensionOffset = extension.ReceiverType != null ? 0 : 1;
@@ -2229,6 +2241,27 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                (conditional.WhenTrue == node || conditional.WhenFalse == node))
         {
             var unwrapped = UnwrapParentheses(conditional);
+            if (unwrapped.Parent is EqualsValueClauseSyntax equals &&
+                equals.Value == unwrapped &&
+                equals.Parent is VariableDeclaratorSyntax declarator &&
+                declarator.Parent is VariableDeclarationSyntax declaration &&
+                declaration.Type.IsVar)
+            {
+                return true;
+            }
+            node = unwrapped;
+        }
+        return false;
+    }
+
+    private static bool IsImplicitlyTypedNullCoalescingOperand(InvocationExpressionSyntax invocation)
+    {
+        SyntaxNode node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
+        while (node.Parent is BinaryExpressionSyntax coalesce &&
+               coalesce.IsKind(SyntaxKind.CoalesceExpression) &&
+               (coalesce.Left == node || coalesce.Right == node))
+        {
+            var unwrapped = UnwrapParentheses(coalesce);
             if (unwrapped.Parent is EqualsValueClauseSyntax equals &&
                 equals.Value == unwrapped &&
                 equals.Parent is VariableDeclaratorSyntax declarator &&
