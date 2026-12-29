@@ -8228,5 +8228,266 @@ public class ChangeReturnTypeOperationTests
         Assert.True(result.Success);
         Assert.Contains("public dynamic Get()", await File.ReadAllTextAsync(workspace.SourcePath));
     }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicListPatternOnDynamicProperty_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System;
+
+            namespace TestApp;
+
+            public class Before
+            {
+                public int[] Items { get; } = new[] { 1 };
+            }
+
+            public class After
+            {
+                public dynamic Items { get; } = new[] { 1 };
+            }
+
+            public class Calc
+            {
+                public Before Get() => default;
+
+                public bool Run() => Get() is { Items: [1] };
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "After"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicImplicitArrayElementWithFixedTarget_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get<T>() => default;
+
+                public void Run()
+                {
+                    int[] values = new[] { Get<dynamic>() };
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "T"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicResultInNaturallyTypedLambda_StillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    var factory = () => Get();
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "dynamic"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public dynamic Get()", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_EnumRelationalPattern_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public enum Kind { Zero, One }
+
+            public class Calc
+            {
+                public int Get() => 0;
+
+                public bool Run() => Get() is > 0;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "Kind"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_NullPatternOnStructTypeParameter_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker<T> where T : struct
+            {
+                public string Get() => default;
+
+                public bool Run() => Get() is null;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "T"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_NullCaseLabelOnStructTypeParameter_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Worker<T> where T : struct
+            {
+                public string Get() => default;
+
+                public int Run()
+                {
+                    switch (Get())
+                    {
+                        case null:
+                            return 0;
+                        default:
+                            return 1;
+                    }
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "T"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DeconstructPropertyHidingBaseMethod_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Base
+            {
+                public void Deconstruct(out int x, out int y)
+                {
+                    x = 0;
+                    y = 0;
+                }
+            }
+
+            public class Before
+            {
+            }
+
+            public class After : Base
+            {
+                public new int Deconstruct => 0;
+            }
+
+            public class Calc
+            {
+                public Before Get() => default;
+
+                public void Run()
+                {
+                    if (Get() is (var x, var y))
+                    {
+                    }
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "After"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     #endregion
 }

@@ -1447,7 +1447,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             // An implicitly typed array (`new[] { Get() }`) is re-inferred from
             // the new element type, so a dynamic result becomes dynamic[] with
-            // no conversion back to the old element type.
+            // no conversion back to the old element type, unless an enclosing
+            // fixed consumer requires the old element type.
             if (IsImplicitlyTypedArrayElement(invocation))
                 return;
 
@@ -1473,6 +1474,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             // expression, so a dynamic result becomes a dynamic property with
             // no conversion back to the old member type.
             if (IsAnonymousObjectMemberInitializer(invocation))
+                return;
+
+            // A naturally typed lambda (`var f = () => Get();`) has no fixed
+            // return target, so its return type is inferred from the rewritten
+            // body instead of requiring a conversion back to the old type.
+            if (IsNaturallyTypedLambdaBody(invocation, model))
                 return;
 
             // A dynamic source only converts safely when the target is object or
@@ -1692,6 +1699,10 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     return PatternAcceptsType(dynamicBinary.Right, dynamicRightType, model);
                 case RecursivePatternSyntax dynamicRecursive:
                     return RecursivePatternAcceptsType(dynamicRecursive, inputType, model);
+                case ListPatternSyntax:
+                    // C# prohibits list patterns on a dynamic input because
+                    // length and indexer binding must be static.
+                    return false;
                 default:
                     return true;
             }
@@ -1844,13 +1855,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return true;
 
         if (expression.IsKind(SyntaxKind.NullLiteralExpression))
-        {
-            if (inputType.TypeKind == TypeKind.TypeParameter)
-                return true;
-            if (inputType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
-                return true;
-            return inputType.IsReferenceType;
-        }
+            return NullPatternAcceptsType(inputType);
 
         var expressionType = model.GetTypeInfo(expression).Type;
         if (expressionType == null || expressionType.TypeKind == TypeKind.Error)
@@ -1909,6 +1914,19 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                !expressionConversion.IsUserDefined;
     }
 
+    private static bool NullPatternAcceptsType(ITypeSymbol inputType)
+    {
+        if (inputType.TypeKind == TypeKind.TypeParameter)
+        {
+            // An unconstrained type parameter accepts null, but a struct
+            // constraint makes the type parameter a non-nullable value type.
+            return inputType is ITypeParameterSymbol typeParameter && !typeParameter.IsValueType;
+        }
+        if (inputType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+            return true;
+        return inputType.IsReferenceType;
+    }
+
     private static bool CaseLabelAcceptsType(
         CaseSwitchLabelSyntax label,
         ITypeSymbol inputType,
@@ -1922,13 +1940,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return true;
 
         if (expression.IsKind(SyntaxKind.NullLiteralExpression))
-        {
-            if (inputType.TypeKind == TypeKind.TypeParameter)
-                return true;
-            if (inputType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
-                return true;
-            return inputType.IsReferenceType;
-        }
+            return NullPatternAcceptsType(inputType);
 
         var expressionType = model.GetTypeInfo(expression).Type;
         if (expressionType == null || expressionType.TypeKind == TypeKind.Error)
@@ -1942,8 +1954,6 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     private static bool SupportsRelationalPatterns(ITypeSymbol type)
     {
-        if (type.TypeKind == TypeKind.Enum)
-            return true;
         switch (type.SpecialType)
         {
             case SpecialType.System_SByte:
@@ -2277,7 +2287,10 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         var within = GetAccessibilityWithin(model, position);
         var candidates = new List<IMethodSymbol>();
-        CollectDeconstructMethods(type, position, model, candidates, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default));
+        var hiddenByNonMethod = false;
+        CollectDeconstructMethods(type, position, model, candidates, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default), ref hiddenByNonMethod);
+        if (hiddenByNonMethod)
+            return null;
         var applicable = new List<IMethodSymbol>();
         foreach (var method in candidates)
         {
@@ -2394,29 +2407,42 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         int position,
         SemanticModel model,
         List<IMethodSymbol> methods,
-        HashSet<ITypeSymbol> visited)
+        HashSet<ITypeSymbol> visited,
+        ref bool hiddenByNonMethod)
     {
         if (!visited.Add(type))
             return;
+        var hadMethods = methods.Count;
+        var sawNonMethod = false;
         foreach (var member in type.GetMembers("Deconstruct"))
         {
             if (member is IMethodSymbol method)
                 methods.Add(method);
+            else
+                sawNonMethod = true;
+        }
+        if (sawNonMethod)
+        {
+            // A property, field or other non-method member named Deconstruct
+            // stops member lookup before any base method can be selected.
+            if (methods.Count == hadMethods)
+                hiddenByNonMethod = true;
+            return;
         }
         if (type is INamedTypeSymbol named)
         {
             if (named.BaseType != null)
-                CollectDeconstructMethods(named.BaseType, position, model, methods, visited);
+                CollectDeconstructMethods(named.BaseType, position, model, methods, visited, ref hiddenByNonMethod);
             if (named.TypeKind == TypeKind.Interface)
             {
                 foreach (var iface in named.AllInterfaces)
-                    CollectDeconstructMethods(iface, position, model, methods, visited);
+                    CollectDeconstructMethods(iface, position, model, methods, visited, ref hiddenByNonMethod);
             }
         }
         else if (type is ITypeParameterSymbol typeParameter)
         {
             foreach (var constraint in typeParameter.ConstraintTypes)
-                CollectDeconstructMethods(constraint, position, model, methods, visited);
+                CollectDeconstructMethods(constraint, position, model, methods, visited, ref hiddenByNonMethod);
         }
     }
 
@@ -2426,13 +2452,71 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         while (node.Parent is InitializerExpressionSyntax initializer &&
                initializer.IsKind(SyntaxKind.ArrayInitializerExpression))
         {
-            if (initializer.Parent is ImplicitArrayCreationExpressionSyntax)
-                return true;
+            if (initializer.Parent is ImplicitArrayCreationExpressionSyntax array)
+            {
+                SyntaxNode current = array;
+                while (true)
+                {
+                    var unwrapped = UnwrapParentheses(current);
+                    if (unwrapped != current)
+                    {
+                        current = unwrapped;
+                        continue;
+                    }
+                    if (current.Parent is PostfixUnaryExpressionSyntax suppress &&
+                        suppress.IsKind(SyntaxKind.SuppressNullableWarningExpression))
+                    {
+                        current = suppress;
+                        continue;
+                    }
+                    break;
+                }
+                // The array is re-inferred only when its consumer is an
+                // implicitly typed local; an explicit target keeps the old
+                // element type and cannot accept a dynamic[] result.
+                return current.Parent is EqualsValueClauseSyntax equals &&
+                       equals.Value == current &&
+                       equals.Parent is VariableDeclaratorSyntax declarator &&
+                       declarator.Initializer == equals &&
+                       declarator.Parent is VariableDeclarationSyntax declaration &&
+                       declaration.Type.IsVar;
+            }
             // Advance one initializer level at a time so a multidimensional
             // initializer (`new[,] { { Get() } }`) reaches the outer array.
             node = initializer;
         }
         return false;
+    }
+
+    private static bool IsNaturallyTypedLambdaBody(
+        InvocationExpressionSyntax invocation,
+        SemanticModel model)
+    {
+        SyntaxNode node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
+        if (node.Parent is ReturnStatementSyntax returnStatement)
+            node = returnStatement;
+        else
+        {
+            while (node.Parent is ParenthesizedExpressionSyntax)
+                node = node.Parent!;
+        }
+        if (node.Parent is not LambdaExpressionSyntax lambda)
+            return false;
+        if (lambda is ParenthesizedLambdaExpressionSyntax { ReturnType: not null })
+            return false;
+        if (node is ExpressionSyntax expression &&
+            lambda.ExpressionBody != null &&
+            UnwrapParentheses(lambda.ExpressionBody) != UnwrapParentheses(expression))
+        {
+            return false;
+        }
+        var unwrappedLambda = UnwrapParentheses(lambda);
+        return unwrappedLambda.Parent is EqualsValueClauseSyntax equals &&
+               equals.Value == unwrappedLambda &&
+               equals.Parent is VariableDeclaratorSyntax declarator &&
+               declarator.Initializer == equals &&
+               declarator.Parent is VariableDeclarationSyntax declaration &&
+               declaration.Type.IsVar;
     }
 
     private static bool IsImplicitlyTypedTupleElement(InvocationExpressionSyntax invocation)
