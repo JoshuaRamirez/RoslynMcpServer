@@ -1743,20 +1743,20 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             case ParenthesizedPatternSyntax parenthesized:
                 return NarrowedInputType(parenthesized.Pattern, inputType, model);
             case TypePatternSyntax typePattern:
-            {
-                var declared = ResolvePatternType(typePattern.Type, model);
-                return declared != null && declared.TypeKind != TypeKind.Error ? declared : inputType;
-            }
+                {
+                    var declared = ResolvePatternType(typePattern.Type, model);
+                    return declared != null && declared.TypeKind != TypeKind.Error ? declared : inputType;
+                }
             case DeclarationPatternSyntax declaration:
-            {
-                var declared = ResolvePatternType(declaration.Type, model);
-                return declared != null && declared.TypeKind != TypeKind.Error ? declared : inputType;
-            }
+                {
+                    var declared = ResolvePatternType(declaration.Type, model);
+                    return declared != null && declared.TypeKind != TypeKind.Error ? declared : inputType;
+                }
             case RecursivePatternSyntax recursive when recursive.Type != null:
-            {
-                var declared = ResolvePatternType(recursive.Type, model);
-                return declared != null && declared.TypeKind != TypeKind.Error ? declared : inputType;
-            }
+                {
+                    var declared = ResolvePatternType(recursive.Type, model);
+                    return declared != null && declared.TypeKind != TypeKind.Error ? declared : inputType;
+                }
             case BinaryPatternSyntax binary when binary.Left is not null && binary.Right is not null && IsAndPattern(binary):
                 return NarrowedInputType(binary.Right, NarrowedInputType(binary.Left, inputType, model), model);
             default:
