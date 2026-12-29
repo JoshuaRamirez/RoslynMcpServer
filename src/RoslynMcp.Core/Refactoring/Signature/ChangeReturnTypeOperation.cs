@@ -1380,6 +1380,13 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 "New return type is not compatible with an invocation result context.");
         }
 
+        // A conditional access lifts a non-nullable value result to Nullable<T>.
+        // The lifted type is what the consumer actually sees, including resource
+        // declarations and patterns below.
+        var resultType = dynamicallyBound
+            ? effectiveReturnType
+            : LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
+
         // A resource declaration (`using var` / `await using var` / `using (...)`) 
         // keeps its disposal requirement even when the local's type is inferred,
         // so it is not covered by the unconditional inference allowance. The
@@ -1403,7 +1410,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (resourceKind != ResourceDeclarationKind.None)
         {
             if (IsDisposableResource(
-                    effectiveReturnType,
+                    resultType,
                     resourceKind == ResourceDeclarationKind.AwaitUsing,
                     invocation,
                     model))
@@ -1420,9 +1427,6 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         // itself: the invocation's converted type is still the old unlifted one.
         // A dynamically bound call keeps its dynamic result through a
         // conditional access, so the static return type is not lifted there.
-        var resultType = dynamicallyBound
-            ? effectiveReturnType
-            : LiftConditionalAccessResultType(invocation, effectiveReturnType, model);
         var conditionalAccess = UnwrapConditionalAccess(invocation) as ConditionalAccessExpressionSyntax;
         SyntaxNode targetExpression = discardAssignment != null ? discardAssignment : invocation;
         if (discardAssignment == null && conditionalAccess != null)
@@ -1456,6 +1460,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             // is re-inferred too, so the result becomes (dynamic, int) with no
             // conversion back to the old element type.
             if (IsImplicitlyTypedTupleElement(invocation))
+                return;
+
+            // An element of an implicitly typed deconstruction declaration
+            // (`var (value, other) = (Get(), 0)`) is also re-inferred.
+            if (IsImplicitlyTypedDeconstructionElement(invocation))
                 return;
 
             // An operand of a conditional expression used to infer a `var`
@@ -1513,6 +1522,10 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         var node = UnwrapParentheses(expression);
         // A void result cannot be examined by a type test or a pattern.
         if (resultType.SpecialType == SpecialType.System_Void)
+            return false;
+
+        // C# prohibits pattern matching and type tests on pointer operands.
+        if (resultType.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer)
             return false;
 
         if (node.Parent is BinaryExpressionSyntax isType &&
@@ -2535,6 +2548,45 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             node = tuple;
         }
         return false;
+    }
+
+    private static bool IsImplicitlyTypedDeconstructionElement(InvocationExpressionSyntax invocation)
+    {
+        SyntaxNode node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
+        var tupleIndices = new List<int>();
+        while (node.Parent is ArgumentSyntax argument &&
+               argument.Parent is TupleExpressionSyntax tuple)
+        {
+            tupleIndices.Add(tuple.Arguments.IndexOf(argument));
+            node = tuple;
+        }
+
+        if (node is not TupleExpressionSyntax topTuple ||
+            topTuple.Parent is not AssignmentExpressionSyntax assignment ||
+            assignment.Right != topTuple ||
+            !assignment.IsKind(SyntaxKind.SimpleAssignmentExpression))
+        {
+            return false;
+        }
+
+        var target = UnwrapParentheses(assignment.Left);
+        if (target is DeclarationExpressionSyntax declaration && declaration.Type.IsVar)
+            return true;
+
+        foreach (var index in tupleIndices.AsEnumerable().Reverse())
+        {
+            if (target is not TupleExpressionSyntax targetTuple ||
+                index < 0 || index >= targetTuple.Arguments.Count)
+            {
+                return false;
+            }
+            target = UnwrapParentheses(targetTuple.Arguments[index].Expression);
+            if (target is DeclarationExpressionSyntax elementDeclaration)
+                return elementDeclaration.Type.IsVar;
+        }
+
+        return target is DeclarationExpressionSyntax remainingDeclaration &&
+               remainingDeclaration.Type.IsVar;
     }
 
     private static bool IsImplicitlyTypedConditionalOperand(InvocationExpressionSyntax invocation)
