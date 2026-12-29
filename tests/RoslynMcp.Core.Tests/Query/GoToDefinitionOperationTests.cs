@@ -1,3 +1,4 @@
+using System.Text.Json;
 using RoslynMcp.Contracts.Errors;
 using RoslynMcp.Contracts.Models;
 using RoslynMcp.Core.Query;
@@ -1415,6 +1416,312 @@ public class GoToDefinitionOperationTests
         Assert.Equal(omitted.Data.TotalCount, scoped.Data!.TotalCount);
         Assert.Equal(Sites(omitted.Data.Definitions), Sites(scoped.Data.Definitions));
         Assert.Contains(scoped.Data.Definitions, d => !SamePath(d.File, workspace.SourcePath));
+    }
+
+    #endregion
+
+    #region Summary Mode
+
+    [Fact]
+    public void Summary_DefaultsToNull()
+    {
+        var @params = new GoToDefinitionParams { SourceFile = "/tmp/x.cs", SymbolName = "Foo" };
+        Assert.Null(@params.Summary);
+    }
+
+    [SkippableFact]
+    public async Task GoToDefinition_SummaryOmittedOrFalse_LeavesResultUnchangedAndOmitsSummaryFromJson()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(new Dictionary<string, string>
+        {
+            ["A.cs"] = """
+                partial class Widget { public int A; }
+                """,
+            ["B.cs"] = """
+                partial class Widget { public int B; }
+                """
+        }, "A.cs");
+        var operation = new GoToDefinitionOperation(workspace.Context);
+        var jsonOpts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+        foreach (bool? summary in new bool?[] { null, false })
+        {
+            var result = await operation.ExecuteAsync(new GoToDefinitionParams
+            {
+                SourceFile = workspace.PathOf("A.cs"),
+                SymbolName = "Widget",
+                Summary = summary
+            });
+
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal(2, result.Data.TotalCount);
+            Assert.Equal(2, result.Data.Definitions.Count);
+            Assert.False(result.Data.Truncated);
+            Assert.Null(result.Data.Files);
+            Assert.Null(result.Data.FileCount);
+            Assert.Null(result.Data.MetadataCount);
+
+            var json = JsonSerializer.Serialize(result.Data, jsonOpts);
+            using var doc = JsonDocument.Parse(json);
+            Assert.False(doc.RootElement.TryGetProperty("files", out _));
+            Assert.False(doc.RootElement.TryGetProperty("fileCount", out _));
+            Assert.False(doc.RootElement.TryGetProperty("metadataCount", out _));
+        }
+    }
+
+    [SkippableFact]
+    public async Task GoToDefinition_SummaryTrue_PartialTypeAcrossFiles_CountsPerFileAndReportsFirstLocation()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(new Dictionary<string, string>
+        {
+            ["B.cs"] = """
+                partial class Widget { public int B1; }
+                partial class Widget { public int B2; }
+                """,
+            ["A.cs"] = """
+                partial class Widget { public int A1; }
+                """
+        }, "A.cs");
+        var operation = new GoToDefinitionOperation(workspace.Context);
+
+        // Fetch normal row order first so we can verify first line/column match row order.
+        var rows = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.PathOf("A.cs"),
+            SymbolName = "Widget"
+        });
+        Assert.True(rows.Success);
+        Assert.Equal(3, rows.Data!.TotalCount);
+
+        var summary = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.PathOf("A.cs"),
+            SymbolName = "Widget",
+            Summary = true
+        });
+
+        Assert.True(summary.Success);
+        Assert.NotNull(summary.Data);
+        Assert.Empty(summary.Data.Definitions);
+        Assert.Equal(3, summary.Data.TotalCount);
+        Assert.False(summary.Data.Truncated);
+        Assert.Equal(2, summary.Data.FileCount);
+        Assert.Equal(0, summary.Data.MetadataCount);
+        Assert.NotNull(summary.Data.Files);
+        Assert.Equal(2, summary.Data.Files.Count);
+
+        // Most definitions first: B.cs (2) before A.cs (1).
+        Assert.True(SamePath(summary.Data.Files[0].File, workspace.PathOf("B.cs")));
+        Assert.Equal(2, summary.Data.Files[0].Count);
+        var firstInB = rows.Data.Definitions.First(d => SamePath(d.File, workspace.PathOf("B.cs")));
+        Assert.Equal(firstInB.Line, summary.Data.Files[0].Line);
+        Assert.Equal(firstInB.Column, summary.Data.Files[0].Column);
+
+        Assert.True(SamePath(summary.Data.Files[1].File, workspace.PathOf("A.cs")));
+        Assert.Equal(1, summary.Data.Files[1].Count);
+        var firstInA = rows.Data.Definitions.First(d => SamePath(d.File, workspace.PathOf("A.cs")));
+        Assert.Equal(firstInA.Line, summary.Data.Files[1].Line);
+        Assert.Equal(firstInA.Column, summary.Data.Files[1].Column);
+
+        Assert.Equal(summary.Data.TotalCount, summary.Data.Files.Sum(f => f.Count) + summary.Data.MetadataCount);
+    }
+
+    [SkippableFact]
+    public async Task GoToDefinition_SummaryTrue_TieCounts_SortedByFilePathOrdinal()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(new Dictionary<string, string>
+        {
+            ["Zeta.cs"] = "partial class TieType { public int Z; }",
+            ["Alpha.cs"] = "partial class TieType { public int A; }"
+        }, "Zeta.cs");
+        var operation = new GoToDefinitionOperation(workspace.Context);
+
+        var summary = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.PathOf("Zeta.cs"),
+            SymbolName = "TieType",
+            Summary = true
+        });
+
+        Assert.True(summary.Success);
+        Assert.Equal(2, summary.Data!.FileCount);
+        Assert.Equal(0, summary.Data.MetadataCount);
+        Assert.Equal(2, summary.Data.Files!.Count);
+        Assert.True(string.CompareOrdinal(summary.Data.Files[0].File, summary.Data.Files[1].File) < 0);
+        Assert.True(SamePath(summary.Data.Files[0].File, workspace.PathOf("Alpha.cs")));
+        Assert.True(SamePath(summary.Data.Files[1].File, workspace.PathOf("Zeta.cs")));
+    }
+
+    [SkippableFact]
+    public async Task GoToDefinition_SummaryTrue_IgnoresMaxResultsAndNotTruncated()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(new Dictionary<string, string>
+        {
+            ["A.cs"] = """
+                partial class Widget { public int A; }
+                partial class Widget { public int B; }
+                """,
+            ["B.cs"] = """
+                partial class Widget { public int C; }
+                """
+        }, "A.cs");
+        var operation = new GoToDefinitionOperation(workspace.Context);
+
+        var summary = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.PathOf("B.cs"),
+            SymbolName = "Widget",
+            MaxResults = 1,
+            Summary = true
+        });
+
+        Assert.True(summary.Success);
+        Assert.Empty(summary.Data!.Definitions);
+        Assert.Equal(3, summary.Data.TotalCount);
+        Assert.False(summary.Data.Truncated);
+        Assert.Equal(2, summary.Data.FileCount);
+        Assert.Equal(0, summary.Data.MetadataCount);
+        Assert.Equal(3, summary.Data.Files!.Sum(f => f.Count));
+    }
+
+    [SkippableFact]
+    public async Task GoToDefinition_SummaryTrue_MetadataSymbol_CountsInMetadataCountNotFiles()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync("""
+            using System;
+            class Demo
+            {
+                public string Name { get; set; } = "";
+                public void Run() { Console.WriteLine(Name); }
+            }
+            """);
+        var operation = new GoToDefinitionOperation(workspace.Context);
+
+        // Line 5, Column 25 is "Console"
+        var summary = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.SourcePath,
+            Line = 5,
+            Column = 25,
+            Summary = true
+        });
+
+        Assert.True(summary.Success);
+        Assert.Empty(summary.Data!.Definitions);
+        Assert.Empty(summary.Data.Files!);
+        Assert.Equal(0, summary.Data.FileCount);
+        Assert.Equal(1, summary.Data.MetadataCount);
+        Assert.Equal(1, summary.Data.TotalCount);
+        Assert.False(summary.Data.Truncated);
+        Assert.Equal(summary.Data.TotalCount, summary.Data.Files!.Sum(f => f.Count) + summary.Data.MetadataCount);
+    }
+
+    [SkippableFact]
+    public async Task GoToDefinition_SummaryTrue_DefinitionFileFilter_AppliesAndExcludesMetadata()
+    {
+        await using var workspace = await TempWorkspace.CreateAsync(new Dictionary<string, string>
+        {
+            ["A.cs"] = """
+                using System;
+                partial class Widget { public void Run() { Console.WriteLine(); } }
+                """,
+            ["B.cs"] = """
+                partial class Widget { public int B; }
+                """,
+            ["Other.cs"] = """
+                class Unrelated { }
+                """
+        }, "A.cs");
+        var operation = new GoToDefinitionOperation(workspace.Context);
+
+        // Matching definitionFile -> only B.cs counted
+        var matched = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.PathOf("A.cs"),
+            SymbolName = "Widget",
+            DefinitionFile = workspace.PathOf("B.cs"),
+            Summary = true
+        });
+        Assert.True(matched.Success);
+        Assert.Empty(matched.Data!.Definitions);
+        Assert.Equal(1, matched.Data.TotalCount);
+        Assert.Equal(1, matched.Data.FileCount);
+        Assert.Equal(0, matched.Data.MetadataCount);
+        Assert.Single(matched.Data.Files!);
+        Assert.True(SamePath(matched.Data.Files![0].File, workspace.PathOf("B.cs")));
+
+        // Non-matching definitionFile -> empty summary
+        var empty = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.PathOf("A.cs"),
+            SymbolName = "Widget",
+            DefinitionFile = workspace.PathOf("Other.cs"),
+            Summary = true
+        });
+        Assert.True(empty.Success);
+        Assert.Empty(empty.Data!.Definitions);
+        Assert.Empty(empty.Data.Files!);
+        Assert.Equal(0, empty.Data.FileCount);
+        Assert.Equal(0, empty.Data.MetadataCount);
+        Assert.Equal(0, empty.Data.TotalCount);
+        Assert.False(empty.Data.Truncated);
+
+        // Metadata symbol with definitionFile -> excluded, metadataCount is 0
+        var metaFiltered = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.PathOf("A.cs"),
+            Line = 2,
+            Column = 44, // Console
+            DefinitionFile = workspace.PathOf("A.cs"),
+            Summary = true
+        });
+        Assert.True(metaFiltered.Success);
+        Assert.Empty(metaFiltered.Data!.Definitions);
+        Assert.Empty(metaFiltered.Data.Files!);
+        Assert.Equal(0, metaFiltered.Data.FileCount);
+        Assert.Equal(0, metaFiltered.Data.MetadataCount);
+        Assert.Equal(0, metaFiltered.Data.TotalCount);
+    }
+
+    [SkippableFact]
+    public async Task GoToDefinition_SummaryTrue_ProjectPathFilter_AppliesAndExcludesMetadata()
+    {
+        await using var workspace = await TwoProjectWorkspace.CreateAsync();
+        var operation = new GoToDefinitionOperation(workspace.Context);
+
+        // Widget is declared in Lib (3 declarations across 2 files); scoping to Lib returns both files.
+        var inLib = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.AppUsesPath,
+            Line = 3,
+            Column = 12,
+            ProjectPath = workspace.LibProjectPath,
+            Summary = true
+        });
+        Assert.True(inLib.Success);
+        Assert.Empty(inLib.Data!.Definitions);
+        Assert.Equal(3, inLib.Data.TotalCount);
+        Assert.Equal(3, inLib.Data.Files!.Sum(f => f.Count));
+        Assert.Equal(2, inLib.Data.FileCount);
+        Assert.Equal(0, inLib.Data.MetadataCount);
+        Assert.False(inLib.Data.Truncated);
+
+        // Scoping to App excludes Lib's definitions -> empty summary.
+        var inApp = await operation.ExecuteAsync(new GoToDefinitionParams
+        {
+            SourceFile = workspace.LibWidgetPath,
+            SymbolName = "Widget",
+            ProjectPath = workspace.AppProjectPath,
+            Summary = true
+        });
+        Assert.True(inApp.Success);
+        Assert.Empty(inApp.Data!.Definitions);
+        Assert.Empty(inApp.Data.Files!);
+        Assert.Equal(0, inApp.Data.FileCount);
+        Assert.Equal(0, inApp.Data.MetadataCount);
+        Assert.Equal(0, inApp.Data.TotalCount);
+        Assert.False(inApp.Data.Truncated);
     }
 
     #endregion
