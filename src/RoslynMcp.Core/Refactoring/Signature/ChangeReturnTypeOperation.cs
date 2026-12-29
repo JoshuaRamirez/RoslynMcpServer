@@ -1684,8 +1684,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                     return PatternAcceptsType(dynamicUnary.Pattern, inputType, model);
                 case BinaryPatternSyntax dynamicBinary
                     when dynamicBinary.Left is not null && dynamicBinary.Right is not null:
-                    return PatternAcceptsType(dynamicBinary.Left, inputType, model) &&
-                           PatternAcceptsType(dynamicBinary.Right, inputType, model);
+                    if (!PatternAcceptsType(dynamicBinary.Left, inputType, model))
+                        return false;
+                    var dynamicRightType = IsAndPattern(dynamicBinary)
+                        ? NarrowedInputType(dynamicBinary.Left, inputType, model)
+                        : inputType;
+                    return PatternAcceptsType(dynamicBinary.Right, dynamicRightType, model);
                 case RecursivePatternSyntax dynamicRecursive:
                     return RecursivePatternAcceptsType(dynamicRecursive, inputType, model);
                 default:
@@ -1704,10 +1708,14 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             case UnaryPatternSyntax unary when unary.Pattern is not null:
                 return PatternAcceptsType(unary.Pattern, inputType, model);
             case BinaryPatternSyntax binary:
-                return binary.Left is not null &&
-                       binary.Right is not null &&
-                       PatternAcceptsType(binary.Left, inputType, model) &&
-                       PatternAcceptsType(binary.Right, inputType, model);
+                if (binary.Left is null || binary.Right is null)
+                    return false;
+                if (!PatternAcceptsType(binary.Left, inputType, model))
+                    return false;
+                var binaryRightType = IsAndPattern(binary)
+                    ? NarrowedInputType(binary.Left, inputType, model)
+                    : inputType;
+                return PatternAcceptsType(binary.Right, binaryRightType, model);
             case RecursivePatternSyntax recursive:
                 return RecursivePatternAcceptsType(recursive, inputType, model);
             case RelationalPatternSyntax relational:
@@ -1720,6 +1728,76 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             default:
                 return false;
         }
+    }
+
+    private static bool IsAndPattern(BinaryPatternSyntax binary) =>
+        binary.IsKind(SyntaxKind.AndPattern);
+
+    private static ITypeSymbol NarrowedInputType(
+        PatternSyntax pattern,
+        ITypeSymbol inputType,
+        SemanticModel model)
+    {
+        switch (pattern)
+        {
+            case ParenthesizedPatternSyntax parenthesized:
+                return NarrowedInputType(parenthesized.Pattern, inputType, model);
+            case TypePatternSyntax typePattern:
+            {
+                var declared = ResolvePatternType(typePattern.Type, model);
+                return declared != null && declared.TypeKind != TypeKind.Error ? declared : inputType;
+            }
+            case DeclarationPatternSyntax declaration:
+            {
+                var declared = ResolvePatternType(declaration.Type, model);
+                return declared != null && declared.TypeKind != TypeKind.Error ? declared : inputType;
+            }
+            case RecursivePatternSyntax recursive when recursive.Type != null:
+            {
+                var declared = ResolvePatternType(recursive.Type, model);
+                return declared != null && declared.TypeKind != TypeKind.Error ? declared : inputType;
+            }
+            case BinaryPatternSyntax binary when binary.Left is not null && binary.Right is not null && IsAndPattern(binary):
+                return NarrowedInputType(binary.Right, NarrowedInputType(binary.Left, inputType, model), model);
+            default:
+                return inputType;
+        }
+    }
+
+    private static ITypeSymbol? ResolvePatternType(TypeSyntax syntax, SemanticModel model)
+    {
+        var info = model.GetTypeInfo(syntax);
+        if (info.Type != null && info.Type.TypeKind != TypeKind.Error)
+            return info.Type;
+        if (info.ConvertedType != null && info.ConvertedType.TypeKind != TypeKind.Error)
+            return info.ConvertedType;
+        if (model.GetSymbolInfo(syntax).Symbol is ITypeSymbol symbol && symbol.TypeKind != TypeKind.Error)
+            return symbol;
+        if (syntax is PredefinedTypeSyntax predefined)
+        {
+            var specialType = predefined.Keyword.Kind() switch
+            {
+                SyntaxKind.ObjectKeyword => SpecialType.System_Object,
+                SyntaxKind.BoolKeyword => SpecialType.System_Boolean,
+                SyntaxKind.CharKeyword => SpecialType.System_Char,
+                SyntaxKind.SByteKeyword => SpecialType.System_SByte,
+                SyntaxKind.ByteKeyword => SpecialType.System_Byte,
+                SyntaxKind.ShortKeyword => SpecialType.System_Int16,
+                SyntaxKind.UShortKeyword => SpecialType.System_UInt16,
+                SyntaxKind.IntKeyword => SpecialType.System_Int32,
+                SyntaxKind.UIntKeyword => SpecialType.System_UInt32,
+                SyntaxKind.LongKeyword => SpecialType.System_Int64,
+                SyntaxKind.ULongKeyword => SpecialType.System_UInt64,
+                SyntaxKind.DecimalKeyword => SpecialType.System_Decimal,
+                SyntaxKind.FloatKeyword => SpecialType.System_Single,
+                SyntaxKind.DoubleKeyword => SpecialType.System_Double,
+                SyntaxKind.StringKeyword => SpecialType.System_String,
+                _ => SpecialType.None
+            };
+            if (specialType != SpecialType.None)
+                return model.Compilation.GetSpecialType(specialType);
+        }
+        return null;
     }
 
     private static bool PatternTypeCompatible(
@@ -2003,7 +2081,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         var current = type;
         foreach (var name in path)
         {
-            current = FindPatternMemberType(current, name, position, model);
+            // The compiler unwraps a nullable receiver before resolving a property-pattern member, so
+            // `Child.HasValue` on `int? Child` resolves `HasValue` on `int`, not on `Nullable<int>`.
+            current = FindPatternMemberType(UnwrapNullableType(current), name, position, model);
             if (current == null)
                 return null;
         }
@@ -2217,7 +2297,9 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 continue;
             // A derived override or `new` method with the same signature hides
             // the base method; it is one candidate, not an ambiguity.
-            if (applicable.Any(existing => HasSameDeconstructSignature(existing, method)))
+            if (applicable.Any(existing =>
+                SymbolEqualityComparer.Default.Equals(existing, method) ||
+                (HasSameDeconstructSignature(existing, method) && HidesDeconstructMethod(existing, method))))
                 continue;
             applicable.Add(method);
         }
@@ -2275,6 +2357,22 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         var extension = extensionCandidates[0];
         var extensionOffset = extension.ReceiverType != null ? 0 : 1;
         return extension.Parameters.Skip(extensionOffset).Select(p => (p.Type, p.Name)).ToList();
+    }
+
+    private static bool HidesDeconstructMethod(IMethodSymbol existing, IMethodSymbol method)
+    {
+        for (var overridden = method.OverriddenMethod; overridden != null; overridden = overridden.OverriddenMethod)
+        {
+            if (SymbolEqualityComparer.Default.Equals(overridden, existing))
+                return true;
+        }
+        for (var overridden = existing.OverriddenMethod; overridden != null; overridden = overridden.OverriddenMethod)
+        {
+            if (SymbolEqualityComparer.Default.Equals(overridden, method))
+                return true;
+        }
+        return HidesPatternMember(method.ContainingType, existing.ContainingType) ||
+               HidesPatternMember(existing.ContainingType, method.ContainingType);
     }
 
     private static bool HasSameDeconstructSignature(IMethodSymbol first, IMethodSymbol second)
