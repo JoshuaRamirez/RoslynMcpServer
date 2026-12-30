@@ -1467,6 +1467,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (IsImplicitlyTypedDeconstructionElement(invocation))
                 return;
 
+            // A result arm of a switch expression used to infer a `var`
+            // local is re-inferred too: a dynamic arm makes the switch
+            // expression dynamic with no conversion back to the old type.
+            if (IsImplicitlyTypedSwitchExpressionArm(invocation))
+                return;
+
             // An operand of a conditional expression used to infer a `var`
             // local is re-inferred: a dynamic operand makes the conditional
             // expression dynamic with no conversion back to the old type.
@@ -2304,8 +2310,23 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         CollectDeconstructMethods(type, position, model, candidates, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default), ref hiddenByNonMethod);
         if (hiddenByNonMethod)
             return null;
-        var applicable = new List<IMethodSymbol>();
+        // A derived static method still hides a base instance method with the
+        // same signature. C# member lookup selects the hiding static
+        // declaration (which cannot serve a positional pattern) instead of
+        // falling back to the base instance method, so resolve hiding and
+        // deduplication before filtering static candidates.
+        var selected = new List<IMethodSymbol>();
         foreach (var method in candidates)
+        {
+            if (selected.Any(existing =>
+                SymbolEqualityComparer.Default.Equals(existing, method) ||
+                (HasSameDeconstructSignature(existing, method) && HidesDeconstructMethod(existing, method))))
+                continue;
+            selected.Add(method);
+        }
+
+        var applicable = new List<IMethodSymbol>();
+        foreach (var method in selected)
         {
             if (method.IsStatic)
                 continue;
@@ -2320,12 +2341,6 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (method.Parameters.Length != count)
                 continue;
             if (!method.Parameters.All(p => p.RefKind == RefKind.Out))
-                continue;
-            // A derived override or `new` method with the same signature hides
-            // the base method; it is one candidate, not an ambiguity.
-            if (applicable.Any(existing =>
-                SymbolEqualityComparer.Default.Equals(existing, method) ||
-                (HasSameDeconstructSignature(existing, method) && HidesDeconstructMethod(existing, method))))
                 continue;
             applicable.Add(method);
         }
@@ -2571,7 +2586,26 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         var target = UnwrapParentheses(assignment.Left);
         if (target is DeclarationExpressionSyntax declaration && declaration.Type.IsVar)
-            return true;
+        {
+            // A nested designation (for example `var ((x, y), z) = (Get(), 0)`)
+            // cannot deconstruct a dynamic element at that position: C# rejects
+            // that with CS8133 instead of re-inferring the nested designation.
+            if (declaration.Designation is not ParenthesizedVariableDesignationSyntax designation)
+                return false;
+
+            VariableDesignationSyntax current = designation;
+            foreach (var index in tupleIndices.AsEnumerable().Reverse())
+            {
+                if (current is not ParenthesizedVariableDesignationSyntax parent ||
+                    index < 0 || index >= parent.Variables.Count)
+                {
+                    return false;
+                }
+                current = parent.Variables[index];
+            }
+
+            return current is SingleVariableDesignationSyntax or DiscardDesignationSyntax;
+        }
 
         foreach (var index in tupleIndices.AsEnumerable().Reverse())
         {
@@ -2587,6 +2621,59 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
         return target is DeclarationExpressionSyntax remainingDeclaration &&
                remainingDeclaration.Type.IsVar;
+    }
+
+    private static bool IsImplicitlyTypedSwitchExpressionArm(InvocationExpressionSyntax invocation)
+    {
+        SyntaxNode node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
+        while (true)
+        {
+            if (node.Parent is ConditionalExpressionSyntax conditional &&
+                (conditional.WhenTrue == node || conditional.WhenFalse == node))
+            {
+                node = UnwrapParentheses(conditional);
+                continue;
+            }
+            if (node.Parent is BinaryExpressionSyntax coalesce &&
+                coalesce.IsKind(SyntaxKind.CoalesceExpression) &&
+                (coalesce.Left == node || coalesce.Right == node))
+            {
+                node = UnwrapParentheses(coalesce);
+                continue;
+            }
+            break;
+        }
+
+        if (node.Parent is not SwitchExpressionArmSyntax arm || arm.Expression != node)
+            return false;
+        if (arm.Parent is not SwitchExpressionSyntax switchExpression)
+            return false;
+
+        node = UnwrapParentheses(switchExpression);
+        while (true)
+        {
+            if (node.Parent is ConditionalExpressionSyntax outerConditional &&
+                (outerConditional.WhenTrue == node || outerConditional.WhenFalse == node))
+            {
+                node = UnwrapParentheses(outerConditional);
+                continue;
+            }
+            if (node.Parent is BinaryExpressionSyntax outerCoalesce &&
+                outerCoalesce.IsKind(SyntaxKind.CoalesceExpression) &&
+                (outerCoalesce.Left == node || outerCoalesce.Right == node))
+            {
+                node = UnwrapParentheses(outerCoalesce);
+                continue;
+            }
+            break;
+        }
+
+        return node.Parent is EqualsValueClauseSyntax equals &&
+               equals.Value == node &&
+               equals.Parent is VariableDeclaratorSyntax declarator &&
+               declarator.Initializer == equals &&
+               declarator.Parent is VariableDeclarationSyntax declaration &&
+               declaration.Type.IsVar;
     }
 
     private static bool IsImplicitlyTypedConditionalOperand(InvocationExpressionSyntax invocation)
