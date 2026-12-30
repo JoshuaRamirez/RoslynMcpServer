@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-30
+
+`roslyn_query_symbols` can count matching symbols per kind instead of listing every symbol row. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `roslyn_query_symbols` takes `summary` (CLI `query-symbols --summary`, default `false`) (#3729). With `summary: true` the result has no symbol rows (`symbols` is empty). Instead, `kinds` has one entry per kind present among all matched symbols: `kind` (the same kind string the symbol rows report) and `count`. Entries are sorted most symbols first, ties by kind name (ordinal). `kindCount` is the number of kinds, and the kind counts add up to `totalCount` (`totalCount` is unchanged). `maxResults` does not apply, so `truncated` is `false`. `predicate` still applies exactly as before. No match gives empty `kinds`, `kindCount: 0` and `totalCount: 0`. A non-boolean `summary` is rejected with `INTERNAL_ERROR`. Without `summary`, or with `false`, the result is unchanged and `kinds` and `kindCount` are left out of the JSON.
+
 ## [0.30.0] - 2026-12-28
 
 `go_to_definition` can count matching definitions per source file instead of listing every definition row. This is a minor version because it adds an option and result fields; nothing existing changed.
