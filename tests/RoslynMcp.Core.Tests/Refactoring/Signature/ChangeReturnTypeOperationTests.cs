@@ -8947,4 +8947,130 @@ public class ChangeReturnTypeOperationTests
     }
 
     #endregion
+
+    [SkippableFact]
+    public async Task ChangeReturnType_SwitchExpressionArmWithRetypedPatternVariable_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Before
+            {
+                public int Count { get; set; }
+            }
+
+            public class After
+            {
+                public string Count { get; set; } = "";
+            }
+
+            public class Calc
+            {
+                public Before Get() => default;
+
+                public bool Run() => Get() switch
+                {
+                    { Count: var n } => n > 0,
+                    _ => false
+                };
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "After"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_SwitchStatementSectionWithRetypedPatternVariable_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Before
+            {
+                public int Count { get; set; }
+            }
+
+            public class After
+            {
+                public string Count { get; set; } = "";
+            }
+
+            public class Calc
+            {
+                public Before Get() => default;
+
+                public bool Run()
+                {
+                    switch (Get())
+                    {
+                        case { Count: var n }:
+                            return n > 0;
+                        default:
+                            return false;
+                    }
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "After"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_LockOperandToDynamic_StillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Calc
+            {
+                public string Get() => "gate";
+
+                public void Run()
+                {
+                    lock (Get())
+                    {
+                    }
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "dynamic"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public dynamic Get() => \"gate\";", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
 }

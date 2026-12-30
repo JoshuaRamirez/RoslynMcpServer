@@ -1497,6 +1497,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             if (IsNaturallyTypedLambdaBody(invocation, model))
                 return;
 
+            // A lock operand is consumed as an object reference, so a dynamic
+            // result is still a valid reference-typed lock expression.
+            if (IsLockOperand(invocation))
+                return;
+
             // A dynamic source only converts safely when the target is object or
             // dynamic (an identity conversion); any other target invokes the
             // runtime binder, so reject it.
@@ -1569,6 +1574,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                            arm.WhenClause,
                            oldInputType,
                            resultType,
+                           model) &&
+                       SwitchConsumedNodesAcceptType(
+                           arm.Pattern,
+                           new SyntaxNode[] { arm.Expression },
+                           oldInputType,
+                           resultType,
                            model)) &&
                    !HasDuplicateSwitchArmConstants(switchExpression, resultType, model);
         }
@@ -1589,6 +1600,12 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                          !SwitchGuardAcceptsType(
                              patternLabel.Pattern,
                              patternLabel.WhenClause,
+                             oldSwitchInputType,
+                             resultType,
+                             model) ||
+                         !SwitchConsumedNodesAcceptType(
+                             patternLabel.Pattern,
+                             section.Statements,
                              oldSwitchInputType,
                              resultType,
                              model)))
@@ -1806,6 +1823,59 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             if (model.GetSymbolInfo(identifier).Symbol is { } symbol && oldTypes.ContainsKey(symbol))
                 referenced.Add(symbol);
+        }
+        if (referenced.Count == 0)
+            return true;
+        var newTypes = new Dictionary<ISymbol, ITypeSymbol?>(SymbolEqualityComparer.Default);
+        CollectNewPatternVariableTypes(pattern, newInputType, model, newTypes);
+        foreach (var symbol in referenced)
+        {
+            if (!newTypes.TryGetValue(symbol, out var newType) || newType == null)
+                return false;
+            if (!SymbolEqualityComparer.Default.Equals(oldTypes[symbol], newType))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool IsLockOperand(SyntaxNode expression)
+    {
+        var node = UnwrapParentheses(expression);
+        return node.Parent is LockStatementSyntax lockStatement &&
+               lockStatement.Expression == node;
+    }
+
+    // A switch arm expression or switch-section statement can consume a
+    // pattern variable whose inferred type changes with the governing type.
+    // Reject the rewrite when such a consumed variable no longer has the same
+    // type, because operators and members in the body were bound to the old one.
+    private static bool SwitchConsumedNodesAcceptType(
+        PatternSyntax pattern,
+        IEnumerable<SyntaxNode> consumedNodes,
+        ITypeSymbol? oldInputType,
+        ITypeSymbol newInputType,
+        SemanticModel model)
+    {
+        if (oldInputType == null)
+            return true;
+        if (SymbolEqualityComparer.Default.Equals(oldInputType, newInputType))
+            return true;
+        var oldTypes = new Dictionary<ISymbol, ITypeSymbol?>(SymbolEqualityComparer.Default);
+        foreach (var designation in pattern.DescendantNodesAndSelf().OfType<SingleVariableDesignationSyntax>())
+        {
+            if (model.GetDeclaredSymbol(designation) is ILocalSymbol local)
+                oldTypes[local] = local.Type;
+        }
+        if (oldTypes.Count == 0)
+            return true;
+        var referenced = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        foreach (var node in consumedNodes)
+        {
+            foreach (var identifier in node.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+            {
+                if (model.GetSymbolInfo(identifier).Symbol is { } symbol && oldTypes.ContainsKey(symbol))
+                    referenced.Add(symbol);
+            }
         }
         if (referenced.Count == 0)
             return true;
