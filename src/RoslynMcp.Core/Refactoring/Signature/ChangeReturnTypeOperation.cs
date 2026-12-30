@@ -1494,7 +1494,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             // A naturally typed lambda (`var f = () => Get();`) has no fixed
             // return target, so its return type is inferred from the rewritten
             // body instead of requiring a conversion back to the old type.
-            if (IsNaturallyTypedLambdaBody(invocation, model))
+            if (IsNaturallyTypedLambdaBody(invocation, resultType, model))
                 return;
 
             // A lock operand is consumed as an object reference, so a dynamic
@@ -1651,9 +1651,15 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     private static SyntaxNode GetPatternConsumerScope(SyntaxNode node)
     {
+        // A pattern variable stays in scope for the whole enclosing block or
+        // switch section, including statements after the declaring if/while.
+        // Fall back to the enclosing expression clause or initializer when no
+        // block encloses the pattern.
         foreach (var ancestor in node.Ancestors())
         {
-            if (ancestor is StatementSyntax or ArrowExpressionClauseSyntax or EqualsValueClauseSyntax)
+            if (ancestor is BlockSyntax or SwitchSectionSyntax)
+                return ancestor;
+            if (ancestor is ArrowExpressionClauseSyntax or EqualsValueClauseSyntax)
                 return ancestor;
         }
         return node.SyntaxTree.GetRoot();
@@ -2797,6 +2803,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
 
     private static bool IsNaturallyTypedLambdaBody(
         InvocationExpressionSyntax invocation,
+        ITypeSymbol resultType,
         SemanticModel model)
     {
         SyntaxNode node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
@@ -2823,10 +2830,17 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 return false;
             if (blockLambda.ExpressionBody != null)
                 return false;
-            return IsVarDeclaredLambda(blockLambda) || IsOutputInferredLambdaArgument(blockLambda, model);
+            return IsVarDeclaredLambda(blockLambda) || IsOutputInferredLambdaArgument(blockLambda, resultType, model);
         }
         while (node.Parent is ParenthesizedExpressionSyntax)
             node = node.Parent!;
+        if (node.Parent is SelectClauseSyntax selectClause && selectClause.Expression == node)
+        {
+            // A query projection is compiled to a Select call whose selector
+            // return type is output-inferred, so a dynamic projection makes
+            // the query result IEnumerable<dynamic>.
+            return true;
+        }
         if (node.Parent is not LambdaExpressionSyntax lambda)
             return false;
         if (lambda is ParenthesizedLambdaExpressionSyntax { ReturnType: not null })
@@ -2837,7 +2851,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             return false;
         }
-        return IsVarDeclaredLambda(lambda) || IsOutputInferredLambdaArgument(lambda, model);
+        return IsVarDeclaredLambda(lambda) || IsOutputInferredLambdaArgument(lambda, resultType, model);
     }
 
     // A lambda argument to a generic method can infer the method's return type
@@ -2846,6 +2860,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     // instead of converting back to the old return type.
     private static bool IsOutputInferredLambdaArgument(
         LambdaExpressionSyntax lambda,
+        ITypeSymbol resultType,
         SemanticModel model)
     {
         var unwrapped = UnwrapParentheses(lambda);
@@ -2894,7 +2909,53 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             return false;
         }
+        return SatisfiesTypeParameterConstraints(returnTypeParameter, resultType, model);
+    }
+
+    private static bool SatisfiesTypeParameterConstraints(
+        ITypeParameterSymbol typeParameter,
+        ITypeSymbol inferredType,
+        SemanticModel model)
+    {
+        // Type arguments from output inference are checked against the
+        // enclosing method's constraints. A dynamic type argument behaves
+        // like object there, so it fails value-type constraints.
+        var candidate = inferredType.TypeKind == TypeKind.Dynamic
+            ? model.Compilation.GetSpecialType(SpecialType.System_Object)
+            : inferredType;
+        if (typeParameter.HasReferenceTypeConstraint && candidate.IsValueType)
+            return false;
+        if (typeParameter.HasValueTypeConstraint && !candidate.IsValueType)
+            return false;
+        if (typeParameter.HasUnmanagedTypeConstraint &&
+            (!candidate.IsValueType || candidate.IsRefLikeType))
+            return false;
+        foreach (var constraint in typeParameter.ConstraintTypes)
+        {
+            if (ConstraintReferencesTypeParameter(constraint, typeParameter))
+                continue;
+            var conversion = model.Compilation.ClassifyConversion(candidate, constraint);
+            if (!conversion.Exists || !(conversion.IsImplicit || conversion.IsIdentity))
+                return false;
+        }
         return true;
+    }
+
+    private static bool ConstraintReferencesTypeParameter(
+        ITypeSymbol constraint,
+        ITypeParameterSymbol typeParameter)
+    {
+        if (constraint is ITypeParameterSymbol typeParameterConstraint)
+            return SymbolEqualityComparer.Default.Equals(typeParameterConstraint, typeParameter);
+        if (constraint is INamedTypeSymbol named)
+        {
+            foreach (var argument in named.TypeArguments)
+            {
+                if (ConstraintReferencesTypeParameter(argument, typeParameter))
+                    return true;
+            }
+        }
+        return false;
     }
 
     private static bool IsVarDeclaredLambda(LambdaExpressionSyntax lambda)
