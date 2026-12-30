@@ -8946,6 +8946,180 @@ public class ChangeReturnTypeOperationTests
         Assert.Contains("public dynamic Get() => 7;", await File.ReadAllTextAsync(workspace.SourcePath));
     }
 
+    [SkippableFact]
+    public async Task ChangeReturnType_IsPatternWithRetypedPatternVariableConsumer_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Before
+            {
+                public int Count { get; set; }
+            }
+
+            public class After
+            {
+                public string Count { get; set; } = "";
+            }
+
+            public class Calc
+            {
+                public Before Get() => default;
+
+                public bool Run() => Get() is { Count: var n } && n > 0;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "After"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_IsPatternWithSamePatternVariableType_StillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Before
+            {
+                public int Count { get; set; }
+            }
+
+            public class After
+            {
+                public int Count { get; set; }
+            }
+
+            public class Calc
+            {
+                public Before Get() => default;
+
+                public bool Run() => Get() is { Count: var n } && n > 0;
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "After"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public After Get()", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_GenericLambdaArgumentToDynamic_StillSucceeds()
+    {
+        const string source = """
+            using System.Linq;
+
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    var values = new[] { 1 }.Select(_ => Get());
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "dynamic"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public dynamic Get() => 7;", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_ExplicitGenericLambdaArgumentToDynamic_ThrowsAndWritesNothing()
+    {
+        const string source = """
+            using System.Linq;
+
+            namespace TestApp;
+
+            public class Calc
+            {
+                public int Get() => 7;
+
+                public void Run()
+                {
+                    var values = new[] { 1 }.Select<int, int>(_ => Get());
+                }
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var original = await File.ReadAllTextAsync(workspace.SourcePath);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var ex = await Assert.ThrowsAsync<RefactoringException>(() =>
+            operation.ExecuteAsync(new ChangeReturnTypeParams
+            {
+                SourceFile = workspace.SourcePath,
+                MethodName = "Get",
+                NewReturnType = "dynamic"
+            }));
+
+        Assert.Equal(ErrorCodes.ReturnTypeIncompatible, ex.ErrorCode);
+        Assert.Equal(original, await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
+    [SkippableFact]
+    public async Task ChangeReturnType_DynamicPositionalPatternTupleFallback_StillSucceeds()
+    {
+        const string source = """
+            namespace TestApp;
+
+            public class Calc
+            {
+                public (int, int) Get() => (1, 2);
+
+                public bool Run() => Get() is (var _, var _);
+            }
+            """;
+
+        await using var workspace = await TempWorkspace.CreateAsync(source);
+        var operation = new ChangeReturnTypeOperation(workspace.Context);
+
+        var result = await operation.ExecuteAsync(new ChangeReturnTypeParams
+        {
+            SourceFile = workspace.SourcePath,
+            MethodName = "Get",
+            NewReturnType = "dynamic"
+        });
+
+        Assert.True(result.Success);
+        Assert.Contains("public dynamic Get() => (1, 2);", await File.ReadAllTextAsync(workspace.SourcePath));
+    }
+
     #endregion
 
     [SkippableFact]

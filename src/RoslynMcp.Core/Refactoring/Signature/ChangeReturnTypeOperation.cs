@@ -1635,7 +1635,28 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return false;
         }
 
-        return PatternAcceptsType(isPattern.Pattern, resultType, model);
+        // Pattern variables introduced by an `is` pattern are re-inferred when
+        // the tested type changes. Consumers of those variables must still
+        // compile with the new variable types, just like switch guards and
+        // arm bodies.
+        var oldIsInputType = model.GetTypeInfo(isPattern.Expression).Type;
+        return PatternAcceptsType(isPattern.Pattern, resultType, model) &&
+               SwitchConsumedNodesAcceptType(
+                   isPattern.Pattern,
+                   new SyntaxNode[] { GetPatternConsumerScope(isPattern) },
+                   oldIsInputType,
+                   resultType,
+                   model);
+    }
+
+    private static SyntaxNode GetPatternConsumerScope(SyntaxNode node)
+    {
+        foreach (var ancestor in node.Ancestors())
+        {
+            if (ancestor is StatementSyntax or ArrowExpressionClauseSyntax or EqualsValueClauseSyntax)
+                return ancestor;
+        }
+        return node.SyntaxTree.GetRoot();
     }
 
     private static bool HasDuplicateSwitchArmConstants(
@@ -2289,6 +2310,21 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (recursive.PositionalPatternClause != null)
         {
             var subpatterns = recursive.PositionalPatternClause.Subpatterns;
+            if (effectiveType.TypeKind == TypeKind.Dynamic)
+            {
+                // A positional pattern on a dynamic input can use the runtime
+                // ITuple fallback instead of a statically resolved Deconstruct,
+                // so the subpatterns are bound at run time.
+                foreach (var subpattern in subpatterns)
+                {
+                    if (subpattern.NameColon != null ||
+                        !PatternAcceptsType(subpattern.Pattern, effectiveType, model))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
             var elementTypes = GetPositionalPatternElementTypes(
                 effectiveType,
                 subpatterns.Count,
@@ -2787,7 +2823,7 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 return false;
             if (blockLambda.ExpressionBody != null)
                 return false;
-            return IsVarDeclaredLambda(blockLambda);
+            return IsVarDeclaredLambda(blockLambda) || IsOutputInferredLambdaArgument(blockLambda, model);
         }
         while (node.Parent is ParenthesizedExpressionSyntax)
             node = node.Parent!;
@@ -2801,7 +2837,64 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             return false;
         }
-        return IsVarDeclaredLambda(lambda);
+        return IsVarDeclaredLambda(lambda) || IsOutputInferredLambdaArgument(lambda, model);
+    }
+
+    // A lambda argument to a generic method can infer the method's return type
+    // parameter from the lambda body (for example `Select(_ => Get())`). In
+    // that position a dynamic body produces a dynamic result type argument
+    // instead of converting back to the old return type.
+    private static bool IsOutputInferredLambdaArgument(
+        LambdaExpressionSyntax lambda,
+        SemanticModel model)
+    {
+        var unwrapped = UnwrapParentheses(lambda);
+        if (unwrapped.Parent is not ArgumentSyntax argument ||
+            argument.Parent is not ArgumentListSyntax argumentList ||
+            argumentList.Parent is not InvocationExpressionSyntax invocation)
+        {
+            return false;
+        }
+        // An explicit type argument list fixes the method type arguments and
+        // turns the lambda return into a conversion target.
+        if (invocation.Expression is GenericNameSyntax genericName &&
+            genericName.TypeArgumentList.Arguments.Count > 0)
+        {
+            return false;
+        }
+        if (invocation.Expression is MemberAccessExpressionSyntax memberAccess &&
+            memberAccess.Name is GenericNameSyntax memberGeneric &&
+            memberGeneric.TypeArgumentList.Arguments.Count > 0)
+        {
+            return false;
+        }
+        if (model.GetSymbolInfo(invocation).Symbol is not IMethodSymbol method)
+            return false;
+        var original = method.ReducedFrom != null
+            ? method.ReducedFrom.OriginalDefinition
+            : method.OriginalDefinition;
+        if (original.TypeParameters.Length == 0)
+            return false;
+        var argumentIndex = argumentList.Arguments.IndexOf(argument);
+        if (argumentIndex < 0)
+            return false;
+        var parameterIndex = argumentIndex + (method.ReducedFrom != null ? 1 : 0);
+        if (parameterIndex < 0 || parameterIndex >= original.Parameters.Length)
+            return false;
+        var parameterType = original.Parameters[parameterIndex].Type;
+        if (parameterType is not INamedTypeSymbol { TypeKind: TypeKind.Delegate } delegateType)
+            return false;
+        var invoke = delegateType.DelegateInvokeMethod;
+        if (invoke == null)
+            return false;
+        if (invoke.ReturnType is not ITypeParameterSymbol returnTypeParameter ||
+            returnTypeParameter.TypeParameterKind != TypeParameterKind.Method ||
+            returnTypeParameter.Ordinal < 0 ||
+            returnTypeParameter.Ordinal >= original.TypeParameters.Length)
+        {
+            return false;
+        }
+        return true;
     }
 
     private static bool IsVarDeclaredLambda(LambdaExpressionSyntax lambda)
