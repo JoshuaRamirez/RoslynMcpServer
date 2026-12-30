@@ -1559,8 +1559,17 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             // A switch expression examines its governing expression with each
             // arm pattern like `is`, so the old converted type is not a
             // constraint and each arm pattern must still accept the new type.
+            // Guards that consume re-inferred pattern variables must also keep
+            // compiling after those variable types change.
+            var oldInputType = model.GetTypeInfo(switchExpression.GoverningExpression).Type;
             return switchExpression.Arms.All(arm =>
-                       PatternAcceptsType(arm.Pattern, resultType, model)) &&
+                       PatternAcceptsType(arm.Pattern, resultType, model) &&
+                       SwitchGuardAcceptsType(
+                           arm.Pattern,
+                           arm.WhenClause,
+                           oldInputType,
+                           resultType,
+                           model)) &&
                    !HasDuplicateSwitchArmConstants(switchExpression, resultType, model);
         }
 
@@ -1570,12 +1579,19 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             // A switch statement tests its governing expression with each
             // case pattern instead of converting it to the old type.
             var seenSwitchConstants = new HashSet<string>(StringComparer.Ordinal);
+            var oldSwitchInputType = model.GetTypeInfo(switchStatement.Expression).Type;
             foreach (var section in switchStatement.Sections)
             {
                 foreach (var label in section.Labels)
                 {
                     if (label is CasePatternSwitchLabelSyntax patternLabel &&
-                        !PatternAcceptsType(patternLabel.Pattern, resultType, model))
+                        (!PatternAcceptsType(patternLabel.Pattern, resultType, model) ||
+                         !SwitchGuardAcceptsType(
+                             patternLabel.Pattern,
+                             patternLabel.WhenClause,
+                             oldSwitchInputType,
+                             resultType,
+                             model)))
                     {
                         return false;
                     }
@@ -1697,6 +1713,8 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         ITypeSymbol inputType,
         SemanticModel model)
     {
+        if (inputType.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer)
+            return false;
         if (inputType.TypeKind == TypeKind.Dynamic)
         {
             // A dynamic input accepts type and constant patterns, but a recursive
@@ -1757,6 +1775,161 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
                 return true;
             default:
                 return false;
+        }
+    }
+
+    // A switch guard that consumes pattern variables must still bind when the
+    // governing type changes and the pattern variables are re-inferred. Compare
+    // the old variable types with the types the new input type would infer; a
+    // changed type rejects the rewrite rather than emit an uncompilable guard.
+    private static bool SwitchGuardAcceptsType(
+        PatternSyntax pattern,
+        WhenClauseSyntax? whenClause,
+        ITypeSymbol? oldInputType,
+        ITypeSymbol newInputType,
+        SemanticModel model)
+    {
+        if (whenClause == null || oldInputType == null)
+            return true;
+        if (SymbolEqualityComparer.Default.Equals(oldInputType, newInputType))
+            return true;
+        var oldTypes = new Dictionary<ISymbol, ITypeSymbol?>(SymbolEqualityComparer.Default);
+        foreach (var designation in pattern.DescendantNodesAndSelf().OfType<SingleVariableDesignationSyntax>())
+        {
+            if (model.GetDeclaredSymbol(designation) is ILocalSymbol local)
+                oldTypes[local] = local.Type;
+        }
+        if (oldTypes.Count == 0)
+            return true;
+        var referenced = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        foreach (var identifier in whenClause.Condition.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+        {
+            if (model.GetSymbolInfo(identifier).Symbol is { } symbol && oldTypes.ContainsKey(symbol))
+                referenced.Add(symbol);
+        }
+        if (referenced.Count == 0)
+            return true;
+        var newTypes = new Dictionary<ISymbol, ITypeSymbol?>(SymbolEqualityComparer.Default);
+        CollectNewPatternVariableTypes(pattern, newInputType, model, newTypes);
+        foreach (var symbol in referenced)
+        {
+            if (!newTypes.TryGetValue(symbol, out var newType) || newType == null)
+                return false;
+            if (!SymbolEqualityComparer.Default.Equals(oldTypes[symbol], newType))
+                return false;
+        }
+        return true;
+    }
+
+    private static void CollectNewPatternVariableTypes(
+        PatternSyntax pattern,
+        ITypeSymbol inputType,
+        SemanticModel model,
+        Dictionary<ISymbol, ITypeSymbol?> types)
+    {
+        switch (pattern)
+        {
+            case ParenthesizedPatternSyntax parenthesized:
+                CollectNewPatternVariableTypes(parenthesized.Pattern, inputType, model, types);
+                return;
+            case UnaryPatternSyntax unary when unary.Pattern is not null:
+                CollectNewPatternVariableTypes(unary.Pattern, inputType, model, types);
+                return;
+            case BinaryPatternSyntax binary when binary.Left is not null && binary.Right is not null:
+                CollectNewPatternVariableTypes(binary.Left, inputType, model, types);
+                var rightType = IsAndPattern(binary)
+                    ? NarrowedInputType(binary.Left, inputType, model)
+                    : inputType;
+                CollectNewPatternVariableTypes(binary.Right, rightType, model, types);
+                return;
+            case VarPatternSyntax varPattern:
+                RecordNewDesignationTypes(varPattern.Designation, inputType, model, types);
+                return;
+            case DeclarationPatternSyntax declaration:
+                var declared = ResolvePatternType(declaration.Type, model);
+                RecordNewDesignationTypes(declaration.Designation, declared ?? inputType, model, types);
+                return;
+            case RecursivePatternSyntax recursive:
+                var effectiveType = inputType;
+                if (recursive.Type != null)
+                {
+                    var declaredType = ResolvePatternType(recursive.Type, model);
+                    if (declaredType != null)
+                        effectiveType = declaredType;
+                }
+                else
+                {
+                    effectiveType = UnwrapNullableType(effectiveType);
+                }
+                if (recursive.Designation != null)
+                    RecordNewDesignationTypes(recursive.Designation, effectiveType, model, types);
+                if (recursive.PropertyPatternClause != null)
+                {
+                    foreach (var subpattern in recursive.PropertyPatternClause.Subpatterns)
+                    {
+                        var path = GetPatternMemberPath(subpattern);
+                        var memberType = path == null
+                            ? null
+                            : GetPatternMemberType(effectiveType, path, subpattern.SpanStart, model);
+                        if (memberType == null)
+                        {
+                            MarkDesignationsUnknown(subpattern.Pattern, model, types);
+                            continue;
+                        }
+                        CollectNewPatternVariableTypes(subpattern.Pattern, memberType, model, types);
+                    }
+                }
+                if (recursive.PositionalPatternClause != null)
+                {
+                    var subpatterns = recursive.PositionalPatternClause.Subpatterns;
+                    var elementTypes = GetPositionalPatternElementTypes(
+                        effectiveType,
+                        subpatterns.Count,
+                        recursive.PositionalPatternClause.SpanStart,
+                        model);
+                    for (var i = 0; i < subpatterns.Count; i++)
+                    {
+                        if (elementTypes == null)
+                        {
+                            MarkDesignationsUnknown(subpatterns[i].Pattern, model, types);
+                            continue;
+                        }
+                        CollectNewPatternVariableTypes(subpatterns[i].Pattern, elementTypes[i].Type, model, types);
+                    }
+                }
+                return;
+            default:
+                MarkDesignationsUnknown(pattern, model, types);
+                return;
+        }
+    }
+
+    private static void RecordNewDesignationTypes(
+        VariableDesignationSyntax? designation,
+        ITypeSymbol? type,
+        SemanticModel model,
+        Dictionary<ISymbol, ITypeSymbol?> types)
+    {
+        if (designation == null)
+            return;
+        if (designation is SingleVariableDesignationSyntax single)
+        {
+            if (model.GetDeclaredSymbol(single) is { } symbol)
+                types[symbol] = type;
+            return;
+        }
+        MarkDesignationsUnknown(designation, model, types);
+    }
+
+    private static void MarkDesignationsUnknown(
+        SyntaxNode node,
+        SemanticModel model,
+        Dictionary<ISymbol, ITypeSymbol?> types)
+    {
+        foreach (var single in node.DescendantNodesAndSelf().OfType<SingleVariableDesignationSyntax>())
+        {
+            if (model.GetDeclaredSymbol(single) is { } symbol && !types.ContainsKey(symbol))
+                types[symbol] = null;
         }
     }
 
@@ -2522,12 +2695,32 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     {
         SyntaxNode node = UnwrapParentheses(UnwrapConditionalAccess(invocation));
         if (node.Parent is ReturnStatementSyntax returnStatement)
-            node = returnStatement;
-        else
         {
-            while (node.Parent is ParenthesizedExpressionSyntax)
-                node = node.Parent!;
+            // A return statement can live in a block-bodied lambda, possibly
+            // nested in a statement inside it. Find the owning lambda, but stop
+            // at a method, local function, or anonymous method so a return in
+            // the enclosing method never counts as a lambda return.
+            SyntaxNode? current = returnStatement;
+            while (current != null && current is not LambdaExpressionSyntax)
+            {
+                if (current is BaseMethodDeclarationSyntax
+                    or LocalFunctionStatementSyntax
+                    or AnonymousMethodExpressionSyntax)
+                {
+                    return false;
+                }
+                current = current.Parent;
+            }
+            if (current is not LambdaExpressionSyntax blockLambda)
+                return false;
+            if (blockLambda is ParenthesizedLambdaExpressionSyntax { ReturnType: not null })
+                return false;
+            if (blockLambda.ExpressionBody != null)
+                return false;
+            return IsVarDeclaredLambda(blockLambda);
         }
+        while (node.Parent is ParenthesizedExpressionSyntax)
+            node = node.Parent!;
         if (node.Parent is not LambdaExpressionSyntax lambda)
             return false;
         if (lambda is ParenthesizedLambdaExpressionSyntax { ReturnType: not null })
@@ -2538,6 +2731,11 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         {
             return false;
         }
+        return IsVarDeclaredLambda(lambda);
+    }
+
+    private static bool IsVarDeclaredLambda(LambdaExpressionSyntax lambda)
+    {
         var unwrappedLambda = UnwrapParentheses(lambda);
         return unwrappedLambda.Parent is EqualsValueClauseSyntax equals &&
                equals.Value == unwrappedLambda &&
