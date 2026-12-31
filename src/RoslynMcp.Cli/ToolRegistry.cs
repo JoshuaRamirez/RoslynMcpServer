@@ -350,11 +350,16 @@ public sealed class ToolRegistry
             });
 
         r.RegisterManual("query-symbols",
-            "Evaluate a composable SymbolPredicate AST across the solution in a single pass",
+            "Evaluate a composable SymbolPredicate AST across the solution in a single pass; summary (optional boolean, --summary, default false) returns per-kind symbol counts (kinds, kindCount) over every symbol matching the predicate instead of rows; maxResults does not apply",
             typeof(QuerySymbolsRequest), "Query",
             async (ctx, json, ct) =>
             {
                 var req = JsonSerializer.Deserialize<QuerySymbolsRequest>(json, JsonOpts)!;
+                if (req.Summary == true)
+                {
+                    return await SymbolPredicateEvaluator.EvaluateAsync(ctx!.Solution, req.Predicate, req.MaxResults, summary: true, ct);
+                }
+
                 return await SymbolPredicateEvaluator.EvaluateAsync(ctx!.Solution, req.Predicate, req.MaxResults, ct);
             });
 

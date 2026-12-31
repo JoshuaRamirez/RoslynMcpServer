@@ -242,6 +242,16 @@ public sealed record QuerySymbolsRequest
     /// </summary>
     [JsonPropertyName("maxResults")]
     public int MaxResults { get; init; } = 200;
+
+    /// <summary>
+    /// When <c>true</c>, return per-kind symbol counts in <see cref="SymbolQueryResult.Kinds"/> and
+    /// <see cref="SymbolQueryResult.KindCount"/> instead of row entries (<see cref="SymbolQueryResult.Symbols"/>
+    /// is empty). Counts cover every symbol matching <see cref="Predicate"/>; <see cref="MaxResults"/>
+    /// does not apply and <see cref="SymbolQueryResult.Truncated"/> is <c>false</c>. When omitted or
+    /// <c>false</c>, the existing row result is returned and summary fields are omitted from JSON.
+    /// </summary>
+    [JsonPropertyName("summary")]
+    public bool? Summary { get; init; }
 }
 
 /// <summary>
@@ -314,4 +324,33 @@ public sealed record SymbolQueryResult
     /// <summary>Error message if <see cref="Success"/> is <c>false</c>.</summary>
     [JsonPropertyName("error")]
     public string? Error { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="QuerySymbolsRequest.Summary"/> is <c>true</c>: one entry per kind among
+    /// every matching symbol, most symbols first, ties by kind name (ordinal).
+    /// </summary>
+    [JsonPropertyName("kinds")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<MatchedSymbolKindSummary>? Kinds { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="QuerySymbolsRequest.Summary"/> is <c>true</c>: number of distinct kinds in <see cref="Kinds"/>.
+    /// </summary>
+    [JsonPropertyName("kindCount")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? KindCount { get; init; }
+}
+
+/// <summary>
+/// Count of the matching symbols of one kind (roslyn_query_symbols with summary).
+/// </summary>
+public sealed record MatchedSymbolKindSummary
+{
+    /// <summary>Mapped symbol kind name, as reported in <see cref="MatchedSymbolInfo.Kind"/>.</summary>
+    [JsonPropertyName("kind")]
+    public required string Kind { get; init; }
+
+    /// <summary>Number of matching symbols of this kind.</summary>
+    [JsonPropertyName("count")]
+    public required int Count { get; init; }
 }
