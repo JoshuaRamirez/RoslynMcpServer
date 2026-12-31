@@ -2228,4 +2228,15 @@ public class ArgsToJsonConverterTests
 
         Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(GetSymbolInfoParams)));
     }
+
+    [Fact]
+    public void GoToDefinition_Summary_BindsAsBooleanFlag()
+    {
+        var dict = new Dictionary<string, string> { ["source-file"] = "/tmp/x.cs", ["symbol-name"] = "Widget", ["summary"] = "true" };
+        var json = ArgsToJsonConverter.Convert(dict, typeof(GoToDefinitionParams));
+        var p = JsonSerializer.Deserialize<GoToDefinitionParams>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(p.Summary);
+
+        Assert.Null(ArgsToJsonConverter.FindOptionMissingValue(["summary"], typeof(GoToDefinitionParams)));
+    }
 }

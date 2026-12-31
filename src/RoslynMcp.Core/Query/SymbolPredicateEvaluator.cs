@@ -23,11 +23,37 @@ public static class SymbolPredicateEvaluator
     /// <param name="maxResults">Maximum number of symbols to return before truncation.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A <see cref="SymbolQueryResult"/> containing matched symbols and metadata.</returns>
-    public static async Task<SymbolQueryResult> EvaluateAsync(
+    public static Task<SymbolQueryResult> EvaluateAsync(
         Solution solution,
         SymbolPredicate predicate,
         int maxResults = 200,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        EvaluateCoreAsync(solution, predicate, maxResults, summary: false, cancellationToken);
+
+    /// <summary>
+    /// Evaluates <paramref name="predicate"/> across <paramref name="solution"/>, optionally returning
+    /// per-kind counts over every matching symbol instead of symbol rows.
+    /// </summary>
+    /// <param name="solution">The Roslyn solution to inspect.</param>
+    /// <param name="predicate">The composable symbol predicate tree.</param>
+    /// <param name="maxResults">Maximum number of symbols to return before truncation. Ignored when <paramref name="summary"/> is <c>true</c>.</param>
+    /// <param name="summary">Whether to return per-kind counts instead of symbol rows.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A <see cref="SymbolQueryResult"/> containing matched symbols or per-kind counts, and metadata.</returns>
+    public static Task<SymbolQueryResult> EvaluateAsync(
+        Solution solution,
+        SymbolPredicate predicate,
+        int maxResults,
+        bool summary,
+        CancellationToken cancellationToken = default) =>
+        EvaluateCoreAsync(solution, predicate, maxResults, summary, cancellationToken);
+
+    private static async Task<SymbolQueryResult> EvaluateCoreAsync(
+        Solution solution,
+        SymbolPredicate predicate,
+        int maxResults,
+        bool summary,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(solution);
         ArgumentNullException.ThrowIfNull(predicate);
@@ -92,6 +118,29 @@ public static class SymbolPredicateEvaluator
             .ToList();
 
         var totalCount = ordered.Count;
+
+        if (summary)
+        {
+            // Summary mode: count every matching symbol per kind; maxResults does not apply.
+            var kinds = ordered
+                .GroupBy(m => m.Kind, StringComparer.Ordinal)
+                .Select(g => new MatchedSymbolKindSummary { Kind = g.Key, Count = g.Count() })
+                .OrderByDescending(k => k.Count)
+                .ThenBy(k => k.Kind, StringComparer.Ordinal)
+                .ToList();
+
+            return new SymbolQueryResult
+            {
+                Success = true,
+                Symbols = [],
+                TotalCount = totalCount,
+                Truncated = false,
+                ExecutionTimeMs = stopwatch.ElapsedMilliseconds,
+                Kinds = kinds,
+                KindCount = kinds.Count
+            };
+        }
+
         var truncated = totalCount > maxResults;
         var resultSlice = truncated ? ordered.Take(maxResults).ToList() : ordered;
 
