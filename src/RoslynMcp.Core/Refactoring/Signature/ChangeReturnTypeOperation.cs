@@ -1652,13 +1652,17 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
     private static SyntaxNode GetPatternConsumerScope(SyntaxNode node)
     {
         // A pattern variable stays in scope for the whole enclosing block or
-        // switch section, including statements after the declaring if/while.
-        // Fall back to the enclosing expression clause or initializer when no
-        // block encloses the pattern.
+        // switch section, including statements after the declaring statement or
+        // after a local initializer, so prefer that scope wherever it sits.
         foreach (var ancestor in node.Ancestors())
         {
             if (ancestor is BlockSyntax or SwitchSectionSyntax)
                 return ancestor;
+        }
+        // Fall back to the enclosing expression clause or initializer when no
+        // block encloses the pattern.
+        foreach (var ancestor in node.Ancestors())
+        {
             if (ancestor is ArrowExpressionClauseSyntax or EqualsValueClauseSyntax)
                 return ancestor;
         }
@@ -2897,7 +2901,20 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
         if (parameterIndex < 0 || parameterIndex >= original.Parameters.Length)
             return false;
         var parameterType = original.Parameters[parameterIndex].Type;
-        if (parameterType is not INamedTypeSymbol { TypeKind: TypeKind.Delegate } delegateType)
+        if (parameterType is not INamedTypeSymbol delegateType)
+            return false;
+        // Queryable operators take Expression<Func<...>> instead of a delegate.
+        // The expression tree exposes the same output-inferred return type
+        // parameter, and a static call in the selector stays representable.
+        if (delegateType.Arity == 1 &&
+            delegateType.Name == "Expression" &&
+            delegateType.ContainingNamespace?.ToDisplayString() == "System.Linq.Expressions")
+        {
+            if (delegateType.TypeArguments[0] is not INamedTypeSymbol expressionDelegate)
+                return false;
+            delegateType = expressionDelegate;
+        }
+        if (delegateType.TypeKind != TypeKind.Delegate)
             return false;
         var invoke = delegateType.DelegateInvokeMethod;
         if (invoke == null)
@@ -2932,30 +2949,69 @@ public sealed class ChangeReturnTypeOperation : RefactoringOperationBase<ChangeR
             return false;
         foreach (var constraint in typeParameter.ConstraintTypes)
         {
-            if (ConstraintReferencesTypeParameter(constraint, typeParameter))
-                continue;
-            var conversion = model.Compilation.ClassifyConversion(candidate, constraint);
+            // A self-referential constraint such as `where U : IComparable<U>`
+            // must be checked with the inferred type argument in place of U.
+            var effectiveConstraint = SubstituteTypeParameter(constraint, typeParameter, inferredType, model);
+            if (effectiveConstraint == null)
+                return false;
+            var conversion = model.Compilation.ClassifyConversion(candidate, effectiveConstraint);
             if (!conversion.Exists || !(conversion.IsImplicit || conversion.IsIdentity))
                 return false;
         }
         return true;
     }
 
-    private static bool ConstraintReferencesTypeParameter(
-        ITypeSymbol constraint,
-        ITypeParameterSymbol typeParameter)
+    private static ITypeSymbol? SubstituteTypeParameter(
+        ITypeSymbol type,
+        ITypeParameterSymbol typeParameter,
+        ITypeSymbol replacement,
+        SemanticModel model)
     {
-        if (constraint is ITypeParameterSymbol typeParameterConstraint)
-            return SymbolEqualityComparer.Default.Equals(typeParameterConstraint, typeParameter);
-        if (constraint is INamedTypeSymbol named)
+        if (type is ITypeParameterSymbol candidate)
         {
-            foreach (var argument in named.TypeArguments)
+            return SymbolEqualityComparer.Default.Equals(candidate, typeParameter)
+                ? replacement
+                : type;
+        }
+        if (type is IArrayTypeSymbol array)
+        {
+            var element = SubstituteTypeParameter(array.ElementType, typeParameter, replacement, model);
+            if (element == null)
+                return null;
+            return model.Compilation.CreateArrayTypeSymbol(element, array.Rank);
+        }
+        if (type is IPointerTypeSymbol pointer)
+        {
+            var pointed = SubstituteTypeParameter(pointer.PointedAtType, typeParameter, replacement, model);
+            if (pointed == null || pointed.IsRefLikeType)
+                return null;
+            return model.Compilation.CreatePointerTypeSymbol(pointed);
+        }
+        if (type is INamedTypeSymbol named && named.TypeArguments.Length > 0)
+        {
+            var arguments = new ITypeSymbol[named.TypeArguments.Length];
+            var changed = false;
+            for (var i = 0; i < arguments.Length; i++)
             {
-                if (ConstraintReferencesTypeParameter(argument, typeParameter))
-                    return true;
+                var argument = SubstituteTypeParameter(named.TypeArguments[i], typeParameter, replacement, model);
+                if (argument == null)
+                    return null;
+                if (!SymbolEqualityComparer.Default.Equals(argument, named.TypeArguments[i]))
+                    changed = true;
+                arguments[i] = argument;
+            }
+            if (!changed)
+                return named;
+            try
+            {
+                return named.OriginalDefinition.Construct(arguments);
+            }
+            catch (ArgumentException)
+            {
+                return null;
             }
         }
-        return false;
+        return type;
     }
 
     private static bool IsVarDeclaredLambda(LambdaExpressionSyntax lambda)
