@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace RoslynMcp.Contracts.Models;
 
 /// <summary>
@@ -31,6 +33,54 @@ public sealed class AnalyzeControlFlowResult
     /// Empty for regions with no external entry points.
     /// </summary>
     public required IReadOnlyList<ControlFlowStatement> EntryPoints { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="AnalyzeControlFlowParams.Summary"/> is <c>true</c>: one entry per kind among the
+    /// region's exit points, most exits first (ties by kind name, ordinal). Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<ControlFlowKindSummary>? ExitKinds { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="AnalyzeControlFlowParams.Summary"/> is <c>true</c>: one entry per kind among the
+    /// region's entry points, most entries first (ties by kind name, ordinal). Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<ControlFlowKindSummary>? EntryKinds { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="AnalyzeControlFlowParams.Summary"/> is <c>true</c>: number of return statements. Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ReturnCount { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="AnalyzeControlFlowParams.Summary"/> is <c>true</c>: number of exit points. Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ExitCount { get; init; }
+
+    /// <summary>
+    /// Set only when <see cref="AnalyzeControlFlowParams.Summary"/> is <c>true</c>: number of entry points. Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? EntryCount { get; init; }
+}
+
+/// <summary>
+/// Count of the exit or entry points of one kind (analyze_control_flow with summary).
+/// </summary>
+public sealed class ControlFlowKindSummary
+{
+    /// <summary>
+    /// Statement kind, as reported in <see cref="ControlFlowStatement.Kind"/>.
+    /// </summary>
+    public required string Kind { get; init; }
+
+    /// <summary>
+    /// Number of exit or entry points of this kind.
+    /// </summary>
+    public required int Count { get; init; }
 }
 
 /// <summary>
