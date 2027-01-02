@@ -221,6 +221,24 @@ public sealed class AnalyzeControlFlowOperation : QueryOperationBase<AnalyzeCont
             });
         }
 
+        if (@params.Summary == true)
+        {
+            // Summary mode: count the same exit and entry points the plain result would list.
+            return QueryResult<AnalyzeControlFlowResult>.Succeeded(operationId, new AnalyzeControlFlowResult
+            {
+                StartPointReachable = controlFlowAnalysis.StartPointIsReachable,
+                EndPointReachable = controlFlowAnalysis.EndPointIsReachable,
+                ReturnStatements = [],
+                ExitPoints = [],
+                EntryPoints = [],
+                ExitKinds = CountKinds(exitPoints),
+                EntryKinds = CountKinds(entryPoints),
+                ReturnCount = returnStatements.Count,
+                ExitCount = exitPoints.Count,
+                EntryCount = entryPoints.Count
+            });
+        }
+
         var result = new AnalyzeControlFlowResult
         {
             StartPointReachable = controlFlowAnalysis.StartPointIsReachable,
@@ -232,6 +250,14 @@ public sealed class AnalyzeControlFlowOperation : QueryOperationBase<AnalyzeCont
 
         return QueryResult<AnalyzeControlFlowResult>.Succeeded(operationId, result);
     }
+
+    private static List<ControlFlowKindSummary> CountKinds(IReadOnlyList<ControlFlowStatement> statements) =>
+        statements
+            .GroupBy(s => s.Kind, StringComparer.Ordinal)
+            .Select(g => new ControlFlowKindSummary { Kind = g.Key, Count = g.Count() })
+            .OrderByDescending(k => k.Count)
+            .ThenBy(k => k.Kind, StringComparer.Ordinal)
+            .ToList();
 
     /// <summary>
     /// Thin forwarder to <see cref="SyntaxLineHelpers.BuildRegionSpan"/>.

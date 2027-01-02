@@ -1,5 +1,6 @@
 # Release Notes Index
 
+- [`v0.32.0` — 2027-01-01 (analyze_control_flow summary: exit and entry counts per kind instead of rows)](v0.32.0.md)
 - [`v0.31.0` — 2026-12-30 (roslyn_query_symbols summary: symbol counts per kind instead of rows)](v0.31.0.md)
 - [`v0.30.0` — 2026-12-28 (go_to_definition summary: definition counts per file instead of rows)](v0.30.0.md)
 - [`v0.29.0` — 2026-12-26 (get_symbol_info summary: member counts per kind instead of the member list)](v0.29.0.md)

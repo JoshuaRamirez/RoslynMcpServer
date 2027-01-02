@@ -39,4 +39,13 @@ public sealed class AnalyzeControlFlowParams
     /// Omitted keeps today's end-of-line. Do not force column 1 when omitted.
     /// </summary>
     public int? EndColumn { get; init; }
+
+    /// <summary>
+    /// When <c>true</c>, return per-kind exit and entry counts instead of statement rows:
+    /// <see cref="AnalyzeControlFlowResult.ReturnStatements"/>, <see cref="AnalyzeControlFlowResult.ExitPoints"/> and
+    /// <see cref="AnalyzeControlFlowResult.EntryPoints"/> are empty; reachability flags are unchanged.
+    /// The region parameters apply exactly as without summary. Omit or <c>false</c> for the usual rows.
+    /// CLI: bare <c>--summary</c> = <c>true</c>.
+    /// </summary>
+    public bool? Summary { get; init; }
 }

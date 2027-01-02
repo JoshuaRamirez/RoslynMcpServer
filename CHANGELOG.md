@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.32.0] - 2027-01-01
+
+`analyze_control_flow` can count exit points and entry points per kind instead of listing every statement row. This is a minor version because it adds an option and result fields; nothing existing changed.
+
+### Added
+
+- `analyze_control_flow` (and the consolidated `analyze_flow` with `kind: control`) takes `summary` (CLI `analyze-control-flow --summary`, default `false`) (#3731). With `summary: true` the result has no statement rows (`returnStatements`, `exitPoints` and `entryPoints` are empty), and `startPointReachable` and `endPointReachable` are unchanged. Instead, `exitKinds` has one entry per statement kind present among the region's exit points: `kind` (the same kind string the exit point rows report) and `count`. `entryKinds` has the same shape for entry points. Both are sorted by count descending, ties by kind name (ordinal). `returnCount`, `exitCount` and `entryCount` are the totals of the corresponding lists; the exit kind counts add up to `exitCount` and the entry kind counts add up to `entryCount`. The region parameters (`startLine`, `endLine`, optional `startColumn` / `endColumn`) and validation errors still apply exactly as before. A region with no returns, exits or entries gives empty kind lists and zero counts. A non-boolean `summary` is rejected with `INTERNAL_ERROR`. Without `summary`, or with `false`, the result is unchanged and `exitKinds`, `entryKinds`, `returnCount`, `exitCount` and `entryCount` are left out of the JSON.
+
 ## [0.31.0] - 2026-12-30
 
 `roslyn_query_symbols` can count matching symbols per kind instead of listing every symbol row. This is a minor version because it adds an option and result fields; nothing existing changed.

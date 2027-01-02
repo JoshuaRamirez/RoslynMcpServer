@@ -180,7 +180,7 @@ public static class ConsolidatedTools
     /// </summary>
     public static ModeToolHandler AnalyzeFlow(IWorkspaceProvider provider) => new(
         "analyze_flow",
-        "Analyze a region of C# code. kind control: reachability, returns, exit points (break, continue, goto, throw) and entry points. kind data: variables read, written, captured, and flowing in and out. The region is whole lines unless startColumn/endColumn trim it.",
+        "Analyze a region of C# code. kind control: reachability, returns, exit points (break, continue, goto, throw) and entry points. kind data: variables read, written, captured, and flowing in and out. The region is whole lines unless startColumn/endColumn trim it. kind control: summary returns per-kind exit and entry counts (exitKinds, entryKinds) and totals (returnCount, exitCount, entryCount) instead of rows.",
         new
         {
             type = "object",
@@ -193,7 +193,8 @@ public static class ConsolidatedTools
                 startLine = LineOf("the region start"),
                 endLine = LineOf("the region end"),
                 startColumn = ColumnOf("the region start on startLine"),
-                endColumn = ColumnOf("the region end on endLine")
+                endColumn = ColumnOf("the region end on endLine"),
+                summary = Bool(false, "kind control: counts of exit points and entry points per kind (exitKinds, entryKinds) and totals (returnCount, exitCount, entryCount), no statement rows; region parameters still apply. Does not apply to kind data")
             },
             additionalProperties = false
         },
@@ -202,7 +203,7 @@ public static class ConsolidatedTools
         new Dictionary<string, ModeRoute>
         {
             ["control"] = new(new AnalyzeControlFlowTool(provider)),
-            ["data"] = new(new AnalyzeDataFlowTool(provider))
+            ["data"] = new(new AnalyzeDataFlowTool(provider), NotAllowed: ["summary"])
         });
 
     /// <summary>

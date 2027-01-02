@@ -32,7 +32,7 @@ public sealed class AnalyzeControlFlowTool : IToolHandler
     public string Name => "analyze_control_flow";
 
     /// <inheritdoc />
-    public string Description => "Analyze control flow for a region of C# code. Returns reachability information, return statements, exit points (break, continue, goto, throw), and entry points (nodes that transfer control into the region from outside, e.g. goto-targeted labeled statements). startColumn / endColumn (optional) trim the region (1-based; Roslyn Character = column - 1); omitted keeps today's whole-line span (start of startLine through end of endLine). Do not force column 1 when omitted.";
+    public string Description => "Analyze control flow for a region of C# code. Returns reachability information, return statements, exit points (break, continue, goto, throw), and entry points (nodes that transfer control into the region from outside, e.g. goto-targeted labeled statements). startColumn / endColumn (optional) trim the region (1-based; Roslyn Character = column - 1); omitted keeps today's whole-line span (start of startLine through end of endLine). Do not force column 1 when omitted. summary returns per-kind exit and entry counts (exitKinds, entryKinds) and totals (returnCount, exitCount, entryCount) instead of rows.";
 
     /// <inheritdoc />
     public object InputSchema => new
@@ -74,7 +74,8 @@ public sealed class AnalyzeControlFlowTool : IToolHandler
                 type = "integer",
                 description = "Optional 1-based end column on endLine (Roslyn Character = column - 1; exclusive-ish as TextLine.End). When set, the region ends at that column. Omitted keeps today's end-of-line. Do not force column 1 when omitted.",
                 minimum = 1
-            }
+            },
+            summary = SchemaParts.Bool(false, "Counts of exit points and entry points per kind (exitKinds, entryKinds) and totals (returnCount, exitCount, entryCount), no statement rows; region parameters still apply")
         },
         additionalProperties = false
     };
@@ -100,7 +101,8 @@ public sealed class AnalyzeControlFlowTool : IToolHandler
                 StartLine = args.StartLine,
                 EndLine = args.EndLine,
                 StartColumn = args.StartColumn,
-                EndColumn = args.EndColumn
+                EndColumn = args.EndColumn,
+                Summary = args.Summary
             };
 
             var result = await operation.ExecuteAsync(@params, cancellationToken);
@@ -132,5 +134,6 @@ public sealed class AnalyzeControlFlowTool : IToolHandler
         public int EndLine { get; init; }
         public int? StartColumn { get; init; }
         public int? EndColumn { get; init; }
+        public bool? Summary { get; init; }
     }
 }
